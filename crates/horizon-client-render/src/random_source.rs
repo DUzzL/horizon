@@ -199,6 +199,60 @@ fn allocate_seed() -> i64 {
     next ^ nanos
 }
 
+/// `java.util.Random`'s own `seedUniquifier`: it starts and steps as
+/// `RandomSupport.SEED_UNIQUIFIER` does, but is a counter of its own, which
+/// `RandomSource.create()` never steps.
+static JDK_UNIQUIFIER: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(UNIQUIFIER_START);
+
+/// `Collections.r`, the JDK's shared random behind `Collections.shuffle(List)`, made
+/// on the first shuffle that draws.
+static COLLECTIONS_RANDOM: std::sync::Mutex<Option<LegacyRandom>> = std::sync::Mutex::new(None);
+
+/// `Collections.shuffle(List)`: Fisher-Yates from the back,
+/// `for (i = size; i > 1; i--) swap(list, i - 1, r.nextInt(i))`, on the JDK's shared
+/// random, never a level's or an entity's. That random is `new Random()`,
+/// `seedUniquifier() ^ System.nanoTime()`; the wall clock stands in for `nanoTime`
+/// (neither repeats run to run), and the uniquifier counts only Horizon's own
+/// `new Random()`s, not the other ones a JVM makes first. Under `HORIZON_STILL` or
+/// `HORIZON_TEST_SEEDS` the clock is left out, as in [`unique_seed`].
+pub fn collections_shuffle<T>(list: &mut [T]) {
+    use horizon_core::random::RandomSource;
+    use std::sync::atomic::Ordering;
+    if list.len() < 2 {
+        return;
+    }
+    let mut random = COLLECTIONS_RANDOM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let random = random.get_or_insert_with(|| {
+        let mut current = JDK_UNIQUIFIER.load(Ordering::Relaxed);
+        let next = loop {
+            let next = current.wrapping_mul(UNIQUIFIER_STEP);
+            match JDK_UNIQUIFIER.compare_exchange(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(v) => current = v,
+            }
+        };
+        if still() || test_seeds() {
+            return LegacyRandom::new(next);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        LegacyRandom::new(next ^ nanos)
+    });
+    for i in (1..list.len()).rev() {
+        let j = random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
+        list.swap(i, j);
+    }
+}
+
 /// `HORIZON_STILL=1`, read once, as the clock's `still_requested` reads it.
 fn still() -> bool {
     static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
