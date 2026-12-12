@@ -533,7 +533,9 @@ fn convert_old_users(props: &ServerProperties, world_dir: &Path) -> bool {
             if tries > 0 {
                 log(
                     "WARN",
-                    &format!("Encountered a problem while converting the {what}, retrying in a few seconds"),
+                    &format!(
+                        "Encountered a problem while converting the {what}, retrying in a few seconds"
+                    ),
                 );
                 std::thread::sleep(Duration::from_secs(5));
             }
@@ -1693,7 +1695,6 @@ impl Drop for Finished {
     }
 }
 
-
 /// `BanIpCommands.banIp`'s `commands.banip.info`: the count of affected players and
 /// `EntitySelector.joinNames` of them (their `Player.getDisplayName`, a gray ", " between
 /// them). None when no one is affected, as vanilla sends no line then.
@@ -1957,14 +1958,17 @@ impl Game<'_> {
         }
         // DedicatedServer.initServer: convertOldUsers, then the name cache saved
         // when it says so, then areOldUserlistsRemoved, which stops the start.
-        if convert_old_users(&props, &world_dir) {
-            if let Some(cache) = USER_CACHE.lock().unwrap().as_ref() {
-                cache.save();
-            }
+        if convert_old_users(&props, &world_dir)
+            && let Some(cache) = USER_CACHE.lock().unwrap().as_ref()
+        {
+            cache.save();
         }
         let left = horizon_server_files::old_users::old_userlists_left_in(Path::new("."));
         if !left.is_empty() {
-            log("WARN", "**** FAILED TO START THE SERVER AFTER ACCOUNT CONVERSION!");
+            log(
+                "WARN",
+                "**** FAILED TO START THE SERVER AFTER ACCOUNT CONVERSION!",
+            );
             log(
                 "WARN",
                 "** please remove the following files and restart the server:",
