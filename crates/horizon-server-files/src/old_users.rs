@@ -571,7 +571,9 @@ mod tests {
     /// An offline world's `players/<name>.dat` moves to `players/data/` under
     /// the offline UUID of the file's name, keeping its bytes; the new-format
     /// files already there and the files not ending in `.dat` stay, and the
-    /// resolved names are handed back for the name cache.
+    /// resolved names are handed back for the name cache. (A `.DAT` file is
+    /// listed too, but vanilla then renames `<name>.dat`, which only a
+    /// case-insensitive file system finds, so the test leaves it out.)
     #[test]
     fn converts_the_old_player_files() {
         let world =
@@ -580,7 +582,7 @@ mod tests {
         let old = world.join("players");
         std::fs::create_dir_all(old.join("data")).unwrap();
         std::fs::write(old.join("Admin.dat"), b"admin").unwrap();
-        std::fs::write(old.join("Steve.DAT"), b"steve").unwrap();
+        std::fs::write(old.join("Steve.dat"), b"steve").unwrap();
         std::fs::write(old.join("notes.txt"), b"keep").unwrap();
         std::fs::write(old.join("data").join("kept.dat"), b"kept").unwrap();
         let mut resolved = Vec::new();
@@ -592,7 +594,7 @@ mod tests {
         assert_eq!(moved("Admin"), b"admin");
         assert_eq!(moved("Steve"), b"steve");
         assert!(!old.join("Admin.dat").exists());
-        assert!(!old.join("Steve.DAT").exists());
+        assert!(!old.join("Steve.dat").exists());
         assert!(old.join("notes.txt").exists());
         assert!(old.join("data").join("kept.dat").exists());
         let mut names: Vec<_> = resolved.iter().map(|u| u.name.as_str()).collect();
