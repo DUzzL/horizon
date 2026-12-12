@@ -301,7 +301,7 @@ pub struct BlockFacts {
     pub states: Vec<StateFacts>,
     /// Each state's [`contact`] bits by id, worked out from `states` on first use
     /// ([`Self::contacts`]): build it as `Default::default()`.
-    pub contacts: std::sync::OnceLock<Box<[u16]>>,
+    pub contacts: std::sync::OnceLock<contact::Table>,
     pub air: BlockStateId,
     /// Each sign block's `SignBlock.getWoodType` name.
     pub woods: HashMap<Arc<str>, Arc<str>>,
@@ -621,6 +621,11 @@ impl BlockFacts {
     /// Each state's [`contact`] bits, by id.
     #[inline]
     pub fn contacts(&self) -> &[u16] {
+        &self.contact_table().bits
+    }
+    /// The [`contact::Table`] itself, with the id a cache of its answers keys on.
+    #[inline]
+    pub fn contact_table(&self) -> &contact::Table {
         self.contacts.get_or_init(|| contact::table(&self.states))
     }
     /// The state's [`contact`] bits; none for a state the registry doesn't have.

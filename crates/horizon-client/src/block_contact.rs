@@ -33,13 +33,13 @@ pub fn template_suppressed(
 /// may hold anything, and is scanned without asking.
 const GATED_SECTIONS: i64 = 64;
 
-/// One section's contact bits, kept by its block container's stamp and the
-/// contact table they were read from.
+/// One section's contact bits, kept by its block container's stamp and the id
+/// of the contact table they were read from.
 #[derive(Clone, Copy, Default)]
 struct SectionContacts {
     uid: u64,
     edits: u32,
-    table: usize,
+    table: u64,
     bits: u16,
 }
 
@@ -53,7 +53,11 @@ thread_local! {
 /// The OR of the contact bits of every palette entry of `blocks` (every bit for
 /// the global palette, which may hold any state), kept until the container is
 /// written: a section's palette is read once, not once per entity a tick.
-fn section_contacts(blocks: &horizon_core::paletted::PalettedContainer, table: &[u16]) -> u16 {
+fn section_contacts(
+    blocks: &horizon_core::paletted::PalettedContainer,
+    contact: &horizon_items::blocks::contact::Table,
+) -> u16 {
+    let table = &contact.bits;
     if blocks.is_global() {
         return u16::MAX;
     }
@@ -66,7 +70,7 @@ fn section_contacts(blocks: &horizon_core::paletted::PalettedContainer, table: &
         bits
     };
     let (uid, edits) = blocks.stamp();
-    let key = table.as_ptr() as usize;
+    let key = contact.id;
     SECTION_CONTACTS.with(|cache| {
         let Ok(mut cache) = cache.try_borrow_mut() else {
             return read();
@@ -98,8 +102,8 @@ pub fn contacts_near(
     if section_count(lo, hi) > GATED_SECTIONS {
         return u16::MAX;
     }
-    let table = facts.contacts();
-    let state = |state: BlockStateId| table.get(state.0 as usize).copied().unwrap_or(0);
+    let table = facts.contact_table();
+    let state = |state: BlockStateId| table.bits.get(state.0 as usize).copied().unwrap_or(0);
     world.palette_bits(lo, hi, |blocks| section_contacts(blocks, table), state)
 }
 
