@@ -16,13 +16,18 @@ const PICK_RADIUS: f64 = 1.0;
 
 /// `#minecraft:redirectable_projectile`: a ghast's fireball and both wind charges.
 pub(super) fn redirectable(p: &Projectile) -> bool {
-    !p.stuck
-        && matches!(
-            p.kind,
-            ProjectileKind::LargeFireball { .. }
-                | ProjectileKind::WindCharge
-                | ProjectileKind::BreezeWindCharge
-        )
+    !p.stuck && redirectable_kind(&p.kind)
+}
+
+/// The kinds in `#minecraft:redirectable_projectile`; a projectile's kind
+/// never changes, so a list of them made once holds for a whole tick.
+pub(super) fn redirectable_kind(kind: &ProjectileKind) -> bool {
+    matches!(
+        kind,
+        ProjectileKind::LargeFireball { .. }
+            | ProjectileKind::WindCharge
+            | ProjectileKind::BreezeWindCharge
+    )
 }
 
 /// `Projectile.onRedirectProjectile`: another projectile hit `p`, which turns
