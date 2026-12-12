@@ -908,25 +908,19 @@ impl ItemEntity {
 /// `LavaCauldronBlock.getEntityInsideCollisionShape`: the cauldron's solid
 /// shape plus its contents (12 pixels wide, from 4 through 15 pixels high).
 /// In particular, the rim and feet count too, but air above the contents does not.
-pub(crate) fn lava_cauldron_contacts(
-    world: &World,
-    registry: &horizon_world::registry::BlockRegistry,
-    bounds: Aabb,
-) -> usize {
+pub(crate) fn lava_cauldron_contacts(world: &World, facts: &BlockFacts, bounds: Aabb) -> usize {
     use horizon_core::geometry::ShapeOp;
+    use horizon_items::blocks::contact::LAVA_CAULDRON;
     static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
-    let epsilon = f64::from(1e-5_f32);
     let mut contacts = 0;
-    let candidates = bounds.deflate(Vec3::new(epsilon, epsilon, epsilon));
-    for x in candidates.min_position().x.floor_i32()..=candidates.max_position().x.floor_i32() {
-        for y in candidates.min_position().y.floor_i32()..=candidates.max_position().y.floor_i32() {
-            for z in
-                candidates.min_position().z.floor_i32()..=candidates.max_position().z.floor_i32()
-            {
-                if !registry
-                    .state(world.block(x, y, z))
-                    .is_some_and(|s| s.name == "minecraft:lava_cauldron")
-                {
+    let (lo, hi) = crate::block_contact::cells(bounds, f64::from(1e-5_f32));
+    if !crate::block_contact::may_touch(world, facts, lo, hi, LAVA_CAULDRON) {
+        return 0;
+    }
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                if facts.contact(world.block(x, y, z)) & LAVA_CAULDRON == 0 {
                     continue;
                 }
                 let shape = SHAPE.get_or_init(|| {
@@ -2329,12 +2323,7 @@ impl ArmorStand {
     /// `LAVA_IGNITE` (`Entity.lavaIgnite`) reaches `igniteForTicks`, which calls
     /// `clearFreeze`. A marker or `NoGravity` stand has `noPhysics`, so no
     /// block reaches it.
-    pub fn freeze_cleared_by_blocks(
-        &self,
-        world: &World,
-        facts: &BlockFacts,
-        registry: &horizon_world::registry::BlockRegistry,
-    ) -> bool {
+    pub fn freeze_cleared_by_blocks(&self, world: &World, facts: &BlockFacts) -> bool {
         if self.no_physics.unwrap_or(self.marker || self.no_gravity) {
             return false;
         }
@@ -2345,7 +2334,7 @@ impl ArmorStand {
                     .any(|z| facts.get(world.block(x, y, z)).fluid == Fluid::Lava)
             })
         });
-        lava || crate::motion::environment::fire_contact(world, registry, self.bounds()) > 0.0
+        lava || crate::motion::environment::fire_contact_gated(world, facts, self.bounds()) > 0.0
     }
     pub fn environment_tick_with_hook(
         &mut self,
@@ -3012,7 +3001,6 @@ mod fire_environment_tests {
         let result = protected.environment_tick_with_hook(
             &mut world,
             facts,
-            assets.registry,
             &can_hurt,
             false,
             |_, damage| {
@@ -3029,7 +3017,7 @@ mod fire_environment_tests {
         );
         let mut wood = make("minecraft:oak_planks");
         let mut metal = make("minecraft:netherite_ingot");
-        let first = wood.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        let first = wood.environment_tick(&world, facts, &can_hurt, false);
         assert!(first.alive && first.lava_hurt);
         assert!(
             !first.should_play_lava_hurt_sound(1),
@@ -3040,7 +3028,7 @@ mod fire_environment_tests {
             wood.fire_ticks > 0,
             "lava contact must ignite dropped items"
         );
-        let last = wood.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        let last = wood.environment_tick(&world, facts, &can_hurt, false);
         assert!(
             !last.alive && last.lava_hurt,
             "lethal lava damage still emits burn sound"
@@ -3051,7 +3039,7 @@ mod fire_environment_tests {
         );
         for _ in 0..40 {
             let (result, allocations) = horizon_threads::allocation_probe::measure(|| {
-                metal.environment_tick(&world, facts, assets.registry, &can_hurt, false)
+                metal.environment_tick(&world, facts, &can_hurt, false)
             });
             assert_eq!(
                 allocations.calls, 0,
@@ -3071,7 +3059,7 @@ mod fire_environment_tests {
             )
             .unwrap();
         let mut burning = make("minecraft:oak_planks");
-        let result = burning.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        let result = burning.environment_tick(&world, facts, &can_hurt, false);
         assert!(result.alive && !result.lava_hurt);
         assert!(burning.fire_ticks > 0);
         world
@@ -3086,7 +3074,7 @@ mod fire_environment_tests {
             )
             .unwrap();
         let mut soul = make("minecraft:oak_planks");
-        soul.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        soul.environment_tick(&world, facts, &can_hurt, false);
         assert_eq!(soul.health, 3);
         let mut stand = ArmorStand::new(2, at, 0.0);
         world
@@ -3204,9 +3192,9 @@ mod destroyed_bundle_environment_tests {
             was_touching_water: false,
         };
         // 5 health against 4 a tick: the first tick leaves 1 and nothing out.
-        let first = bundle.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        let first = bundle.environment_tick(&world, facts, &can_hurt, false);
         assert!(first.alive && first.spilled.is_empty());
-        let second = bundle.environment_tick(&world, facts, assets.registry, &can_hurt, false);
+        let second = bundle.environment_tick(&world, facts, &can_hurt, false);
         assert!(!second.alive);
         assert_eq!(
             second
@@ -4236,6 +4224,7 @@ mod slime_bounce_tests {
         let world = World::new(horizon_world::registry::BlockStateId(0), 0);
         let facts = BlockFacts {
             states: Vec::new(),
+            contacts: Default::default(),
             air: horizon_world::registry::BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),

@@ -1548,6 +1548,13 @@ pub(crate) fn effects_from_blocks(
             events.push(MobEvent::CrackTurtleEgg { pos: [x, y, z] });
         }
     }
+    // The walk below changes the mob only at the blocks `MobInside::entity_inside`
+    // names and at a mod part's listening blocks: where no section the move
+    // reaches holds one, it would find nothing to do.
+    let start_box = m.bounds_at(tick_from).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    if !inside_walk_may_act(w, start_box, m.bounds_at(tick_to)) {
+        return;
+    }
     // `Entity.checkInsideBlocks` itself, the shared walk: each axis of the
     // move in vanilla's order, a 16-iteration budget, one visited set, the
     // alive check. The mob's own per-block moments run mid-walk where vanilla
@@ -1594,10 +1601,9 @@ pub(crate) fn effects_from_blocks(
         to: tick_to,
         original: None,
     }];
-    // The box's own cells at the start, as the tick's first movement would
-    // visit them (a hurt that teleports leaves the old position as the
-    // path's start, #9607).
-    let start_box = m.bounds_at(start).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    // The box's own cells at the start (`start_box`), as the tick's first
+    // movement would visit them (a hurt that teleports leaves the old
+    // position as the path's start, #9607).
     let mut inside = MobInside {
         m,
         w,
@@ -1611,12 +1617,12 @@ pub(crate) fn effects_from_blocks(
             for z in lo.z.floor_i32()..=hi.z.floor_i32() {
                 let at = horizon_core::position::BlockPos::new(x, y, z);
                 let state = w.world.block(x, y, z);
-                let solid = w.registry.state(state).is_none_or(|d| {
-                    !matches!(
-                        d.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    )
-                });
+                // A state the registry doesn't have counts as a block here.
+                let solid = w
+                    .facts
+                    .contacts()
+                    .get(state.0 as usize)
+                    .is_none_or(|bits| bits & horizon_items::blocks::contact::AIR == 0);
                 if solid
                     && visited.insert(at.pack())
                     && let Ok(()) = crate::block_contact::InsideWalk::entity_inside(
@@ -1643,6 +1649,33 @@ pub(crate) fn effects_from_blocks(
             apply_entity_write(m, level, write);
         }
     }
+}
+
+/// Whether the inside walk of a mob whose deflated box moves from `start_box`
+/// to `end` may act on it: whether a section the move reaches may hold a block
+/// `MobInside::entity_inside` handles (`HANDLED`) or one a mod's `entity_inside`
+/// part listens to (asked now: a mod's hooks come and go).
+fn inside_walk_may_act(
+    w: &MobWorld,
+    start_box: horizon_core::geometry::Aabb,
+    end: horizon_core::geometry::Aabb,
+) -> bool {
+    use horizon_items::blocks::contact::{
+        CACTUS, CAMPFIRE, COBWEB, HONEY_BLOCK, POWDER_SNOW, SWEET_BERRY_BUSH,
+    };
+    const HANDLED: u16 = CACTUS | CAMPFIRE | COBWEB | SWEET_BERRY_BUSH | POWDER_SNOW | HONEY_BLOCK;
+    let (lo, hi) = crate::block_contact::swept_cells(start_box, end);
+    if crate::block_contact::may_touch(w.world, w.facts, lo, hi, HANDLED) {
+        return true;
+    }
+    crate::block_contact::HOOKS
+        .get()
+        .filter(|hooks| (hooks.any_inside)())
+        .is_some_and(|hooks| {
+            crate::block_contact::may_hold_near(w.world, lo, hi, |state| {
+                (hooks.inside_listens)(state)
+            })
+        })
 }
 
 /// A typed entity write an `entity_inside` part queued for a mob, applied in
@@ -1710,12 +1743,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
         self.w.world.block(at.x, at.y, at.z)
     }
     fn is_air(&self, state: horizon_world::registry::BlockStateId) -> bool {
-        self.w.registry.state(state).is_none_or(|d| {
-            matches!(
-                d.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            )
-        })
+        // A state the registry doesn't have is passed over as air.
+        self.w
+            .facts
+            .contacts()
+            .get(state.0 as usize)
+            .is_none_or(|bits| bits & horizon_items::blocks::contact::AIR != 0)
     }
     fn inside_shape(
         &mut self,
@@ -2164,7 +2197,7 @@ fn base_tick(
     if m.species() == Species::Drowned {
         super::undead::drowned_update_swimming(m, w);
     }
-    let fire = crate::motion::environment::fire_contact(w.world, w.registry, m.bounds());
+    let fire = crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds());
     let lava = m.fluids.in_lava;
     let contact_at = m.position;
     if fire > 0.0 {
@@ -2288,12 +2321,12 @@ fn base_tick(
         (fire, lava)
     } else {
         (
-            crate::motion::environment::fire_contact(w.world, w.registry, m.bounds()),
+            crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds()),
             touches_lava(m, w),
         )
     };
     // LavaCauldronBlock.entityInside: LAVA_IGNITE and lavaHurt, as in lava.
-    let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.registry, m.bounds()) > 0;
+    let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.facts, m.bounds()) > 0;
     // A dead mob's fire is not lit again, and a death from this contact is
     // counted from the next tick: the parity fuzzer's rows show a pig killed
     // in fire with DeathTime 0 on that tick and its Fire running down after.
@@ -2346,18 +2379,7 @@ fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
 /// (`Enderman.canRandomlyTeleportTo`, a shulker's empty spot) keeps lava
 /// from the feet.
 fn touches_lava(m: &Mob, w: &MobWorld) -> bool {
-    let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-    let (min, max) = (b.min_position(), b.max_position());
-    for x in min.x.floor_i32()..=max.x.floor_i32() {
-        for y in min.y.floor_i32()..=max.y.floor_i32() {
-            for z in min.z.floor_i32()..=max.z.floor_i32() {
-                if &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:lava" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    freezing::touches(m, w, horizon_items::blocks::contact::LAVA)
 }
 /// `Mob.playAmbientSound` on demand: a spawn egg or a mob bucket just placed `m`.
 pub fn ambient_sound(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -4048,6 +4070,21 @@ pub(crate) fn flower_contact_effects(m: &mut Mob, w: &MobWorld) {
     let box_at_end = m
         .bounds_at(m.position)
         .deflate(Vec3::new(inset, inset, inset));
+    // Most sweeps cross sections without either flower: no cell to read.
+    let (lo, hi) = crate::block_contact::swept_cells(
+        box_at_end.move_by(m.previous.subtract(m.position)),
+        box_at_end,
+    );
+    if !crate::block_contact::may_touch(
+        w.world,
+        w.facts,
+        lo,
+        hi,
+        horizon_items::blocks::contact::WITHER_ROSE
+            | horizon_items::blocks::contact::OPEN_EYEBLOSSOM,
+    ) {
+        return;
+    }
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         m.previous,
         m.position,
@@ -8367,6 +8404,10 @@ mod trader_llama_no_ai_tests {
 #[cfg(test)]
 #[path = "hurt_teleport_contact_tests.rs"]
 mod hurt_teleport_contact_tests;
+
+#[cfg(test)]
+#[path = "contact_scan_tests.rs"]
+mod contact_scan_tests;
 
 #[cfg(test)]
 mod hidden_absorption_promotion_tests {

@@ -1,5 +1,6 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
+pub mod contact;
 mod decode;
 mod snapshot;
 use crate::Result;
@@ -298,6 +299,9 @@ impl GameplayStateSource for GameplayProjection {
 
 pub struct BlockFacts {
     pub states: Vec<StateFacts>,
+    /// Each state's [`contact`] bits by id, worked out from `states` on first use
+    /// ([`Self::contacts`]): build it as `Default::default()`.
+    pub contacts: std::sync::OnceLock<Box<[u16]>>,
     pub air: BlockStateId,
     /// Each sign block's `SignBlock.getWoodType` name.
     pub woods: HashMap<Arc<str>, Arc<str>>,
@@ -596,6 +600,7 @@ impl BlockFacts {
         Ok((
             Self {
                 states,
+                contacts: Default::default(),
                 air: registry
                     .default_state("minecraft:air")
                     .ok_or("missing air")?,
@@ -612,6 +617,16 @@ impl BlockFacts {
         self.states
             .get(id.0 as usize)
             .unwrap_or_else(|| &self.states[self.air.0 as usize])
+    }
+    /// Each state's [`contact`] bits, by id.
+    #[inline]
+    pub fn contacts(&self) -> &[u16] {
+        self.contacts.get_or_init(|| contact::table(&self.states))
+    }
+    /// The state's [`contact`] bits; none for a state the registry doesn't have.
+    #[inline]
+    pub fn contact(&self, id: BlockStateId) -> u16 {
+        self.contacts().get(id.0 as usize).copied().unwrap_or(0)
     }
     /// `SignBlock.getWoodType`'s name for a sign block.
     pub fn wood_type(&self, block: &str) -> Option<&str> {

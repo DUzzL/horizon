@@ -224,9 +224,31 @@ fn bubble_columns_touching(
         f64::from(1.0e-5f32),
     ));
     let (lo, hi) = (b.min_position(), b.max_position());
-    for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
-        for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-            for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
+    let (lo, hi) = (
+        [
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+        ],
+        [
+            hi.x.ceil() as i32 - 1,
+            hi.y.ceil() as i32 - 1,
+            hi.z.ceil() as i32 - 1,
+        ],
+    );
+    // Most boxes are in sections without a bubble column: no cell to read.
+    if !crate::block_contact::may_touch(
+        world,
+        facts,
+        lo,
+        hi,
+        horizon_items::blocks::contact::BUBBLE_COLUMN,
+    ) {
+        return;
+    }
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
                 let pos = BlockPos::new(x, y, z);
                 if let Some(column) = column_at(world, drag, facts, collision, pos) {
                     each(pos, column);
@@ -305,7 +327,7 @@ fn column_at(
     pos: BlockPos,
 ) -> Option<BubbleColumn> {
     let state = world.block(pos.x, pos.y, pos.z);
-    if &*facts.get(state).name != "minecraft:bubble_column" {
+    if facts.contact(state) & horizon_items::blocks::contact::BUBBLE_COLUMN == 0 {
         return None;
     }
     let drag = drag(state);

@@ -381,7 +381,6 @@ impl Game<'_> {
                 let environment = item.environment_tick_with_hook(
                     &mut self.world,
                     self.res.facts(),
-                    self.pack.assets.registry,
                     &native_components::item_damage_resolver(
                         &self.pack.item_renderer.models,
                         &self.health_resources.damage,
