@@ -3,7 +3,7 @@
 //! flower sweep): they read no cell of a box whose sections hold none of the
 //! blocks they look for, and still find one across a section or chunk edge.
 //! The timing runs optimized:
-//! cargo test --profile fast -p horizon-client-lib --lib hazard_scan_bench -- --ignored --nocapture
+//! HORIZON_CONTACT_SCAN_BENCH=1 cargo test --profile fast -p horizon-client-lib --lib hazard_scan_bench -- --ignored --nocapture
 use super::*;
 use crate::mobs::world::with_built_test_world;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
@@ -92,14 +92,17 @@ fn build(scenario: Scenario) -> impl FnOnce(&mut crate::world::World, &BlockRegi
     }
 }
 
+fn near(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> u16 {
+    crate::block_contact::contacts_around(w.world, w.facts, bounds)
+}
 fn fire(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> f32 {
-    crate::motion::environment::fire_contact_gated(w.world, w.facts, bounds)
+    crate::motion::environment::fire_contact_gated(w.world, w.facts, bounds, near(w, bounds))
 }
 fn cauldron(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> usize {
-    crate::entities::lava_cauldron_contacts(w.world, w.facts, bounds)
+    crate::entities::lava_cauldron_contacts(w.world, w.facts, bounds, near(w, bounds))
 }
 fn cactus(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> bool {
-    crate::motion::environment::cactus_contact(w.world, w.facts, bounds)
+    crate::motion::environment::cactus_contact(w.world, w.facts, bounds, near(w, bounds))
 }
 
 type MobScan = fn(&mut Mob, &MobWorld, &mut DamageLevel<'_>, &mut Vec<MobEvent>) -> u64;
@@ -114,7 +117,9 @@ const MOB_SCANS: [(&str, MobScan); 7] = [
         m.apply_effects_from_blocks(w, events);
         0
     }),
-    ("lava", |m, w, _, _| u64::from(touches_lava(m, w))),
+    ("lava", |m, w, _, _| {
+        u64::from(touches_lava(m, w, near(w, m.bounds())))
+    }),
     ("cauldron", |m, w, _, _| cauldron(w, m.bounds()) as u64),
     ("walk", |m, w, level, events| {
         effects_from_blocks(m, w, level, events);
@@ -127,14 +132,27 @@ const MOB_SCANS: [(&str, MobScan); 7] = [
     }),
 ];
 
-/// The contact scans of one item tick.
+/// The contact scans of one item tick, over one look at the sections around it
+/// (as the dropped item's environment tick has them).
 fn item_scans(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> u64 {
-    cauldron(w, bounds) as u64 + u64::from(fire(w, bounds) > 0.0) + u64::from(cactus(w, bounds))
+    use crate::motion::environment::{cactus_contact, fire_contact_gated};
+    let near = near(w, bounds);
+    crate::entities::lava_cauldron_contacts(w.world, w.facts, bounds, near) as u64
+        + u64::from(fire_contact_gated(w.world, w.facts, bounds, near) > 0.0)
+        + u64::from(cactus_contact(w.world, w.facts, bounds, near))
 }
 
 #[test]
-#[ignore = "bench"]
+#[ignore = "performance measurement; requires HORIZON_CONTACT_SCAN_BENCH=1 on an idle machine"]
 fn hazard_scan_bench() {
+    if std::env::var("HORIZON_CONTACT_SCAN_BENCH").as_deref() != Ok("1") {
+        eprintln!("Not measuring: explicitly set HORIZON_CONTACT_SCAN_BENCH=1 on an idle machine.");
+        return;
+    }
+    assert!(
+        !std::hint::black_box(cfg!(debug_assertions)),
+        "build with --profile fast"
+    );
     for scenario in [
         Scenario::Air,
         Scenario::Terrain,
@@ -296,13 +314,13 @@ fn contact_scans_find_blocks_across_section_and_chunk_edges() {
             }
         }
         assert!(touched.iter().all(|&n| n > 0), "every block was in reach");
-        // The cobweb and the rose are in the chunk the cow leaves (x 16):
-        // its box ends this tick wholly in the chunk before.
+        // The cobweb and the rose are in the chunk the cow leaves (x 16): its
+        // box ends this tick wholly in the chunk before, more than a cell away.
         for (z, check) in [(20, "cobweb"), (24, "rose")] {
             let mut m = Mob::new(
                 1,
                 kind.clone(),
-                Vec3::new(15.4, 64.0, f64::from(z) + 0.5),
+                Vec3::new(13.5, 64.0, f64::from(z) + 0.5),
                 0.0,
             );
             m.previous = Vec3::new(16.5, 64.0, f64::from(z) + 0.5);

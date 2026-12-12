@@ -52,13 +52,17 @@ impl ItemEntity {
         let was_on_fire = self.fire_ticks > 0;
         let blocks_apply = self.health > 0;
         let mut lava_hurt = false;
+        // What the sections around the box may hold, for the three scans below:
+        // every bit once `invulnerable` may have run, as it is lent the level.
+        let mut near = crate::block_contact::contacts_around(world, facts, self.bounds());
         // LavaCauldronBlock.entityInside applies LAVA_IGNITE and then lavaHurt.
         // A cauldron is not a lava fluid, and removed items get no block effects.
         if self.health > 0 && !fire_immune {
             let contacts = usize::from(fluid == Fluid::Lava)
-                + lava_cauldron_contacts(world, facts, self.bounds());
+                + lava_cauldron_contacts(world, facts, self.bounds(), near);
             if contacts > 0 {
                 self.fire_ticks = self.fire_ticks.max(300);
+                near = u16::MAX;
             }
             // StepBasedCollector coalesces ignition but keeps each lavaHurt.
             for _ in 0..contacts {
@@ -74,8 +78,9 @@ impl ItemEntity {
             }
         }
         let fire_damage =
-            crate::motion::environment::fire_contact_gated(world, facts, self.bounds());
+            crate::motion::environment::fire_contact_gated(world, facts, self.bounds(), near);
         if fire_damage > 0.0 && !fire_immune {
+            near = u16::MAX;
             self.fire_ticks = self.fire_ticks.max(160);
             if can_be_hurt_by(&self.stack, "minecraft:in_fire")
                 && !invulnerable(world, "minecraft:in_fire")
@@ -85,7 +90,7 @@ impl ItemEntity {
         }
         // CactusBlock.entityInside: `entity.hurt(cactus, 1.0)`, a point a tick
         // (an item has no hurt cooldown), unless `canBeHurtBy` skips it.
-        if crate::motion::environment::cactus_contact(world, facts, self.bounds())
+        if crate::motion::environment::cactus_contact(world, facts, self.bounds(), near)
             && can_be_hurt_by(&self.stack, "minecraft:cactus")
             && !invulnerable(world, "minecraft:cactus")
         {

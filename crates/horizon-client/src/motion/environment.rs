@@ -231,18 +231,19 @@ pub(crate) fn fire_contact(
         }
     })
 }
-/// [`fire_contact`] from the block facts' contact bits, reading no cell of a
-/// box whose sections hold no fire.
+/// [`fire_contact`] from the block facts' contact bits, reading no cell when
+/// `near` (the box's [`crate::block_contact::contacts_around`]) holds no fire.
 pub(crate) fn fire_contact_gated(
     world: &World,
     facts: &crate::blocks::BlockFacts,
     bounds: Aabb,
+    near: u16,
 ) -> f32 {
     use horizon_items::blocks::contact::{FIRE, SOUL_FIRE};
-    let (lo, hi) = crate::block_contact::cells(bounds, 1e-5);
-    if !crate::block_contact::may_touch(world, facts, lo, hi, FIRE | SOUL_FIRE) {
+    if near & (FIRE | SOUL_FIRE) == 0 {
         return 0.0;
     }
+    let (lo, hi) = crate::block_contact::cells(bounds, 1e-5);
     let contacts = facts.contacts();
     fire_damage(world, lo, hi, |state| {
         match contacts.get(state.0 as usize).copied().unwrap_or(0) {
@@ -270,17 +271,19 @@ fn fire_damage(
 }
 /// `CactusBlock.entityInside`: the box (deflated by `1.0E-5`, as in
 /// `Entity.checkInsideBlocks`) touches a cactus; its inside shape is the
-/// whole block.
+/// whole block. No cell is read when `near` (the box's
+/// [`crate::block_contact::contacts_around`]) holds no cactus.
 pub(crate) fn cactus_contact(
     world: &World,
     facts: &crate::blocks::BlockFacts,
     bounds: Aabb,
+    near: u16,
 ) -> bool {
     use horizon_items::blocks::contact::CACTUS;
-    let (lo, hi) = crate::block_contact::cells(bounds, 1e-5);
-    if !crate::block_contact::may_touch(world, facts, lo, hi, CACTUS) {
+    if near & CACTUS == 0 {
         return false;
     }
+    let (lo, hi) = crate::block_contact::cells(bounds, 1e-5);
     for x in lo[0]..=hi[0] {
         for y in lo[1]..=hi[1] {
             for z in lo[2]..=hi[2] {
