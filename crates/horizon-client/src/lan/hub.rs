@@ -2936,6 +2936,9 @@ impl Hub {
             if self.viewed_pass(ctx) {
                 return events;
             }
+            // ChunkMap.addEntity pairs a joining entity with the players there are; with none,
+            // a later viewer pairs it from its state then, so nothing is kept for one.
+            self.fresh_joined.remove(&self.config.dimension);
             if !self
                 .guests
                 .iter()
