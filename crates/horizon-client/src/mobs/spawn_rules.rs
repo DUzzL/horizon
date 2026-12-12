@@ -941,6 +941,7 @@ mod mod_spawn_rule_tests {
                     state("minecraft:grass_block", true),
                     state("minecraft:stone", true),
                 ],
+                contacts: Default::default(),
                 air: AIR,
                 woods: Default::default(),
                 sign_texts: Default::default(),

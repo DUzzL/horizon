@@ -10,25 +10,16 @@ impl ItemEntity {
         &mut self,
         mut world: &World,
         facts: &BlockFacts,
-        registry: &horizon_world::registry::BlockRegistry,
         can_be_hurt_by: &dyn Fn(&ItemStack, &str) -> bool,
         in_rain: bool,
     ) -> ItemEnvironmentTick {
-        self.environment_tick_inner(
-            &mut world,
-            facts,
-            registry,
-            can_be_hurt_by,
-            in_rain,
-            |_, _| false,
-        )
+        self.environment_tick_inner(&mut world, facts, can_be_hurt_by, in_rain, |_, _| false)
     }
     /// As `environment_tick`, allowing the caller to decide each actual damage attempt.
     pub fn environment_tick_with_hook(
         &mut self,
         mut world: &mut World,
         facts: &BlockFacts,
-        registry: &horizon_world::registry::BlockRegistry,
         can_be_hurt_by: &dyn Fn(&ItemStack, &str) -> bool,
         in_rain: bool,
         mut invulnerable: impl FnMut(&mut World, &str) -> bool,
@@ -36,7 +27,6 @@ impl ItemEntity {
         self.environment_tick_inner(
             &mut world,
             facts,
-            registry,
             can_be_hurt_by,
             in_rain,
             |world, damage| invulnerable(world, damage),
@@ -46,7 +36,6 @@ impl ItemEntity {
         &mut self,
         world: &mut W,
         facts: &BlockFacts,
-        registry: &horizon_world::registry::BlockRegistry,
         can_be_hurt_by: &dyn Fn(&ItemStack, &str) -> bool,
         in_rain: bool,
         mut invulnerable: impl FnMut(&mut W, &str) -> bool,
@@ -67,7 +56,7 @@ impl ItemEntity {
         // A cauldron is not a lava fluid, and removed items get no block effects.
         if self.health > 0 && !fire_immune {
             let contacts = usize::from(fluid == Fluid::Lava)
-                + lava_cauldron_contacts(world, registry, self.bounds());
+                + lava_cauldron_contacts(world, facts, self.bounds());
             if contacts > 0 {
                 self.fire_ticks = self.fire_ticks.max(300);
             }
@@ -84,7 +73,8 @@ impl ItemEntity {
                 }
             }
         }
-        let fire_damage = crate::motion::environment::fire_contact(world, registry, self.bounds());
+        let fire_damage =
+            crate::motion::environment::fire_contact_gated(world, facts, self.bounds());
         if fire_damage > 0.0 && !fire_immune {
             self.fire_ticks = self.fire_ticks.max(160);
             if can_be_hurt_by(&self.stack, "minecraft:in_fire")
@@ -95,7 +85,7 @@ impl ItemEntity {
         }
         // CactusBlock.entityInside: `entity.hurt(cactus, 1.0)`, a point a tick
         // (an item has no hurt cooldown), unless `canBeHurtBy` skips it.
-        if crate::motion::environment::cactus_contact(world, registry, self.bounds())
+        if crate::motion::environment::cactus_contact(world, facts, self.bounds())
             && can_be_hurt_by(&self.stack, "minecraft:cactus")
             && !invulnerable(world, "minecraft:cactus")
         {

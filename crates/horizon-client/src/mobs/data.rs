@@ -607,6 +607,7 @@ mod adjacent_flags_tests {
                 make_fact("minecraft:water", false, 0, Fluid::Water),
                 make_fact("mod:custom_fluid", false, 0, Fluid::Modded),
             ],
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
