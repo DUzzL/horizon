@@ -107,16 +107,39 @@ pub fn contacts_near(
     world.palette_bits(lo, hi, |blocks| section_contacts(blocks, table), state)
 }
 
-/// [`contacts_near`] for the cells of `bounds` itself (`floor(min)..=floor(max)`):
-/// they include the cells of `bounds` deflated by any inset, so one answer
-/// serves every scan of the box.
+/// [`contacts_near`] for the cells of `bounds` itself (`floor(min)..=floor(max)`),
+/// so one answer serves every scan of the box: they include the cells of
+/// `bounds` deflated by any inset up to [`MAX_INSET`] ([`around_cells`]).
 pub fn contacts_around(
     world: &crate::world::World,
     facts: &crate::blocks::BlockFacts,
     bounds: horizon_core::geometry::Aabb,
 ) -> u16 {
-    let (lo, hi) = cells(bounds, 0.0);
+    let (lo, hi) = around_cells(bounds);
     contacts_near(world, facts, lo, hi)
+}
+
+/// The largest inset a scan gated by [`contacts_around`] deflates its box by
+/// (`LivingEntity`'s 0.001; the others use 1.0E-5 or 1.0E-7).
+pub const MAX_INSET: f64 = 0.001;
+
+/// The cells [`contacts_around`] asks about: those of `bounds`, one wider on
+/// both sides of an axis where the box is thinner than twice [`MAX_INSET`].
+/// Deflating such a box turns it inside out, and `AABB.deflate` (like
+/// [`horizon_core::geometry::Aabb::new`]) sorts the corners, so a scan of a
+/// marker's point box on a whole coordinate reads the cell before
+/// `floor(min)` too.
+fn around_cells(bounds: horizon_core::geometry::Aabb) -> ([i32; 3], [i32; 3]) {
+    let (mut lo, mut hi) = cells(bounds, 0.0);
+    let (min, max) = (bounds.min_position(), bounds.max_position());
+    let extents = [max.x - min.x, max.y - min.y, max.z - min.z];
+    for (axis, extent) in extents.into_iter().enumerate() {
+        if extent < 2.0 * MAX_INSET {
+            lo[axis] = lo[axis].saturating_sub(1);
+            hi[axis] = hi[axis].saturating_add(1);
+        }
+    }
+    (lo, hi)
 }
 
 /// Whether the cells `lo..=hi` may hold a block whose contact bits meet `mask`
@@ -1622,5 +1645,38 @@ mod tests {
         // A box that is not a number is never kept.
         let nan = Aabb::new(Vec3::new(f64::NAN, 64.0, 5.7), Vec3::new(6.3, 65.8, 6.3));
         assert!(super::QuietBox::learn(&w, nan, key, facts).is_none());
+    }
+}
+
+#[cfg(test)]
+mod around_cells_tests {
+    use super::{MAX_INSET, around_cells, cells};
+    use horizon_core::geometry::{Aabb, Vec3};
+
+    /// The gate's cells hold every cell a scan of the box deflated by an inset
+    /// up to `MAX_INSET` reads, for a marker's point box and thin boxes on and
+    /// off whole coordinates, at section and chunk edges.
+    #[test]
+    fn the_gate_covers_every_inset_scan_of_a_thin_box() {
+        let corners = [0.0, 16.0, -16.0, 15.9995, 0.5, -0.0004];
+        let sizes = [0.0, 1.0e-6, 0.0015, 0.6];
+        for &at in &corners {
+            for &size in &sizes {
+                let bounds = Aabb::new(
+                    Vec3::new(at, at + 64.0, at),
+                    Vec3::new(at + size, at + 64.0 + size, at + size),
+                );
+                let (lo, hi) = around_cells(bounds);
+                for inset in [0.0, 1.0e-7, 1.0e-5, MAX_INSET] {
+                    let (scan_lo, scan_hi) = cells(bounds, inset);
+                    for axis in 0..3 {
+                        assert!(
+                            lo[axis] <= scan_lo[axis] && scan_hi[axis] <= hi[axis],
+                            "box at {at} size {size} inset {inset}: gate {lo:?}..={hi:?} misses scan {scan_lo:?}..={scan_hi:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
