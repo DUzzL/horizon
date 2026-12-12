@@ -10,10 +10,16 @@ pub(crate) fn in_powder_snow(m: &Mob, w: &MobWorld) -> bool {
 /// Whether a cell of the mob's box, shrunk by `1.0E-5`, holds a block whose
 /// contact bits meet `mask`; a box whose sections hold none reads no cell.
 pub(crate) fn touches(m: &Mob, w: &MobWorld, mask: u16) -> bool {
-    let (lo, hi) = crate::block_contact::cells(m.bounds(), 1e-5);
-    if !crate::block_contact::may_touch(w.world, w.facts, lo, hi, mask) {
+    let near = crate::block_contact::contacts_around(w.world, w.facts, m.bounds());
+    touches_in(m, w, mask, near)
+}
+
+/// [`touches`] with the box's [`crate::block_contact::contacts_around`] known.
+pub(crate) fn touches_in(m: &Mob, w: &MobWorld, mask: u16, near: u16) -> bool {
+    if near & mask == 0 {
         return false;
     }
+    let (lo, hi) = crate::block_contact::cells(m.bounds(), 1e-5);
     for x in lo[0]..=hi[0] {
         for y in lo[1]..=hi[1] {
             for z in lo[2]..=hi[2] {

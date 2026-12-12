@@ -103,6 +103,18 @@ pub fn contacts_near(
     world.palette_bits(lo, hi, |blocks| section_contacts(blocks, table), state)
 }
 
+/// [`contacts_near`] for the cells of `bounds` itself (`floor(min)..=floor(max)`):
+/// they include the cells of `bounds` deflated by any inset, so one answer
+/// serves every scan of the box.
+pub fn contacts_around(
+    world: &crate::world::World,
+    facts: &crate::blocks::BlockFacts,
+    bounds: horizon_core::geometry::Aabb,
+) -> u16 {
+    let (lo, hi) = cells(bounds, 0.0);
+    contacts_near(world, facts, lo, hi)
+}
+
 /// Whether the cells `lo..=hi` may hold a block whose contact bits meet `mask`
 /// ([`contacts_near`]).
 pub fn may_touch(

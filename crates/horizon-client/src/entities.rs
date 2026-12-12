@@ -908,15 +908,22 @@ impl ItemEntity {
 /// `LavaCauldronBlock.getEntityInsideCollisionShape`: the cauldron's solid
 /// shape plus its contents (12 pixels wide, from 4 through 15 pixels high).
 /// In particular, the rim and feet count too, but air above the contents does not.
-pub(crate) fn lava_cauldron_contacts(world: &World, facts: &BlockFacts, bounds: Aabb) -> usize {
+/// No cell is read when `near` (the box's [`crate::block_contact::contacts_around`])
+/// holds no lava cauldron.
+pub(crate) fn lava_cauldron_contacts(
+    world: &World,
+    facts: &BlockFacts,
+    bounds: Aabb,
+    near: u16,
+) -> usize {
     use horizon_core::geometry::ShapeOp;
     use horizon_items::blocks::contact::LAVA_CAULDRON;
     static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
-    let mut contacts = 0;
-    let (lo, hi) = crate::block_contact::cells(bounds, f64::from(1e-5_f32));
-    if !crate::block_contact::may_touch(world, facts, lo, hi, LAVA_CAULDRON) {
+    if near & LAVA_CAULDRON == 0 {
         return 0;
     }
+    let mut contacts = 0;
+    let (lo, hi) = crate::block_contact::cells(bounds, f64::from(1e-5_f32));
     for x in lo[0]..=hi[0] {
         for y in lo[1]..=hi[1] {
             for z in lo[2]..=hi[2] {
@@ -2334,7 +2341,9 @@ impl ArmorStand {
                     .any(|z| facts.get(world.block(x, y, z)).fluid == Fluid::Lava)
             })
         });
-        lava || crate::motion::environment::fire_contact_gated(world, facts, self.bounds()) > 0.0
+        let near = crate::block_contact::contacts_around(world, facts, self.bounds());
+        lava || crate::motion::environment::fire_contact_gated(world, facts, self.bounds(), near)
+            > 0.0
     }
     pub fn environment_tick_with_hook(
         &mut self,

@@ -1637,7 +1637,12 @@ pub(crate) fn effects_from_blocks(
             }
         }
     }
-    let _ = crate::block_contact::sweep_movements(&mut inside, &movements, visited, &mut effects);
+    // A mob that stood still sweeps the start box's own cells again, every one
+    // of them visited above (`MobInside` has no fluid of its own to be inside).
+    if tick_from != tick_to {
+        let _ =
+            crate::block_contact::sweep_movements(&mut inside, &movements, visited, &mut effects);
+    }
     let MobInside { m, level, .. } = inside;
     // `applyAndClear` for the part's queued writes, in the collector's order,
     // in this mob's tick, until it dies.
@@ -1812,9 +1817,11 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             effects.absorb_step(staged);
             crate::block_contact::inside_written(state, at, writes);
         }
+        // The walk reads `state` from the level the mob's tick only reads.
+        let name: &str = &self.w.facts.get(state).name;
         // PowderSnowBlock.entityInside: a burning mob destroys the
         // block (`canEntityGrief` for the mob), then EXTINGUISH puts it out.
-        if self.w.block_name(x, y, z) == "minecraft:powder_snow" {
+        if name == "minecraft:powder_snow" {
             if self.m.is_on_fire() && self.w.can_grief(self.m.id) {
                 self.events.push(MobEvent::BreakBlock {
                     pos: p,
@@ -1825,7 +1832,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             }
             self.m.extinguish_fire();
         }
-        match self.w.block_name(x, y, z) {
+        match name {
             "minecraft:cactus" => {
                 self.m
                     .damage(self.level, 1.0, Damage::of(DamageKind::Cactus));
@@ -2197,7 +2204,8 @@ fn base_tick(
     if m.species() == Species::Drowned {
         super::undead::drowned_update_swimming(m, w);
     }
-    let fire = crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds());
+    let near = crate::block_contact::contacts_around(w.world, w.facts, m.bounds());
+    let fire = crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds(), near);
     let lava = m.fluids.in_lava;
     let contact_at = m.position;
     if fire > 0.0 {
@@ -2317,16 +2325,18 @@ fn base_tick(
     // lava ignites to the full 160 / 300 ticks and its hit lands after the
     // invulnerable time of that tick has already dropped.
     let was_on_fire = m.fire_ticks > 0;
+    let near = crate::block_contact::contacts_around(w.world, w.facts, m.bounds());
     let (fire, lava) = if m.position == contact_at {
         (fire, lava)
     } else {
         (
-            crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds()),
-            touches_lava(m, w),
+            crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds(), near),
+            touches_lava(m, w, near),
         )
     };
     // LavaCauldronBlock.entityInside: LAVA_IGNITE and lavaHurt, as in lava.
-    let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.facts, m.bounds()) > 0;
+    let lava =
+        lava || crate::entities::lava_cauldron_contacts(w.world, w.facts, m.bounds(), near) > 0;
     // A dead mob's fire is not lit again, and a death from this contact is
     // counted from the next tick: the parity fuzzer's rows show a pig killed
     // in fire with DeathTime 0 on that tick and its Fire running down after.
@@ -2377,9 +2387,9 @@ fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
 /// Whether the mob's box (shrunk by `1.0E-5`) touches a lava block: the
 /// LAVA_IGNITE contact read where a teleport landed, whose own fluid check
 /// (`Enderman.canRandomlyTeleportTo`, a shulker's empty spot) keeps lava
-/// from the feet.
-fn touches_lava(m: &Mob, w: &MobWorld) -> bool {
-    freezing::touches(m, w, horizon_items::blocks::contact::LAVA)
+/// from the feet. `near` is the box's [`crate::block_contact::contacts_around`].
+fn touches_lava(m: &Mob, w: &MobWorld, near: u16) -> bool {
+    freezing::touches_in(m, w, horizon_items::blocks::contact::LAVA, near)
 }
 /// `Mob.playAmbientSound` on demand: a spawn egg or a mob bucket just placed `m`.
 pub fn ambient_sound(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
