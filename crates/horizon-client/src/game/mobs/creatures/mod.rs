@@ -317,17 +317,34 @@ pub(super) fn pickable_projectile_hit(id: u32) -> Option<usize> {
         .then(|| (id - PICKABLE_PROJECTILE_IDS) as usize)
 }
 
+/// The indices of the projectiles whose kind can be redirected, in list
+/// order: the only ones [`pickable_projectile_hitboxes_into`] can find, so
+/// each projectile's search goes over these instead of the whole list (every
+/// arrow in flight read every other projectile each tick).
+fn redirectable_projectile_indices(projectiles: &[Projectile]) -> Vec<usize> {
+    projectiles
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| super::deflect::redirectable_kind(&q.kind))
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// The boxes of the redirectable projectiles a projectile's tick can strike:
+/// of `candidates` ([`redirectable_projectile_indices`] of `projectiles`),
+/// those still alive and redirectable, not `skip` itself.
 fn pickable_projectile_hitboxes_into(
     projectiles: &[Projectile],
+    candidates: &[usize],
     alive: &[bool],
     skip: usize,
     out: &mut Vec<(Who, Aabb)>,
 ) {
     out.clear();
     out.extend(
-        projectiles
+        candidates
             .iter()
-            .enumerate()
+            .map(|&j| (j, &projectiles[j]))
             .filter(|(j, q)| *j != skip && alive[*j] && super::deflect::redirectable(q))
             .map(|(j, q)| (Who::Mob(PICKABLE_PROJECTILE_IDS + j as u32), q.aabb())),
     );
@@ -340,7 +357,8 @@ fn pickable_projectile_hitboxes(
     skip: usize,
 ) -> Vec<(Who, Aabb)> {
     let mut out = Vec::new();
-    pickable_projectile_hitboxes_into(projectiles, alive, skip, &mut out);
+    let candidates = redirectable_projectile_indices(projectiles);
+    pickable_projectile_hitboxes_into(projectiles, &candidates, alive, skip, &mut out);
     out
 }
 
@@ -4827,6 +4845,8 @@ impl Game<'_> {
         // tick's entity pass (a mob's shot) first ticks on the next one; a
         // player's or a dispenser's, which join before the pass, tick now.
         let through = self.ticked_entities_through;
+        // Nothing below adds to or removes from the list until the loop ends.
+        let redirectable = redirectable_projectile_indices(&projectiles);
         for i in 0..projectiles.len() {
             if projectiles[i].id > through {
                 continue;
@@ -4847,7 +4867,13 @@ impl Game<'_> {
                 || projectiles[i].arrow.is_some()
                     && horizon_client::arrows::reads_targets(&projectiles[i])
             {
-                pickable_projectile_hitboxes_into(&projectiles, &keep_flags, i, &mut winds);
+                pickable_projectile_hitboxes_into(
+                    &projectiles,
+                    &redirectable,
+                    &keep_flags,
+                    i,
+                    &mut winds,
+                );
             }
             let mut redirect = None;
             {
