@@ -1318,5 +1318,13 @@
     "path": "crates/horizon-client/src/lan/hub/tests/provenance_tests.rs",
     "reason": "runs 56000 clean clicks and repeated durable census cycles",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-antidupe.txt: runs 56000 clean clicks and repeated durable census cycles. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client-lib",
+    "target": "lib",
+    "test": "mobs::ai::contact_scan_tests::hazard_scan_bench",
+    "path": "crates/horizon-client/src/mobs/contact_scan_tests.rs",
+    "reason": "performance measurement; requires HORIZON_CONTACT_SCAN_BENCH=1 on an idle machine",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-contact-scans.txt: timing of the mob block-contact scans with and without the per-section hazard skip; run with HORIZON_CONTACT_SCAN_BENCH=1 --ignored --nocapture on an idle machine. Not selected by daily shards; the scans' results are covered by the other contact_scan_tests."
   }
 ]
