@@ -209,12 +209,13 @@ static JDK_UNIQUIFIER: std::sync::atomic::AtomicI64 =
 /// on the first shuffle that draws.
 static COLLECTIONS_RANDOM: std::sync::Mutex<Option<LegacyRandom>> = std::sync::Mutex::new(None);
 
-/// `Collections.shuffle(List)`: Fisher-Yates from the back,
-/// `for (i = size; i > 1; i--) swap(list, i - 1, r.nextInt(i))`, on the JDK's shared
-/// random, never a level's or an entity's. That random is `new Random()`,
-/// `seedUniquifier() ^ System.nanoTime()`; the wall clock stands in for `nanoTime`
-/// (neither repeats run to run), and the uniquifier counts only Horizon's own
-/// `new Random()`s, not the other ones a JVM makes first. Under `HORIZON_STILL` or
+/// The order `EntitySelector.sortAndLimit` gives `@r` and `sort=random`
+/// (`EntitySelectorParser.ORDER_RANDOM`, the JDK's `Collections.shuffle(List)`):
+/// Fisher-Yates from the back, `for (i = size; i > 1; i--) swap(list, i - 1, r.nextInt(i))`,
+/// on the JDK's shared random, never a level's or an entity's. That random is the
+/// JDK's `new Random()`: its own uniquifier XORed with the nanosecond clock. The wall
+/// clock stands in for that clock (neither repeats run to run), and the uniquifier
+/// counts only this random, not the others a JVM makes first. Under `HORIZON_STILL` or
 /// `HORIZON_TEST_SEEDS` the clock is left out, as in [`unique_seed`].
 pub fn collections_shuffle<T>(list: &mut [T]) {
     use horizon_core::random::RandomSource;
