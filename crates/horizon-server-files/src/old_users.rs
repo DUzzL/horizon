@@ -58,24 +58,37 @@ fn lookup(online: bool) -> Option<String> {
     online.then(profiles::discovery_url)
 }
 
-/// `OldUsersConverter.lookupPlayers` with its callback's lookup: the names that
-/// are not empty, each the offline profile without authentication, else the
-/// account the services know (asked for the name in lower case). A name the
-/// services do not know (`ProfileNotFoundException`) is left out with vanilla's
-/// warning, and pushed to `missing` when the caller wants those names (the
-/// player files' callback moves them); any other failure is vanilla's
-/// `ConversionError`, which ends the conversion before the json list is saved.
-/// The callback's `nameToIdCache().add` is not done here.
-fn lookup_players(
+/// One answer of [`lookup_players_each`].
+enum Looked {
+    /// The profile of a name.
+    Found(NameAndId),
+    /// A name the services do not know (`ProfileNotFoundException`).
+    NotFound(String),
+}
+
+/// Why [`lookup_players_each`] stopped.
+enum Stopped<E> {
+    /// The services did not answer for this name: vanilla's `ConversionError`.
+    Services(String, NoAnswer),
+    /// The callback's own error.
+    Callback(E),
+}
+
+/// `OldUsersConverter.lookupPlayers` with its callback: the names that are not
+/// empty, each the offline profile without authentication, else the account
+/// the services know (asked for the name in lower case). `each` gets every
+/// profile, and every name the services do not know after vanilla's warning,
+/// as its lookup comes back, so what it did before a later failure stays done;
+/// its error, or services that did not answer, end the lookups.
+fn lookup_players_each<E>(
     names: impl IntoIterator<Item = String>,
     discovery: Lookup<'_>,
     what: &str,
-    mut missing: Option<&mut Vec<String>>,
-) -> Result<Vec<NameAndId>, NoAnswer> {
-    let mut found = Vec::new();
+    mut each: impl FnMut(Looked) -> Result<(), E>,
+) -> Result<(), Stopped<E>> {
     for name in names.into_iter().filter(|name| !name.is_empty()) {
         let Some(discovery) = discovery else {
-            found.push(NameAndId::offline(&name));
+            each(Looked::Found(NameAndId::offline(&name))).map_err(Stopped::Callback)?;
             continue;
         };
         // The profile repository skips names that are not valid player names.
@@ -84,20 +97,42 @@ fn lookup_players(
         } else {
             Ok(None)
         };
-        match answer {
-            Ok(Some(user)) => found.push(user),
+        let looked = match answer {
+            Ok(Some(user)) => Looked::Found(user),
             Ok(None) => {
                 log::warn!("Could not lookup {what} for {name}");
-                if let Some(missing) = missing.as_mut() {
-                    missing.push(name);
-                }
+                Looked::NotFound(name)
             }
             Err(e) => {
                 log::warn!("Could not lookup {what} for {name}: the services {e}");
-                return Err(e);
+                return Err(Stopped::Services(name, e));
             }
-        }
+        };
+        each(looked).map_err(Stopped::Callback)?;
     }
+    Ok(())
+}
+
+/// `OldUsersConverter.lookupPlayers` for the four lists ([`lookup_players_each`]): the profiles found, the names
+/// the services do not know left out; services that did not answer are
+/// vanilla's `ConversionError`, which ends the conversion before the json list
+/// is saved. The callback's `nameToIdCache().add` is not done here.
+fn lookup_players(
+    names: impl IntoIterator<Item = String>,
+    discovery: Lookup<'_>,
+    what: &str,
+) -> Result<Vec<NameAndId>, NoAnswer> {
+    let mut found = Vec::new();
+    lookup_players_each(names, discovery, what, |looked| {
+        if let Looked::Found(user) = looked {
+            found.push(user);
+        }
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .map_err(|stopped| match stopped {
+        Stopped::Services(_, e) => e,
+        Stopped::Callback(never) => match never {},
+    })?;
     Ok(found)
 }
 
@@ -168,7 +203,7 @@ pub fn convert_user_banlist_in(dir: &Path, online: bool) -> bool {
                 let expires = parts.get(3).and_then(|s| parse_date(s));
                 let reason = parts.get(4).cloned();
                 if let Some(user) =
-                    lookup_players([key], discovery.as_deref(), "user banlist entry", None)?.pop()
+                    lookup_players([key], discovery.as_deref(), "user banlist entry")?.pop()
                 {
                     bans.add(BanEntry::with_created(
                         user, created, source, expires, reason,
@@ -230,7 +265,7 @@ fn convert_ops_list_with(dir: &Path, discovery: Lookup<'_>, level: i32) -> bool 
         OpList::new(dir.join("ops.json")),
         "oplist",
         |ops, text| {
-            for user in lookup_players(read_old_lines(text), discovery, "oplist entry", None)? {
+            for user in lookup_players(read_old_lines(text), discovery, "oplist entry")? {
                 ops.add(OpEntry {
                     user,
                     level,
@@ -262,7 +297,6 @@ pub fn convert_white_list_in(dir: &Path, online: bool) -> bool {
                 read_old_lines(text),
                 discovery.as_deref(),
                 "whitelist entry",
-                None,
             )? {
                 white.add(WhiteEntry { user });
             }
@@ -278,9 +312,10 @@ pub fn convert_white_list_in(dir: &Path, online: bool) -> bool {
 /// moves to `<world>/unknownplayers/<name>.dat`. Every resolved profile is
 /// pushed to `resolved` as it is found, for the caller's
 /// `nameToIdCache().add`. False on vanilla's `ConversionError`: services that
-/// did not answer, a folder that can't be made or a file that can't be moved.
-/// The files moved before the failure stay moved; the rest wait for the next
-/// try. True when there is no old player folder.
+/// did not answer, a folder that can't be made or a file that can't be moved,
+/// and an old player folder that can't be listed. The files moved before the
+/// failure stay moved; the rest wait for the next try. True when there is no
+/// old player folder.
 pub fn convert_players_in(world: &Path, online: bool, resolved: &mut Vec<NameAndId>) -> bool {
     convert_players_with(world, lookup(online).as_deref(), resolved)
 }
@@ -298,54 +333,63 @@ fn convert_players_with(
     }
     let new_dir = old_dir.join("data");
     let unknown_dir = world.join("unknownplayers");
+    let failed = |e: String| {
+        log::error!("Conversion failed, please try again later: {e}");
+        false
+    };
     // `listFiles`: every entry, folders included, whose name ends in `.dat`
-    // in any case; the name is what comes before those four characters.
+    // in any case; the name is what comes before those four characters. A
+    // folder that can't be listed (vanilla's `null`, which it does not catch)
+    // fails this try instead of passing as one with nothing to convert.
+    let entries = match std::fs::read_dir(&old_dir) {
+        Ok(entries) => entries,
+        Err(e) => return failed(format!("Could not list {}: {e}", old_dir.display())),
+    };
     let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&old_dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if file_name.to_lowercase().ends_with(".dat") {
-                let name = &file_name[..file_name.len() - ".dat".len()];
-                if !name.is_empty() {
-                    names.push(name.to_owned());
-                }
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return failed(format!("Could not list {}: {e}", old_dir.display())),
+        };
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.to_lowercase().ends_with(".dat") {
+            let name = &file_name[..file_name.len() - ".dat".len()];
+            if !name.is_empty() {
+                names.push(name.to_owned());
             }
         }
     }
-    let result = (|| {
-        let mut unknown = Vec::new();
-        let found = lookup_players(
-            names.iter().cloned(),
-            discovery,
-            "user uuid",
-            Some(&mut unknown),
-        )
-        .map_err(|e| format!("Could not request a user from backend systems: the services {e}"))?;
-        for profile in found {
-            // The callback's `getFileNameForProfile`: the first listed name
-            // equal to the profile's, ignoring case.
-            let file = names
-                .iter()
-                .find(|n| n.to_lowercase() == profile.name.to_lowercase())
-                .ok_or_else(|| {
-                    format!("Could not find the filename for {} anymore", profile.name)
-                })?;
-            let new_name = uuid_string(profile.id);
-            resolved.push(profile);
-            move_player_file(&old_dir, &new_dir, file, &new_name)?;
+    // The callback's `getFileNameForProfile`: the first listed name equal to
+    // the profile's, ignoring case.
+    let file_name_for = |profile: &str| {
+        names
+            .iter()
+            .find(|n| n.to_lowercase() == profile.to_lowercase())
+            .cloned()
+            .ok_or_else(|| format!("Could not find the filename for {profile} anymore"))
+    };
+    let result = lookup_players_each(names.iter().cloned(), discovery, "user uuid", |looked| {
+        match looked {
+            // `onProfileLookupSucceeded`.
+            Looked::Found(profile) => {
+                let file = file_name_for(&profile.name)?;
+                let new_name = uuid_string(profile.id);
+                resolved.push(profile);
+                move_player_file(&old_dir, &new_dir, &file, &new_name)
+            }
+            // `onProfileLookupFailed` for a `ProfileNotFoundException`.
+            Looked::NotFound(name) => {
+                let file = file_name_for(&name)?;
+                move_player_file(&old_dir, &unknown_dir, &file, &file)
+            }
         }
-        // `onProfileLookupFailed` for a `ProfileNotFoundException`.
-        for name in unknown {
-            move_player_file(&old_dir, &unknown_dir, &name, &name)?;
-        }
-        Ok::<(), String>(())
-    })();
+    });
     match result {
         Ok(()) => true,
-        Err(e) => {
-            log::error!("Conversion failed, please try again later: {e}");
-            false
-        }
+        Err(Stopped::Services(name, e)) => failed(format!(
+            "Could not request user {name} from backend systems: the services {e}"
+        )),
+        Err(Stopped::Callback(e)) => failed(e),
     }
 }
 
