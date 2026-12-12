@@ -53,7 +53,19 @@ pub fn of(name: &str) -> u16 {
     }
 }
 
-/// The bits of each of `states`, by state id.
-pub fn table(states: &[super::StateFacts]) -> Box<[u16]> {
-    states.iter().map(|state| of(&state.name)).collect()
+/// The bits of each state, by state id, and an id no other table built in
+/// this process has: a cache of what a table answered keys on the id, which,
+/// unlike the table's address, a later table never reuses.
+pub struct Table {
+    pub id: u64,
+    pub bits: Box<[u16]>,
+}
+
+/// The [`Table`] of `states`.
+pub fn table(states: &[super::StateFacts]) -> Table {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Table {
+        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        bits: states.iter().map(|state| of(&state.name)).collect(),
+    }
 }
