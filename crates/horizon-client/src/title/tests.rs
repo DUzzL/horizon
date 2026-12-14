@@ -1362,9 +1362,9 @@ fn icon_buttons_show_their_tooltip_while_hovered() {
     // MenuTooltipPositioner puts the text 12 right of the pointer and at
     // 195 + 3 + round(lerp(13 / 20, 17, 5)) = 198 + 9 = 207.
     for (id, text, top_left) in [
-        (5, "Friends", (240.0, 207.0)),
-        (6, "Change Language", (264.0, 207.0)),
-        (7, "Accessibility Settings", (288.0, 207.0)),
+        (5, "Friends", (228.0, 207.0)),
+        (6, "Change Language", (252.0, 207.0)),
+        (7, "Accessibility Settings", (276.0, 207.0)),
     ] {
         let mouse = button_middle(&f.title, id);
         let (tooltip, drawn) = draw_hovered(&f.title, &atlas, mouse, &mut frame);
@@ -2189,6 +2189,87 @@ pub(super) fn only_world(f: &Fixture) -> WorldEntry {
     let worlds = list_worlds(&f.title.saves);
     assert_eq!(worlds.len(), 1);
     worlds[0].clone()
+}
+
+fn storage_world(f: &Fixture, version: i32) {
+    crate::save::write_dat(
+        &f.title.saves.join("Old/level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String("Old".into())),
+                ("version", Tag::Int(version)),
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            ]),
+        )]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn mcregion_world_requires_conversion_before_play() {
+    for version in [19132, 19133] {
+        let mut f = Fixture::new();
+        storage_world(&f, version);
+        let world = only_world(&f);
+        assert!(!world.corrupted);
+        f.select();
+        let buttons = f.title.buttons(480.0, 262.0);
+        let enabled = |id| buttons.iter().find(|b| b.id == id).unwrap().enabled;
+        let actions = [10, 13, 15, 14].map(enabled);
+        let [play, edit, recreate, delete] = actions;
+        println!("storage-actions {version} {play} {edit} {recreate} {delete}");
+        let anvil = version == 19133;
+        assert_eq!(actions, [anvil, anvil, anvil, true]);
+        if !anvil {
+            let info = world_info(&world);
+            assert_eq!(info.plain(), "Must be converted!");
+            assert_eq!(info.spans[0].style.color, Some(crate::text::RED));
+            assert_eq!(f.title.play(world), Action::None);
+            assert!(matches!(f.title.mode, Mode::Select { .. }));
+        }
+    }
+}
+
+#[test]
+fn mcregion_restore_returns_to_the_selector_or_request_origin() {
+    for requested in [false, true] {
+        let mut f = Fixture::new();
+        storage_world(&f, 19132);
+        let dir = f.title.saves.join("Old");
+        let file = dir.join("level.dat");
+        let saved = fs::read(&file).unwrap();
+        fs::rename(&file, dir.join("level.dat_old")).unwrap();
+        fs::write(&file, b"truncated").unwrap();
+        if requested {
+            assert!(f.title.ask_world_request("Old", "Clock Mod".into()));
+            assert_eq!(f.click("Yes"), Action::None);
+        } else {
+            f.select();
+            assert_eq!(f.click("Attempt to Recover"), Action::None);
+        }
+        f.click("Attempt to Restore");
+        f.finish_backup();
+        assert!(matches!(
+            f.title.mode,
+            Mode::Recovered { success: true, .. }
+        ));
+        assert_eq!(f.click("Continue"), Action::None);
+        if requested {
+            assert!(matches!(f.title.mode, Mode::Main));
+        } else {
+            let Mode::Select {
+                worlds,
+                selected: Some(index),
+            } = &f.title.mode
+            else {
+                panic!("expected the refreshed world list");
+            };
+            assert!(worlds[*index].manual_conversion);
+            assert!(!worlds[*index].can_play());
+        }
+        assert_eq!(fs::read(file).unwrap(), saved);
+    }
 }
 
 #[test]
@@ -3269,4 +3350,95 @@ fn a_world_opened_by_path_holding_a_link_is_refused() {
         .to_string();
     assert!(why.contains("Found forbidden symlinks"), "{why}");
     assert!(world_management::validate_world_folder(&dir.path().join("linked")).is_err());
+}
+
+/// A world folder stamped `version` in its level.dat (`OptimizeWorldScreen.create` tests).
+fn optimize_world(f: &Fixture, folder: &str, version: i32) {
+    crate::save::write_dat(
+        &f.title.saves.join(folder).join("level.dat"),
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("LevelName", Tag::String(folder.into())),
+                ("version", Tag::Int(19133)),
+                ("DataVersion", Tag::Int(version)),
+                ("GameType", Tag::Int(1)),
+                (
+                    "WorldGenSettings",
+                    Tag::compound([("seed", Tag::Long(123456))]),
+                ),
+                (
+                    "Version",
+                    Tag::compound([("Name", Tag::String("26.3".into()))]),
+                ),
+            ]),
+        )]),
+    )
+    .unwrap();
+}
+fn optimize_entry(folder: &str) -> WorldEntry {
+    WorldEntry {
+        folder: folder.to_owned(),
+        name: folder.to_owned(),
+        game_mode: 1,
+        hardcore: false,
+        modified: std::time::SystemTime::now(),
+        commands: true,
+        version: String::new(),
+        locked: false,
+        corrupted: false,
+        incompatible: None,
+        file_fixing: false,
+        downgrade: false,
+        experimental: false,
+        manual_conversion: false,
+    }
+}
+fn saved_version(f: &Fixture, folder: &str) -> i32 {
+    let root = crate::save::read_dat(&f.title.saves.join(folder).join("level.dat")).unwrap();
+    horizon_world::datafix::files::data_version(root.get("Data").unwrap(), -1)
+}
+
+#[test]
+fn optimize_stamps_level_data_when_the_run_opens() {
+    let mut f = Fixture::new();
+    let old = horizon_world::DATA_VERSION - 1;
+    optimize_world(&f, "World", old);
+    f.title.begin_optimize(optimize_entry("World"), false);
+    assert!(matches!(f.title.mode, Mode::Optimize { .. }));
+    assert_eq!(
+        saved_version(&f, "World"),
+        horizon_world::DATA_VERSION,
+        "level.dat is stamped at create, before the upgrader finishes"
+    );
+    f.title.end_optimize(false);
+}
+
+#[test]
+fn optimize_refuses_a_world_whose_enabled_pack_stems_do_not_load() {
+    let mut f = Fixture::new();
+    let old = horizon_world::DATA_VERSION - 1;
+    optimize_world(&f, "World", old);
+    let pack = f.title.saves.join("World/datapacks/broken");
+    fs::create_dir_all(pack.join("data/minecraft/dimension")).unwrap();
+    fs::write(
+        pack.join("pack.mcmeta"),
+        format!(
+            r#"{{"pack":{{"pack_format":{},"description":"broken"}}}}"#,
+            horizon_core::version::DATA_PACK_FORMAT.0
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pack.join("data/minecraft/dimension/broken.json"),
+        "{ not json",
+    )
+    .unwrap();
+    f.title.begin_optimize(optimize_entry("World"), false);
+    assert!(matches!(f.title.mode, Mode::Main));
+    assert_eq!(
+        saved_version(&f, "World"),
+        old,
+        "a refused optimize does not stamp"
+    );
 }

@@ -14,7 +14,7 @@ again restores vanilla's behaviour completely.
 | Dynamic lights: item glow, nearest sources | `crates/horizon-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
 | HUD drawing (a native mod's minimap, corner stacking) | `crates/horizon-client/src/extras_hud.rs` |
 | Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
-| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`; its game glue (connect, join, leave, the countdown) in `game/interface/extras/reconnect.rs` |
+| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`, a hook on the engine's connection lifecycle (`horizon_hooks`: `connecting`, `joined`, `left`, `ended`), registered in `game/interface/player_hooks.rs`; the engine shows and runs the attempt it plans (`last_server.rs`, `game/world/world_session.rs`); `game/interface/extras/reconnect.rs` hands it the setting |
 | Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
 | Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
 | Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
@@ -167,6 +167,17 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
   changes either way. Streaming sounds (music, records) are untouched
   (`sound_engine.rs`, `listener_reserve`). Client-only.
 
+### macOS Shift hotbar scroll fix (`macosShiftHotbarScrollFix`, default off, macOS only)
+- On macOS, holding Shift turns a vertical wheel scroll into a horizontal one
+  with the same sign, and vanilla negates a horizontal-only scroll for the
+  hotbar, so Shift plus the wheel runs backwards (MC-266429).
+- On, while Shift is held on macOS, a horizontal-only wheel scroll keeps its
+  sign for the hotbar and for the spectator menu, which reads the same wheel
+  value in vanilla, so the slot changes in the direction scrolled.
+- Off, the default, the wheel is vanilla's in every case. The switch is on
+  Options, Controls, below vanilla's rows, and the choice is saved in
+  `horizon-extras.txt`.
+
 ### Mouse Tweaks controls (`mouseTweaks`, default off; `mouseTweaksWheel`, default on)
 In the player inventory, chest-like containers (chests, barrels, ender chests,
 shulker boxes, hoppers, dispensers and droppers), furnaces (also blast furnaces
@@ -314,6 +325,14 @@ of P1: the others follow P1's answer.
   are planned finer, at the cost of more tiles while the zoom is held
   (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
   while the zoom is still held.
+
+### 3D title banner parallax (`titleBannerParallax`, default off)
+- Off — the default — the title screen's 3D `"RUST EDITION"` banner stays at neutral
+  perspective (matching vanilla's static placement and silhouette).
+- On (`titleBannerParallax:true` under Extras → Menus), after a minute idle on the
+  main title screen (`60 s → 240 s`, excluding time spent in sub-screens), the
+  banner smoothly wakes into cursor-following 3D parallax (`±3.2°` yaw, `±2.5°`
+  pitch). Custom resource-pack `edition.png` textures remain untouched.
 
 ## Shared rules
 

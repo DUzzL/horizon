@@ -1,6 +1,9 @@
 //! Command execution (the `execute` side of each vanilla command class):
 //! entity selectors resolved against the game, vanilla feedback and errors.
 mod admin;
+mod clear;
+#[cfg(test)]
+mod clear_give_enchant_tests;
 mod clone_payload;
 mod command_host;
 pub(super) mod compute;
@@ -27,9 +30,13 @@ mod profiles;
 pub(in crate::game) use profiles::save_all_command_tests::{server_with_two_operators, world};
 pub(in crate::game) mod provenance;
 mod raid;
+pub(in crate::game) mod region_scatter;
+mod say;
 mod selector_bounds;
 mod summon;
 mod targets;
+#[cfg(test)]
+mod team_chat_tests;
 mod terrain_cmds;
 mod test_locate;
 mod test_runs;
@@ -48,7 +55,7 @@ use horizon_client::{
     items::ItemStack,
     text::{self, Style, Text},
 };
-use horizon_core::{geometry::Vec3, java_number::float_to_string, random::RandomSource};
+use horizon_core::{geometry::Vec3, java_number::float_to_string};
 use horizon_protocol::packets::play::{self, Clientbound as C};
 use horizon_world::registry::BlockStateId;
 
@@ -355,23 +362,43 @@ impl Game<'_> {
         }
         self.system_message(message);
     }
-    /// `sendSuccess(message, false)`: the source is told (when it takes
-    /// success feedback), the operators are not.
-    pub(super) fn feedback_unbroadcast(&mut self, message: Text) {
+    /// `CommandSourceStack.sendSuccess(message, broadcast)`: routes success feedback to
+    /// the originating source (when it accepts success) and, when `broadcast` is true, to
+    /// other operators (`send_command_feedback`) and the server log (`log_admin_commands`).
+    pub(in crate::game) fn send_success(&mut self, message: Text, broadcast: bool) {
         if self.command_source.is_some_and(|s| s.silent) {
             return;
         }
-        if let Some(block) = self.command_source.and_then(|s| s.block) {
-            self.command_block_success(block, message, false);
-            return;
-        }
-        if let Some(cart) = self.command_source.and_then(|s| s.cart) {
-            self.cart_command_success(cart, message, false);
+        if let Some(source) = self.command_source
+            && (source.block.is_some() || source.cart.is_some())
+        {
+            let entity_name = broadcast
+                .then(|| source.entity.map(|entity| self.target_name(entity)))
+                .flatten();
+            let origin = execute::Source {
+                dimension: source.origin_dimension,
+                ..source
+            };
+            self.with_source(origin, |game| {
+                if let Some(block) = source.block {
+                    game.command_block_success(block, message, broadcast, entity_name);
+                } else if let Some(cart) = source.cart {
+                    game.cart_command_success(cart, message, broadcast, entity_name);
+                }
+            });
             return;
         }
         if self.accepts_success() {
-            self.system_message(message);
+            self.system_message(message.clone());
         }
+        if broadcast {
+            self.broadcast_to_admins(message);
+        }
+    }
+    /// `sendSuccess(message, false)`: the source is told (when it takes
+    /// success feedback), the operators are not.
+    pub(super) fn feedback_unbroadcast(&mut self, message: Text) {
+        self.send_success(message, false);
     }
     /// `CommandSource.acceptsSuccess`: a player's source takes success feedback while
     /// `send_command_feedback` is on; the server console's and an RCON client's always do.
@@ -384,33 +411,16 @@ impl Game<'_> {
     }
     /// sendSuccess honouring `send_command_feedback`.
     pub(super) fn feedback(&mut self, message: Text) {
-        if self.command_source.is_some_and(|s| s.silent) {
-            return;
-        }
-        if let Some(block) = self.command_source.and_then(|s| s.block) {
-            self.command_block_success(block, message, true);
-            return;
-        }
-        if let Some(cart) = self.command_source.and_then(|s| s.cart) {
-            self.cart_command_success(cart, message, true);
-            return;
-        }
-        if self.accepts_success() {
-            self.system_message(message.clone());
-        }
-        self.broadcast_to_admins(message);
+        let broadcast = !message
+            .translation_key()
+            .is_some_and(|k| admin::QUIET.contains(&k));
+        self.send_success(message, broadcast);
     }
     /// `CommandSourceStack.broadcastToAdmins` for a command block or a command
     /// minecart called `name`: `[name: message]`, gray and italic, for every
     /// operator when `send_command_feedback` and for a dedicated server's console when
     /// `log_admin_commands`. Queued: `send_admin_feedback` sends it.
     pub(super) fn broadcast_source_to_admins(&mut self, name: Text, message: Text) {
-        if message
-            .translation_key()
-            .is_some_and(|k| admin::QUIET.contains(&k))
-        {
-            return;
-        }
         let line = Text::translate("chat.type.admin", &[name, message])
             .with_color(text::GRAY)
             .italic();
@@ -447,9 +457,8 @@ impl Game<'_> {
             .ui
             .rules
             .bool_at(horizon_client::gamerules::vanilla::SEND_COMMAND_FEEDBACK);
-        // MinecraftServer.sendSystemMessage, unless the server is the source.
-        let console = self.console_broadcast.is_none()
-            && player
+        // MinecraftServer.sendSystemMessage, unless the server console itself is the source.
+        let console = ((self.console_broadcast.is_none() && player) || self.rcon_source)
             && self.is_dedicated_server()
             && self
                 .ui
@@ -471,11 +480,7 @@ impl Game<'_> {
             Some(broadcast) => broadcast,
             None => self.lan_acting.is_some() || self.lan.is_some(),
         };
-        if !informs
-            || message
-                .translation_key()
-                .is_some_and(|k| admin::QUIET.contains(&k))
-        {
+        if !informs {
             return;
         }
         if !to_operators && !to_console {
@@ -583,7 +588,10 @@ impl Game<'_> {
                 None => Text::empty(),
             },
             // ItemEntity.getName: its CustomName, else the stack's item name
-            // (`getItemName`: `minecraft:item_name`, else the item's own).
+            // (`getItemName`: `minecraft:item_name`, else the item's own
+            // description). An authored `item_name` keeps its component; a
+            // default carries its translation key, with no baked-in literal
+            // in one language, so each reader's language resolves it.
             Target::Item(id) => {
                 if let Some(c) = self.persist_raw(id).and_then(|r| r.get("CustomName")) {
                     return horizon_client::scoreboard::comp_text(
@@ -591,11 +599,13 @@ impl Game<'_> {
                     );
                 }
                 let stack = self.dropped.iter().find(|i| i.id == id).map(|i| &i.stack);
-                match stack.and_then(|s| s.item_name()) {
-                    Some(name) => Text::literal(name),
+                match stack.and_then(|s| s.item_name_text()) {
+                    Some(name) => name,
                     None => {
-                        let item = stack.map(|s| s.item.to_string()).unwrap_or_default();
-                        Text::literal(self.pack.names.display_item(&item))
+                        // A missing stack is vanilla's `ItemStack.EMPTY`:
+                        // the air item's name.
+                        let item = stack.map_or("minecraft:air", |s| &*s.item);
+                        Text::translate(&self.item_description_key(item), &[])
                     }
                 }
             }
@@ -650,6 +660,13 @@ impl Game<'_> {
     }
     /// EntitySelector.findEntities.
     pub(super) fn select(&mut self, s: &Selector) -> Vec<Target> {
+        // Picked among every region's players (region_scatter.rs): the ones of them this game holds.
+        if let Some(uuids) = self.pinned(s) {
+            return uuids
+                .into_iter()
+                .filter_map(|u| self.target_by_uuid(u))
+                .collect();
+        }
         if let Some(name) = &s.player_name {
             return self.player_named(name).into_iter().collect();
         }
@@ -718,12 +735,9 @@ impl Game<'_> {
         match s.sort {
             Sort::Nearest => out.sort_by(|a, b| a.1.total_cmp(&b.1)),
             Sort::Furthest => out.sort_by(|a, b| b.1.total_cmp(&a.1)),
-            Sort::Random => {
-                for i in (1..out.len()).rev() {
-                    let j = self.world.random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
-                    out.swap(i, j);
-                }
-            }
+            // EntitySelectorParser.ORDER_RANDOM: `Collections.shuffle(c)`, on the JDK's shared
+            // random, so the level random draws nothing.
+            Sort::Random => horizon_client::random_source::collections_shuffle(&mut out),
             Sort::Arbitrary => {}
         }
         out.into_iter()
@@ -753,13 +767,10 @@ impl Game<'_> {
         let level = self.experience.level;
         // A selector asks a candidate's type repeatedly; fill the mob id cache once for this
         // selection so `target_type` does not scan every mob for every candidate.
-        if candidates.len() >= 4
-            && candidates
-                .iter()
-                .any(|t| matches!(t, Target::Mob(_)))
-        {
+        if candidates.len() >= 4 && candidates.iter().any(|t| matches!(t, Target::Mob(_))) {
             self.mob_index.rebuild(&self.mobs);
         }
+        let candidates = self.filter_alive_candidates(s, candidates);
         // EntitySelector tests the type before any predicate. With no scores=
         // or team= (whose holders may be made as they are read), the rest of
         // the extra filter is a pure test of each candidate, so the ones of
@@ -1041,18 +1052,18 @@ impl Game<'_> {
         self.enter_command_level(back);
         Some(result)
     }
+    /// `EntityType.is(TagKey)`: whether entity type `ty` is in entity type tag `tag` as this
+    /// world binds it, nested tags flattened and data packs applied (the selector's
+    /// `type=#tag` in `EntitySelectorOptions`, `Entity.isInvulnerableToBase`'s
+    /// `#fall_damage_immune`). A tag id without a namespace is `minecraft:`'s.
     pub(in crate::game) fn entity_tag_matches(&self, tag: &str, ty: &str) -> bool {
-        let path = self.options.resources.join(format!(
-            "data/minecraft/tags/entity_type/{}.json",
-            tag.trim_start_matches("minecraft:")
-        ));
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap_or_default())
-            .ok()
-            .is_some_and(|v| {
-                v["values"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(ty)))
-            })
+        let tags = self.entity_type_tags();
+        let members = if tag.contains(':') {
+            tags.get(tag)
+        } else {
+            tags.get(&format!("minecraft:{tag}"))
+        };
+        members.is_some_and(|m| m.contains(ty))
     }
     /// EntityArgument.getEntities / getPlayers / getEntity / getPlayer.
     pub(super) fn entities(&mut self, ctx: &Context, name: &str, players: bool) -> R<Vec<Target>> {
@@ -1129,6 +1140,8 @@ impl Game<'_> {
             "advancement" => self.cmd_advancement(ctx),
             "gamerule" => self.cmd_gamerule(ctx),
             "difficulty" => self.cmd_difficulty(ctx),
+            "tps" => self.cmd_tps(),
+            "mspt" => self.cmd_mspt(),
             "seed" => {
                 let seed = self.level.seed.to_string();
                 let value = Text::copyable(seed);
@@ -1221,6 +1234,9 @@ impl Game<'_> {
                 self.cmd_warden_spawn_tracker(level)
             }
             "serverpack.push" | "serverpack.pop" => self.cmd_serverpack(id, ctx),
+            "spawn_armor_trims.all" | "spawn_armor_trims.pattern" => {
+                self.cmd_spawn_armor_trims(id, ctx)
+            }
             "say" | "me" | "msg" => self.cmd_say(id, ctx),
             "list" => self.cmd_list(ctx),
             _ => Err(err("command.failed", &[])),
@@ -1321,17 +1337,36 @@ impl Game<'_> {
             extra: None,
         })
     }
-    /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
-    /// a written book's title, a potion's effect name, a lodestone compass, else the item's
-    /// translated name) in brackets, in the rarity colour and showing the
-    /// stack on hover unless it is empty.
-    pub(super) fn stack_display_name(&self, s: &ItemStack) -> Text {
+    /// `Item.getDescriptionId`: a block item's is the block's. With neither key
+    /// translated (a content mod item without a lang entry), the item is a block
+    /// item when a block shares its id; vanilla then shows the untranslated key.
+    pub(super) fn item_description_key(&self, item: &str) -> String {
+        let (namespace, path) = item.split_once(':').unwrap_or(("minecraft", item));
+        let item_key = format!("item.{namespace}.{path}");
+        let block_key = format!("block.{namespace}.{path}");
+        if self.pack.names.get(&item_key).is_some() {
+            item_key
+        } else if self.pack.names.get(&block_key).is_some()
+            || self.pack.assets.registry.default_state(item).is_some()
+        {
+            block_key
+        } else {
+            item_key
+        }
+    }
+    /// `ItemStack.getHoverName` as `Text`: the custom name, a part's
+    /// `item_name`, else vanilla's hover name (potion contents, lodestone
+    /// compass, `item_name` component, written book title, shield color,
+    /// player head, ominous banner, or the item's translated name).
+    pub(in crate::game) fn stack_hover_name_text(&self, s: &ItemStack) -> Text {
         let item = &*s.item;
-        let empty = item == "minecraft:air" || s.count == 0;
-        let custom = s.data().and_then(|data| data.custom_name.as_ref());
-        let hover = if let Some(c) = custom {
-            horizon_client::component::name_text(c)
-        } else if let Some(key) = horizon_client::brewing::contents_name_key(s) {
+        if let Some(c) = s.data().and_then(|data| data.custom_name.as_ref()) {
+            return horizon_client::component::name_text(c);
+        }
+        if let Some(name) = self.part_item_name(s) {
+            return name;
+        }
+        if let Some(key) = horizon_client::brewing::contents_name_key(s) {
             // A potion's or tipped arrow's own name, over its `item_name`.
             Text::translate(&key, &[])
         } else if item == "minecraft:compass"
@@ -1346,6 +1381,11 @@ impl Game<'_> {
             // renaming shows here as it does on the tooltip's first line, and
             // a content mod's default name for its item as well.
             name
+        } else if s
+            .data()
+            .is_some_and(|d| d.other("!minecraft:item_name").is_some())
+        {
+            Text::empty()
         } else if let Some(title) = s
             .data()
             .and_then(|d| d.written.as_ref())
@@ -1361,23 +1401,18 @@ impl Game<'_> {
         } else if let Some(head) = horizon_client::item_tooltip::player_head_name(s) {
             head.text()
         } else {
-            // Item.getDescriptionId: a block item's is the block's. With neither key
-            // translated (a content mod item without a lang entry), the item is a block
-            // item when a block shares its id; vanilla then shows the untranslated key.
-            let (namespace, path) = item.split_once(':').unwrap_or(("minecraft", item));
-            let item_key = format!("item.{namespace}.{path}");
-            let block_key = format!("block.{namespace}.{path}");
-            let key = if self.pack.names.get(&item_key).is_some() {
-                item_key
-            } else if self.pack.names.get(&block_key).is_some()
-                || self.pack.assets.registry.default_state(item).is_some()
-            {
-                block_key
-            } else {
-                item_key
-            };
-            Text::translate(&key, &[])
-        };
+            Text::translate(&self.item_description_key(item), &[])
+        }
+    }
+    /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
+    /// a part's `item_name`, a written book's title, a potion's effect name,
+    /// a lodestone compass, else the item's translated name) in brackets, in
+    /// the rarity colour and showing the stack on hover unless it is empty.
+    pub(super) fn stack_display_name(&self, s: &ItemStack) -> Text {
+        let item = &*s.item;
+        let empty = item == "minecraft:air" || s.count == 0;
+        let custom = s.data().and_then(|data| data.custom_name.as_ref());
+        let hover = self.stack_hover_name_text(s);
         // Component.empty().append(getHoverName()), italic for a custom name.
         let mut name = Text::empty().append(hover);
         if custom.is_some() {
@@ -1419,7 +1454,7 @@ impl Game<'_> {
         let id = input.id;
         let count = Self::int(ctx, "count").unwrap_or(1);
         let targets = self.entities(ctx, "targets", true)?;
-        let max_stack = self.items().get(&id).map_or(64, |i| i.max_stack) as i32;
+        let max_stack = self.stack_max_size_of(&id, extra.as_deref()) as i32;
         // A native mod's item can stack far past vanilla's 99: saturate rather
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);
@@ -1689,11 +1724,11 @@ impl Game<'_> {
                 }
             }
             Target::Mob(id) => {
-                // Entity.teleport: stopRiding() before the entity is placed,
-                // which a command's transition always does (a command's
-                // transition is never asPassenger). A rider moved without this
-                // is seated again by the next sync, so nothing moves.
+                // Entity.teleport: stopRiding() before the entity is placed (a
+                // command's transition is never asPassenger; a rider moved without
+                // it is seated again by the next sync), and no distance is walked.
                 self.dismount_mob(id);
+                self.sculk_mob_teleported(id, v);
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                     m.ai.nav.stop();
                     m.velocity = teleport_velocity(m.velocity, relative, m.extra.fall_flying);
@@ -1932,6 +1967,39 @@ impl Game<'_> {
         turn_riders: bool,
         motion: TeleportMotion,
     ) -> R<bool> {
+        // A region's player is moved by their own region at its next tick, as a task, when the place is not in
+        // this region's part of its level: another region's, nobody's, or another level's (game/runtime/
+        // region_tasks.rs). No region comes home for it.
+        if let Some(uuid) = self.guest_uuid_of(t)
+            && let Some(link) = self.regions.link.as_ref()
+        {
+            let chunk = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
+            let here = level == self.dim
+                && link
+                    .shared
+                    .map
+                    .owner_of_chunk(chunk)
+                    .is_some_and(|o| o.id == link.id)
+                && self.world.chunks.contains_key(&chunk);
+            if !here {
+                self.regions.tasks.entity(
+                    uuid,
+                    move |owner| {
+                        owner.teleport_player_task(
+                            uuid,
+                            super::region_tasks::Arrival {
+                                dim: level,
+                                position: pos,
+                                rotation,
+                                keep_motion: false,
+                            },
+                        );
+                    },
+                    None,
+                );
+                return Ok(true);
+            }
+        }
         match self.teleport_target_across(t, level, pos, rotation, turn_riders, motion) {
             Ok(Some(moved)) => return Ok(moved),
             Ok(None) => {}
@@ -1966,11 +2034,25 @@ impl Game<'_> {
             .push(super::server_travel::LevelTeleport {
                 conn,
                 dim: level,
+                from: None,
                 at: pos,
                 rotation,
                 vehicle: None,
+                hurt: None,
             });
         Ok(true)
+    }
+    /// The UUID of the player a target is, when it is one held by a hub of this game.
+    pub(in crate::game) fn guest_uuid_of(&self, t: Target) -> Option<u128> {
+        let host = self.lan.as_ref()?;
+        match t {
+            Target::Guest(conn) => host.hub.guest(conn).map(|g| g.uuid),
+            Target::Player => self
+                .lan_acting
+                .and_then(|c| host.hub.guest(c))
+                .map(|g| g.uuid),
+            _ => None,
+        }
     }
     /// `ServerPlayer.lookAt`: besides turning the player, tell their client
     /// with a `ClientboundPlayerLookAtPacket` (`from` anchor, the point, and
@@ -2046,19 +2128,17 @@ impl Game<'_> {
             pos
         })
     }
-    fn cmd_teleport(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let targets = if id.starts_with("teleport.targets") {
-            without_knots(self.entities(ctx, "targets", false)?)?
-        } else {
-            vec![
-                self.source_entity()
-                    .ok_or_else(|| err("permissions.requires.entity", &[]))?,
-            ]
-        };
-        if id.ends_with("destination") {
-            let dest = self.entities(ctx, "destination", false)?[0];
-            let (pos, level, rotation, destination_name) = self
-                .in_target_level(dest, |game| {
+    /// Where `/tp <targets> <destination>` goes: the destination entity's place, level, rotation and name. A
+    /// player in another region is asked of that region first (game/runtime/region_tasks.rs): the command is held
+    /// and run again once it has answered.
+    fn teleport_destination(
+        &mut self,
+        ctx: &Context,
+    ) -> R<([f64; 3], Dim, Option<[f32; 2]>, Text)> {
+        match self.entities(ctx, "destination", false) {
+            Ok(found) => {
+                let dest = found[0];
+                self.in_target_level(dest, |game| {
                     (
                         game.target_position(dest).unwrap_or(game.source_position()),
                         game.target_level(dest),
@@ -2066,7 +2146,103 @@ impl Game<'_> {
                         game.target_name(dest),
                     )
                 })
-                .ok_or_else(|| err("argument.entity.notfound.entity", &[]))?;
+                .ok_or_else(|| err("argument.entity.notfound.entity", &[]))
+            }
+            Err(notfound) => {
+                let place = self.remote_destination(ctx)?.ok_or(notfound)?;
+                Ok((
+                    place.position,
+                    place.dim,
+                    Some(place.rotation.map(wrap_degrees)),
+                    Text::literal(place.name),
+                ))
+            }
+        }
+    }
+    /// The place of the player a `destination` argument names when they are in another region, asked of it:
+    /// None when the argument names nobody there (or the answer never came).
+    fn remote_destination(&mut self, ctx: &Context) -> R<Option<super::region_tasks::Place>> {
+        use super::region_tasks::Answer;
+        let Some(Arg::Entity(selector)) = ctx.get("destination") else {
+            return Ok(None);
+        };
+        // A player another hub holds stands where their hub last said, at most a tick ago: no question to ask,
+        // so a function or an `execute` chain finds them too.
+        if let Some((_, name, place)) = self.lan.as_ref().and_then(|h| {
+            h.hub
+                .roster_other_place(selector.player_name.as_deref(), selector.uuid)
+        }) {
+            return Ok(Some(super::region_tasks::Place {
+                name,
+                dim: Dim::from_id(&place.dimension),
+                position: place.position,
+                rotation: place.rotation,
+            }));
+        }
+        let Some((uuid, _)) = self.remote_player_of(selector) else {
+            return Ok(None);
+        };
+        // Only a command that can be run again from the start asks: a function's lines or an `execute` chain
+        // would repeat what they did before the teleport.
+        if !self.regions.deferrable {
+            return Ok(None);
+        }
+        match self.place_of_remote(uuid) {
+            Answer::Ready(place) => Ok(Some(place)),
+            Answer::Asked => {
+                self.defer_command();
+                Err(err("command.deferred", &[]))
+            }
+            Answer::Gone => Ok(None),
+        }
+    }
+    /// `/tp <player in another region> <destination>`: the player's own region moves them, at its next tick.
+    fn teleport_remote_subject(&mut self, ctx: &Context, notfound: CommandError) -> R<i32> {
+        let Some(Arg::Entity(selector)) = ctx.get("targets") else {
+            return Err(notfound);
+        };
+        let Some((uuid, name)) = self.remote_player_of(selector) else {
+            return Err(notfound);
+        };
+        let (position, dim, rotation, destination_name) = self.teleport_destination(ctx)?;
+        self.regions.tasks.entity(
+            uuid,
+            move |owner| {
+                owner.teleport_player_task(
+                    uuid,
+                    super::region_tasks::Arrival {
+                        dim,
+                        position,
+                        rotation,
+                        keep_motion: false,
+                    },
+                );
+            },
+            None,
+        );
+        self.feedback(Text::translate(
+            "commands.teleport.success.entity.single",
+            &[Text::literal(name), destination_name],
+        ));
+        Ok(1)
+    }
+    fn cmd_teleport(&mut self, id: &str, ctx: &Context) -> R<i32> {
+        let targets = if id.starts_with("teleport.targets") {
+            match self.entities(ctx, "targets", false) {
+                Ok(found) => without_knots(found)?,
+                Err(notfound) if id.ends_with("destination") => {
+                    return self.teleport_remote_subject(ctx, notfound);
+                }
+                Err(notfound) => return Err(notfound),
+            }
+        } else {
+            vec![
+                self.source_entity()
+                    .ok_or_else(|| err("permissions.requires.entity", &[]))?,
+            ]
+        };
+        if id.ends_with("destination") {
+            let (pos, level, rotation, destination_name) = self.teleport_destination(ctx)?;
             let target_name = (targets.len() == 1).then(|| {
                 self.in_target_level(targets[0], |game| game.target_name(targets[0]))
                     .unwrap_or_else(Text::empty)
@@ -2259,14 +2435,59 @@ impl Game<'_> {
         match t {
             // Stage 3's insertion joins live rows; there is nothing to kill.
             Target::General(_) => {}
-            Target::Guest(_) => {
+            Target::Guest(conn) => {
                 self.for_player(t, |g| g.kill_target(Target::Player));
+                // `LivingEntity.kill` runs `die` inside the command, so the
+                // death message precedes /kill's feedback (#20506).
+                if let Some(gi) = self.guest_index(conn) {
+                    self.guest_die(gi, conn);
+                }
             }
             Target::Player => {
                 if let Some(p) = self.player.as_mut() {
                     let _ = p.set_health(0.0, false);
                 }
                 self.ui.death_cause = Some("death.attack.genericKill".into());
+                // As above, on the host's own guest row (the memory
+                // guest): the row's health is synced first, as the tick's
+                // sync would do, and `guest_die` reads the cause from the
+                // row's play state, so it is set there too and the ui copy
+                // cleared once the death has consumed it (a mod-cancelled
+                // death keeps it for the tick's retry). Inside a guest's
+                // own turn the death stays next-tick: `guest_die` would
+                // re-enter that guest's turn.
+                let dying = match self.lan_acting {
+                    Some(_) => None,
+                    None => {
+                        let own = self
+                            .level
+                            .player_uuid
+                            .map(horizon_client::lan::playerdata::ints_uuid);
+                        self.lan.as_ref().and_then(|host| {
+                            host.hub
+                                .guests
+                                .iter()
+                                .position(|g| Some(g.uuid) == own)
+                                .map(|gi| (gi, host.hub.guests[gi].conn))
+                        })
+                    }
+                };
+                if let Some((gi, conn)) = dying {
+                    let health = self.player.as_ref().map_or(0.0, |p| p.health.health());
+                    if let Some(host) = self.lan.as_mut() {
+                        host.play.entry(conn).or_default().death_cause =
+                            Some("death.attack.genericKill".into());
+                        host.hub.guests.update(gi, |g| g.health = health);
+                    }
+                    self.guest_die(gi, conn);
+                    let dead = self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|host| host.hub.guests[gi].dead);
+                    if dead {
+                        self.ui.death_cause = None;
+                    }
+                }
             }
             Target::Mob(id) => {
                 // LivingEntity.kill: `hurtServer` with a generic_kill hit of Float.MAX_VALUE, as
@@ -2411,6 +2632,50 @@ impl Game<'_> {
         self.summon_checks(&kind, pos)?;
         let short = kind.trim_start_matches("minecraft:").to_owned();
         if let Some(Arg::Str(nbt)) = ctx.get("nbt").cloned() {
+            // `SummonCommand.createEntity` loads every summon the same way,
+            // and a lightning bolt is no `Mob` for `finalize` to finish and
+            // `EntityTypes.LIGHTNING_BOLT` is `.noSave()`: with an NBT
+            // argument it is still the transient bolt its factory makes,
+            // striking and expiring, never a saved loaded entity. The
+            // compound's UUID is read as `Entity.load` reads it: one an
+            // entity in the level (a live bolt included) holds refuses the
+            // summon at `tryAddFreshEntityWithPassengers`. Passengers the
+            // compound names ride a vanilla bolt only until it discards;
+            // Horizon's rider rules refuse riders under a no-save vehicle,
+            // so none join here either.
+            if short == "lightning_bolt" {
+                let (tag, _) = horizon_core::nbt::parse_snbt(&nbt)
+                    .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
+                if !matches!(tag, horizon_core::nbt::Tag::Compound(_)) {
+                    return Err(err("argument.nbt.expected.compound", &[]));
+                }
+                let uuid = horizon_client::entity_nbt::uuid(&tag);
+                if uuid.is_some_and(|u| {
+                    self.target_with_uuid(u)
+                        .is_some_and(|t| t != Target::Player)
+                        || self.bolts.iter().any(|b| b.uuid == Some(u))
+                }) {
+                    return Err(err("commands.summon.failed.uuid", &[]));
+                }
+                let block = [
+                    pos[0].floor() as i32,
+                    pos[1].floor() as i32,
+                    pos[2].floor() as i32,
+                ];
+                if !self.lightning_strike_allowed(self.lan_acting_uuid, block, "command") {
+                    return Err(err("commands.summon.failed", &[]));
+                }
+                self.spawn_bolt(pos, false);
+                if let Some(bolt) = self.bolts.last_mut() {
+                    bolt.uuid = uuid;
+                }
+                // `Entity.getDisplayName`: the compound's CustomName, else
+                // the type's name.
+                let name = summon_custom_name(&nbt)
+                    .unwrap_or_else(|| Text::translate("entity.minecraft.lightning_bolt", &[]));
+                self.feedback(Text::translate("commands.summon.success", &[name]));
+                return Ok(1);
+            }
             // With an NBT argument the entity is built from it, unfinalized.
             let before = self.spawned_mark();
             let name = match self.summon_with_nbt(&kind, pos, &nbt)? {
@@ -2479,11 +2744,10 @@ impl Game<'_> {
                 }
                 "end_crystal" => {
                     // EndCrystal's constructor takes an id from the entity
-                    // counter, and the crystal is shown with its base.
+                    // counter, draws `time` from its own random, and shows its base.
                     self.next_entity += 1;
                     let at = Vec3::new(pos[0], pos[1], pos[2]);
-                    let drawn = self.world.random.next_int_bound(100_000).unwrap_or(0);
-                    let time = super::dragon::Crystal::start_time(at, drawn, self.clock.still());
+                    let time = super::dragon::Crystal::initial_time(at, self.clock.still());
                     let crystal = super::dragon::Crystal::new(self.next_entity, at, true, time);
                     self.crystals.push(crystal);
                     // tryAddFreshEntityWithPassengers refused: ERROR_DUPLICATE_UUID.
@@ -3457,6 +3721,17 @@ impl Game<'_> {
         value: Value,
         actor: Option<&mod_api::GameRuleActor<'_>>,
     ) {
+        // A region's `/gamerule`: the rules are the global tick's. The region changes its copy and sends the
+        // change, which the global tick applies once, with the mods' hooks and the dedicated server's events.
+        if self.region_id().is_some() && mod_api::__private::mods().is_empty() {
+            let change = crate::game::global_tick::Change::Rule {
+                name: rule.name.clone(),
+                value,
+            };
+            change.apply(self);
+            self.global_change(change);
+            return;
+        }
         if self.ui.rules.set(&rule.name, value) {
             self.game_rule_changed(&rule.name, value, actor);
         }
@@ -3656,9 +3931,7 @@ impl Game<'_> {
         let mut removed = 0i32;
         let mut found = Vec::new();
         for &t in &targets {
-            let n = self
-                .for_player(t, |g| g.clear_matching(&predicate, max))
-                .unwrap_or(0);
+            let n = self.clear_player(t, &predicate, max, counting);
             removed += n;
             if n != 0 {
                 found.push(t);
@@ -3690,15 +3963,16 @@ impl Game<'_> {
     /// when 0). Returns how many matched.
     fn clear_matching(&mut self, predicate: &ItemInput, max: i32) -> i32 {
         let counting = max == 0;
-        // Inventory slots 0..40: main, armor feet to head, off hand;
-        // then clearOrCountMatchingItems visits the crafting grid and carried stack.
+        // Inventory slots 0..40: main, armor feet to head, off hand; then
+        // clearOrCountMatchingItems visits `inventoryMenu.getCraftSlots()` (the
+        // 2x2, never an open crafting table's 3x3) and the carried stack.
         let mut removed = 0i32;
         let mut budget = if max < 0 { i32::MAX } else { max };
         let all = |g: &Self| -> Vec<Option<ItemStack>> {
             let mut v: Vec<Option<ItemStack>> = g.inventory.clone();
             v.extend(g.armor.iter().rev().cloned());
             v.push(g.offhand.clone());
-            v.extend(g.craft_grid.iter().cloned());
+            v.extend(g.craft_grid[..4].iter().cloned());
             v.push(g.carried.clone());
             v
         };
@@ -3715,7 +3989,7 @@ impl Game<'_> {
         slots.extend(self.inventory.iter_mut());
         slots.extend(self.armor.iter_mut().rev());
         slots.push(&mut self.offhand);
-        slots.extend(self.craft_grid.iter_mut());
+        slots.extend(self.craft_grid[..4].iter_mut());
         slots.push(&mut self.carried);
         for (index, (slot, matches)) in slots.into_iter().zip(matching).enumerate() {
             if !matches {
@@ -4085,110 +4359,13 @@ impl Game<'_> {
         Ok(count as i32)
     }
     /// `SayCommand.register`: resolve the source name and broadcast unsigned announcements.
+    /// `/me` and `/msg` go through it too; `say.rs` has the lines they send.
     fn cmd_say(&mut self, id: &str, ctx: &Context) -> R<i32> {
-        let raw = match ctx.get(if id == "me" { "action" } else { "message" }) {
-            Some(Arg::Str(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let message = self.expand_selectors(&raw);
-        let name = self.source_display_name();
-        // A player's command whose output is captured (a function, `execute …
-        // run say`, the command harness) gets the announcement with that
-        // output, in order; everyone else gets the broadcast.
-        let captured_for = self.chat_capture.as_ref().and(self.lan_acting);
-        let line = match id {
-            "say" => {
-                // SayCommand broadcasts independently of the command source's feedback.
-                if let Some(host) = &self.lan {
-                    use horizon_client::lan::data::component_nbt;
-                    host.hub.broadcast_source_chat(
-                        "say_command",
-                        component_nbt(&name.component()),
-                        component_nbt(&message.component()),
-                        captured_for,
-                    );
-                }
-                Text::translate("chat.type.announcement", &[name, message])
-            }
-            "me" if self.lan.is_some()
-                && self.command_source.is_some_and(|s| s.entity.is_none()) =>
-            {
-                // EmoteCommands from a source that is no player (the console, a command block):
-                // every player gets it, an unsigned announcement like `say`'s, and the log keeps it.
-                let line = Text::translate("chat.type.emote", &[name.clone(), message.clone()]);
-                if let Some(host) = &self.lan {
-                    use horizon_client::lan::data::component_nbt;
-                    host.hub.broadcast_source_chat(
-                        "emote_command",
-                        component_nbt(&name.component()),
-                        component_nbt(&message.component()),
-                        None,
-                    );
-                }
-                if self.is_dedicated_server() {
-                    self.lan_log_event(horizon_client::lan::hub::HostEvent::Chat {
-                        line: line.plain(),
-                        secure: false,
-                    });
-                }
-                return Ok(1);
-            }
-            "me" => Text::translate("chat.type.emote", &[name, message]),
-            _ => {
-                let targets = self.entities(ctx, "targets", true)?;
-                if self.command_source.is_some_and(|s| s.entity.is_none()) {
-                    return Ok(self.whisper_from_source(&targets, &name, &message));
-                }
-                // Whispering to yourself: the incoming and outgoing lines.
-                let out = Text::translate(
-                    "commands.message.display.outgoing",
-                    &[self.player_display_name(), message.clone()],
-                )
-                .with_color(text::GRAY)
-                .italic();
-                self.system_message(out);
-                Text::translate(
-                    "commands.message.display.incoming",
-                    &[self.player_display_name(), message],
-                )
-                .with_color(text::GRAY)
-                .italic()
-            }
-        };
-        if id == "say" {
-            if self.lan.is_some() && self.is_dedicated_server() {
-                self.lan_log_event(horizon_client::lan::hub::HostEvent::Chat {
-                    line: line.plain(),
-                    secure: false,
-                });
-            }
-            if self.lan.is_some() && self.chat_capture.is_some() {
-                // The broadcast skipped the acting player: their copy goes with
-                // the captured output. Without one (the console), the broadcast
-                // reached everyone and the console logged it above.
-                if captured_for.is_some()
-                    && let Some(capture) = self.chat_capture.as_mut()
-                {
-                    capture.push(line);
-                }
-                return Ok(1);
-            }
-            self.player_message(line);
-            return Ok(1);
+        if id == "say" || id == "me" {
+            self.say_emote_lines(id, ctx)
+        } else {
+            self.whisper_lines(ctx)
         }
-        if let Some(capture) = self.chat_capture.as_mut() {
-            capture.push(line.clone());
-        }
-        let focused = self.screen == Screen::Chat;
-        self.ui.chat.add(
-            &self.gui.atlas,
-            line,
-            None,
-            horizon_client::chat::ChatSource::Player,
-            self.visual_ticks(),
-            focused,
-        );
-        Ok(1)
     }
     /// `MsgCommand.sendMessage` from a source that is no player (the console, a command block): the
     /// source is told the outgoing line of each target, and each player of the server gets the incoming
@@ -4511,6 +4688,10 @@ mod difficulty_tests {
 #[cfg(test)]
 #[path = "summon_item_orb_tests.rs"]
 mod summon_item_orb_tests;
+
+#[cfg(test)]
+#[path = "summon_lightning_tests.rs"]
+mod summon_lightning_tests;
 
 #[cfg(test)]
 mod summon_tests {
@@ -5979,3 +6160,6 @@ mod item_count_predicate_tests;
 
 #[cfg(test)]
 mod fetchprofile_avatar_tests;
+
+#[cfg(test)]
+mod random_order_tests;

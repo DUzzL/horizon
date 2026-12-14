@@ -552,11 +552,19 @@ impl Launcher {
                         Job::Client => {
                             // The exit thread reaped the game; its child keeps the status.
                             let client = self.client.take();
+                            let stop_pressed = std::mem::take(&mut self.client_stop_pressed);
                             let leases_refused = client
                                 .as_ref()
                                 .is_some_and(|client| client.leases_refused.load(Ordering::SeqCst));
                             let native_crash = client
-                                .and_then(|client| client.child.lock().ok()?.try_wait().ok()?)
+                                .and_then(|client| {
+                                    client
+                                        .child
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .try_wait()
+                                        .ok()?
+                                })
                                 .is_some_and(backend::native_crash_exit);
                             // Any session file the game didn't read (it crashed first).
                             account::discard_unread_sessions();
@@ -632,12 +640,21 @@ impl Launcher {
                                         })
                                     })
                                     .unwrap_or_default();
+                                let has_report = report.is_some();
                                 self.crash = Some(Crash {
                                     report,
                                     summary,
                                     copied: false,
                                     leases_refused,
                                 });
+                                if console_page::should_open_logs_on_exit(
+                                    false,
+                                    error.is_some(),
+                                    has_report,
+                                    stop_pressed,
+                                ) {
+                                    self.open_logs_after_crash();
+                                }
                             }
                         }
                         Job::Server => {}
@@ -652,6 +669,7 @@ impl Launcher {
         changed |= self.github_tick();
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
+        changed |= self.console.tick_copy(Instant::now());
         changed |= home::getting_ready_live() && !motion::still();
         changed |= specimen::wanted() && !motion::still();
         if let Some(sign_in) = &self.sign_in {

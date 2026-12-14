@@ -383,13 +383,24 @@ impl Particle {
             ParticleData::Item(s) => Template::write(s, w),
             ParticleData::Mod(name) => w.string(name),
             ParticleData::Vibration { source, ticks } => {
+                // Before 1.20.3 the source kind is a resource identifier, not a VarInt
+                // (`vibration_source_identifier` quirk, the read side's mirror).
+                let legacy = ids::quirks_written().vibration_source_identifier;
                 match source {
                     PositionSource::Block(pos) => {
-                        w.varint(0);
+                        if legacy {
+                            w.string("minecraft:block");
+                        } else {
+                            w.varint(0);
+                        }
                         crate::buf::Pos::write(pos, w);
                     }
                     PositionSource::Entity { id, y_offset } => {
-                        w.varint(1);
+                        if legacy {
+                            w.string("minecraft:entity");
+                        } else {
+                            w.varint(1);
+                        }
                         w.varint(*id);
                         w.f32(*y_offset);
                     }
@@ -542,6 +553,48 @@ fn read_value(kind: i32, r: &mut Reader) -> Result<Option<Value>> {
         _ => return Ok(None),
     }))
 }
+/// A text component as written on this thread: as JSON before 1.20.3
+/// (`components_as_json`, the read side's mirror), as NBT otherwise. A tag
+/// with no JSON form goes as an empty component.
+fn write_component(t: &Tag, w: &mut Writer) {
+    if ids::quirks_written().components_as_json {
+        let json = horizon_core::json_nbt::tag_to_json(t).map(|mut v| {
+            style_flags_to_bools(&mut v);
+            v.to_string()
+        });
+        w.string(&json.unwrap_or_else(|_| "\"\"".to_string()));
+    } else {
+        w.nbt(t);
+    }
+}
+
+/// The legacy component decoder reads style flags only from JSON booleans
+/// (a numeric `1` is false there), while `tag_to_json` renders NBT bytes as
+/// numbers: restate the flags as booleans, recursively (nested components
+/// included), leaving other numeric fields alone.
+fn style_flags_to_bools(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated"
+                ) && let Some(n) = v.as_f64()
+                {
+                    *v = serde_json::Value::Bool(n != 0.0);
+                }
+                style_flags_to_bools(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                style_flags_to_bools(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_value(kind: i32, v: &Value, w: &mut Writer) {
     match v {
         Value::Byte(b) => w.i8(*b),
@@ -550,11 +603,11 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Long(l) => w.varlong(*l),
         Value::Float(f) => w.f32(*f),
         Value::String(s) => w.string(s),
-        Value::Text(t) => w.nbt(t),
+        Value::Text(t) => write_component(t, w),
         Value::OptText(t) => {
             w.bool(t.is_some());
             if let Some(t) = t {
-                w.nbt(t);
+                write_component(t, w);
             }
         }
         Value::Item(s) => Slot::write(s, w),
@@ -581,6 +634,22 @@ fn write_value(kind: i32, v: &Value, w: &mut Writer) {
         Value::Profile(p) => write_profile(p, w),
     }
     let _ = kind;
+}
+
+/// `EntityDataSerializers.OPTIONAL_UNSIGNED_INT_CODEC.encode`: Java writes
+/// `value.orElse(-1) + 1` as a VarInt, in wrapping `int` arithmetic, so the
+/// wire value is 0 for none and the value plus one otherwise. An id of -1
+/// (the bit pattern `u32::MAX`) wraps to the wire value 0 and reads back as
+/// none, exactly as vanilla loses it.
+pub fn encode_optional_unsigned_int(value: Option<i32>) -> i32 {
+    value.map_or(0, |v| v.wrapping_add(1))
+}
+
+/// The codec's decode: wire 0 is none, anything else is the value minus one,
+/// wrapping — so wire `i32::MIN` (written for the value `i32::MAX`) reads
+/// back as `i32::MAX`, and wire -1 as -2.
+pub fn decode_optional_unsigned_int(wire: i32) -> Option<i32> {
+    (wire != 0).then(|| wire.wrapping_sub(1))
 }
 
 /// (index, serializer id, value) entries.
@@ -960,6 +1029,73 @@ mod tests {
     }
 
     #[test]
+    fn a_vibration_particle_writes_its_source_identifier_for_1_20_2() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_20_2.ids().unwrap();
+        let particle = Particle {
+            id: 58,
+            data: Some(ParticleData::Vibration {
+                source: PositionSource::Block([1, 2, 3]),
+                ticks: 20,
+            }),
+        };
+        // As a 1.20.2 peer holds it: vibration is particle 41 there (58 pinned).
+        let mut wire_particle = particle.clone();
+        wire_particle.id = 41;
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            wire_particle.write(&mut w);
+        }
+        // The source kind goes as its identifier, not a VarInt.
+        let text = b"minecraft:block";
+        assert!(
+            w.data.windows(text.len()).any(|win| win == text),
+            "{:?}",
+            w.data
+        );
+        let _up = ids::renumbering(old, Way::Up);
+        assert_eq!(Particle::read(&mut Reader::new(&w.data)).unwrap(), particle);
+    }
+
+    #[test]
+    fn a_text_component_writes_as_json_for_1_20_2() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_20_2.ids().unwrap();
+        let tag = Tag::compound([
+            ("text", Tag::String("hi".into())),
+            ("bold", Tag::Byte(1)),
+            (
+                "extra",
+                Tag::List(vec![Tag::compound([
+                    ("text", Tag::String("x".into())),
+                    ("italic", Tag::Byte(1)),
+                ])]),
+            ),
+        ]);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            write_value(serializer::COMPONENT, &Value::Text(tag.clone()), &mut w);
+        }
+        let mut r = Reader::new(&w.data);
+        let text = r.string(32767).unwrap();
+        assert!(text.contains("\"text\":\"hi\""), "{text}");
+        assert!(text.contains("\"bold\":true"), "{text}");
+        assert!(text.contains("\"italic\":true"), "{text}");
+        assert_eq!(r.remaining(), 0);
+        let _up = ids::renumbering(old, Way::Up);
+        let back = read_value(serializer::COMPONENT, &mut Reader::new(&w.data)).unwrap();
+        assert_eq!(back, Some(Value::Text(tag)));
+    }
+
+    #[test]
     fn vanilla_variant_wire_ids_survive_the_holder_boundaries() {
         use crate::adapter::{ServerVersion, ids::Way};
         // The real vanilla EntityDataSerializers encode registry slot 2 as these bytes.
@@ -1227,6 +1363,39 @@ mod tests {
             EntityData::read(&mut Reader::new(&w.data)).unwrap(),
             entries
         );
+    }
+
+    /// Vanilla 26.3 `OPTIONAL_UNSIGNED_INT_CODEC`: encode is
+    /// `value.orElse(-1) + 1`, decode is `v - 1` unless `v` is 0, both in
+    /// wrapping Java `int` arithmetic. Over entity ids (read as the same
+    /// 32 bits): `0x7FFF_FFFF` wraps to wire `i32::MIN`, `0x8000_0000` stays
+    /// high-bit, and `u32::MAX` (Java -1) wraps to wire 0, which decodes
+    /// back to none — vanilla loses that one id, and so does this.
+    #[test]
+    fn optional_unsigned_int_wraps_like_vanilla() {
+        for (id, wire) in [
+            (0u32, 1),
+            (42, 43),
+            (0x7FFF_FFFF, i32::MIN),
+            (0x8000_0000, 0x8000_0001u32 as i32),
+            (0xFFFF_FFFE, -1),
+            (u32::MAX, 0),
+        ] {
+            let encoded = encode_optional_unsigned_int(Some(id as i32));
+            assert_eq!(encoded, wire, "{id:#010x}");
+            let expected = (id != u32::MAX).then_some(id);
+            assert_eq!(
+                decode_optional_unsigned_int(encoded).map(|v| v as u32),
+                expected,
+                "{id:#010x}"
+            );
+            // The wire value itself survives the VarInt codec bit-exactly.
+            let mut w = Writer::new();
+            w.varint(encoded);
+            assert_eq!(Reader::new(&w.data).varint().unwrap(), wire, "{id:#010x}");
+        }
+        assert_eq!(encode_optional_unsigned_int(None), 0);
+        assert_eq!(decode_optional_unsigned_int(0), None);
     }
 
     /// `EntityDataSerializers.VECTOR3` and `QUATERNION`

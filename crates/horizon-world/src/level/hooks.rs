@@ -34,6 +34,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.level
             .observe_neighbor_changed(self.ticks, pos, state, changed, moved);
         if self.level.template_suppressed(state) {
+            self.level.send_block_updated(pos);
             return;
         }
         let b = self.b;
@@ -136,8 +137,30 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return;
         }
         let b = self.b;
+        // A mod block's part runs first, as a Java `onPlace` override does before or instead of
+        // its `super` call.
+        let placed = b.block(state);
+        let (mut state, mut handled) = (state, false);
+        self.level
+            .before_on_place(self.ticks, pos, &mut state, old, moved, &mut handled);
+        if handled || b.block(state) != placed {
+            return;
+        }
         let block = b.block(state);
         let same = b.block(old) == block;
+        if !same
+            && !b.data(state).is(Class::CarvedPumpkin)
+            && self
+                .level
+                .golem_heads()
+                .is_some_and(|heads| b.in_set(state, heads))
+        {
+            self.emit(LevelEvent::BlockEvent {
+                pos,
+                state,
+                kind: "golem",
+            });
+        }
         let chain = &b.data(state).chain;
         for &class in chain.iter() {
             match class {

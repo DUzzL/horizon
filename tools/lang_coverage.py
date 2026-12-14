@@ -313,12 +313,18 @@ def text_problem(english: str, text: str) -> str | None:
     return None
 
 
-HOLE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+# (no HOLE regex: holes() below reads placeholders the way the Rust test does)
 
 
 def holes(text: str) -> set[str]:
-    """The `{name}` a launcher string fills in (`trf`)."""
-    return set(HOLE.findall(text))
+    """The `{name}` a launcher string fills in (`trf`), read as the Rust catalog test
+    reads it (`launcher/src/i18n/tests.rs`): every `{` opens a hole that ends at the
+    next `}`, whatever characters the name holds (a hyphen included)."""
+    found = set()
+    for part in text.split("{")[1:]:
+        if "}" in part:
+            found.add(part.split("}", 1)[0])
+    return found
 
 
 def entry_lines(body: str) -> list[str]:
@@ -447,6 +453,8 @@ def launcher_rows(directory: Path, codes: set[str], review: Path | None = None) 
     the entries no person checked. Its key set is the code's job (`i18n/tests.rs`)."""
     rows = []
     for path in sorted(directory.glob("*.json")):
+        if path.name == "en.json":
+            continue  # the English source catalog Crowdin translates from, not a language
         if codes and path.stem not in codes:
             continue
         lang = LangFile(path)
@@ -560,22 +568,12 @@ def print_unreviewed(kind: str, rows: list[dict], english: dict[str, str] | None
             print(f"    {row['code']}: {text.get(key, '')}")
 
 
-def mark_reviewed(lang: Path, record_path: Path, keys: list[str]) -> list[str]:
-    """Records `keys` of `lang` as checked by a person, in their present text, and drops the
-    record's keys the file no longer has. Returns the keys `lang` does not have."""
-    entries = LangFile(lang).entries
-    record = {key: text for key, text in reviewed(record_path).items() if key in entries}
-    unknown = [key for key in keys if key not in entries]
-    for key in keys:
-        if key in entries:
-            record[key] = entries[key]
-    ordered = {key: record[key] for key in entries if key in record}
-    if ordered:
+def write_review(record_path: Path, record: dict[str, str]) -> None:
+    if record:
         record_path.parent.mkdir(parents=True, exist_ok=True)
-        record_path.write_text(json.dumps(ordered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     elif record_path.exists():
         record_path.unlink()
-    return unknown
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -738,19 +736,32 @@ def mark_command(args, codes: set[str]) -> int:
         print("--mark-reviewed needs keys, on the command line or in --keys-file", file=sys.stderr)
         return 2
     # Each key goes to the first folder that has it; a key none has is reported against them all.
+    # Check all inputs before writing: a broken file must not erase reviews or leave a partial update.
     left = list(keys)
+    updates = []
     for kind, lang in found:
-        entries = LangFile(lang).entries
+        source = LangFile(lang)
+        if source.problem:
+            print(f"{shown(lang)}: {source.problem}", file=sys.stderr)
+            return 2
+        entries = source.entries
         mine = [key for key in left if key in entries]
         left = [key for key in left if key not in entries]
         if not mine and len(found) > 1:
             continue
+        record_path = args.review_dir / kind / lang.name
         try:
-            mark_reviewed(lang, args.review_dir / kind / lang.name, mine)
+            record = reviewed(record_path)
         except ValueError as error:
             print(error, file=sys.stderr)
             return 2
-        print(f"{len(mine)} entries of {shown(lang)} recorded as reviewed")
+        record.update((key, entries[key]) for key in mine)
+        # Keep file order and drop keys the language no longer has.
+        ordered = {key: record[key] for key in entries if key in record}
+        updates.append((lang, record_path, ordered, len(mine)))
+    for lang, record_path, record, count in updates:
+        write_review(record_path, record)
+        print(f"{count} entries of {shown(lang)} recorded as reviewed")
     for key in left:
         print(f"{' or '.join(shown(lang) for _, lang in found)} has no key {key!r}", file=sys.stderr)
     return 1 if left else 0

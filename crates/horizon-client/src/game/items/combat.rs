@@ -3,6 +3,9 @@
 use super::{Game, commands::Target};
 
 #[cfg(test)]
+#[path = "tests/damage_command_entities_tests.rs"]
+mod damage_command_entities_tests;
+#[cfg(test)]
 #[path = "tests/infested_roll_tests.rs"]
 mod infested_roll_tests;
 use horizon_client::{
@@ -65,6 +68,20 @@ impl CombatTracker {
         self.last_hurt_by_player = Some((credit, now));
     }
 }
+/// The non-air blocks of a box around one blast centre as a summed table, so whether a smaller box
+/// holds air only is four lookups, not one per block. Built at the third entity box asked about the
+/// same centre; trusted while the stamps of the sections it covers are unchanged.
+#[derive(Default)]
+pub(super) struct AirMemo {
+    pub(super) center: [f64; 3],
+    pub(super) asked: u32,
+    pub(super) built: bool,
+    pub(super) lo: [i32; 3],
+    pub(super) n: [i32; 3],
+    pub(super) stamps: Vec<Option<horizon_client::world::RegionStamp>>,
+    pub(super) sums: Vec<u32>,
+}
+
 #[derive(Default)]
 pub(super) struct CombatTracker {
     /// The arrows and bee stingers stuck in the body.
@@ -186,6 +203,8 @@ pub(super) struct CombatTracker {
     /// `.isInWater`): paintings, item frames and cushions ignore it
     /// (`BlockAttachedEntity.ignoreExplosion`).
     pub(super) explosion_in_water: bool,
+    /// `Game::rays_clear`'s count of the non-air blocks around the blast centre now asked about.
+    pub(super) air_memo: std::cell::RefCell<AirMemo>,
     /// The blast now going off comes from a primed TNT, creeper, wither
     /// skull, wither or TNT minecart, the sources that empty a hive they
     /// destroy (`BeehiveBlock.getDrops`).
@@ -316,6 +335,54 @@ impl Game<'_> {
         let result = f(self);
         self.combat.attack = outer;
         result
+    }
+    /// `DamageSource.is(DamageTypeTags.BYPASSES_INVULNERABILITY)`.
+    pub(super) fn bypasses_invulnerability(&self, damage_type: &str) -> bool {
+        let registry = &self.health_resources.damage;
+        registry
+            .id(damage_type)
+            .is_some_and(|kind| registry.in_tag(kind, "minecraft:bypasses_invulnerability"))
+    }
+    /// `Player.hurtServer`'s refusal of a hit the player's abilities shrug off:
+    /// `abilities.invulnerable` (creative or spectator), which only
+    /// `#bypasses_invulnerability` passes.
+    pub(super) fn abilities_refuse_hit(&self, damage_type: &str) -> bool {
+        (self.creative || self.spectator()) && !self.bypasses_invulnerability(damage_type)
+    }
+    /// The causing entity's `Abilities` the decoration hurt checks read:
+    /// `hasInfiniteMaterials` (`ItemFrame.canHurtWhenFixed`, `Painting.dropItem`)
+    /// and `mayBuild` (`Cushion.isBreakingDeniedFor`).
+    pub(in crate::game) fn causing_abilities(&self, causing: Option<Target>) -> (bool, bool) {
+        match causing {
+            Some(Target::Player) => (self.creative, self.may_build()),
+            Some(Target::Guest(conn)) if self.lan_acting == Some(conn) => {
+                (self.creative, self.may_build())
+            }
+            Some(Target::Guest(conn)) => self
+                .command_guest(conn)
+                .map_or((false, false), |g| (g.creative(), g.abilities.may_build)),
+            _ => (false, false),
+        }
+    }
+    /// `DamageSource.getEntity` for a projectile's owner: the guest who shot it,
+    /// else its owner (`Who::Player` is the host, or the player in place).
+    fn projectile_cause(owner: Option<Who>, guest: Option<u32>) -> Option<Target> {
+        match (guest, owner) {
+            (Some(conn), _) => Some(Target::Guest(conn)),
+            (None, Some(Who::Player)) => Some(Target::Player),
+            (None, Some(Who::Mob(id))) => Some(Target::Mob(id)),
+            (None, None) => None,
+        }
+    }
+    /// A projectile's damage source: its causing entity, and whether that is a
+    /// creative player (`DamageSource.isCreativePlayer`).
+    pub(super) fn projectile_source(
+        &self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> (Option<Target>, bool) {
+        let causing = Self::projectile_cause(owner, guest);
+        (causing, self.causing_abilities(causing).0)
     }
     /// The attack the hits on the player land in now (a reader of `combat.attack`).
     pub(super) fn current_attack(&self) -> Attack {
@@ -653,12 +720,9 @@ impl Game<'_> {
                 .is_some_and(|tag| tag.contains(&*name));
             Some(fall_location_of(&name, trapdoor))
         } else {
-            let f = self.res.facts().get(self.world.block(
-                p.position.x.floor() as i32,
-                (p.position.y + 0.1).floor() as i32,
-                p.position.z.floor() as i32,
-            ));
-            (f.fluid == horizon_client::blocks::Fluid::Water || f.waterlogged).then_some("water")
+            // `Entity.isInWater`: the `wasTouchingWater` flag, not water at
+            // the feet block.
+            p.fluids.was_touching_water.then_some("water")
         };
         (location, distance)
     }
@@ -815,11 +879,13 @@ impl Game<'_> {
         }
         let key = format!("death.attack.{}", def.0);
         if def.1 == "intentional_game_design" {
-            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE: the bracketed link
+            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE:
+            // `ComponentUtils.wrapInSquareBrackets(link)`; the bracketed link
             // opens the bug tracker and shows its id.
-            let link = Text::literal("[")
-                .append(Text::translate(&format!("{key}.link"), &[]))
-                .append(Text::literal("]"))
+            let link = Text::translate(
+                "chat.square_brackets",
+                &[Text::translate(&format!("{key}.link"), &[])],
+            )
                 .with_style(&Style {
                     click: Some(ClickEvent::OpenUrl(
                         "https://bugs.mojang.com/browse/MCPE-28723".into(),
@@ -1422,6 +1488,7 @@ mod guest_hit_tests {
                         from: Some(from),
                         attacker_species: Some(Species::Bee),
                         direct: false,
+                        direct_on_fire: false,
                     },
                 },
             ];

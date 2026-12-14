@@ -1231,6 +1231,11 @@ fn ai_and_finish_tick(
         if horse || camel {
             super::equine::tail_tick(m);
         }
+        // AbstractFish.aiStep flops out-of-water fish and tadpoles before
+        // super.aiStep(), including when NoAI skips serverAiStep and travel.
+        if family(m.species()) == Family::Aquatic {
+            aquatic::pre_ai_step(m, events);
+        }
         // LivingEntity.aiStep: without AI there is no serverAiStep and no
         // travel, but the motion below 0.003 is still dropped, the blocks'
         // effects still apply (a bubble column's lift, kept for the next
@@ -1271,6 +1276,7 @@ fn ai_and_finish_tick(
         } else {
             m.apply_effects_from_blocks(w, events);
         }
+        walk_and_freeze(m, w, level, events);
         push_entities(m, w, level, events);
         ageable_step(m, w, level, events);
         animal_step(m, events);
@@ -1347,10 +1353,6 @@ pub fn finish_tick(
 ) -> bool {
     count_fall_fly_ticks(m);
     super::finalize::refresh_dirty_attributes(m); // LivingEntity.tick: refreshDirtyAttributes
-    effects_from_blocks(m, w, level, events);
-    if m.alive() {
-        freeze_tick(m, w, level);
-    }
     extinguish_if_wet(m, w, was_on_fire, events);
     m.reset_unlit_fire();
     if m.species() == Species::SulfurCube && m.alive() {
@@ -1545,9 +1547,12 @@ pub fn tick_static_mannequin(m: &mut Mob, world_revision: u64, bottom_y: i32) ->
 /// that hurt, hold or slide a mob: the cactus (`CactusBlock.entityInside`, 1),
 /// the cobweb (stuck at 0.25, 0.05, 0.25), the sweet berry bush
 /// (`SweetBerryBushBlock.entityInside`: stuck at 0.8, 0.75, 0.8, and a grown bush pricks for 1 when the mob moved at least 0.003 on X
-/// or Z this tick) and the honey block (`honey_slide`). The blocks are those
-/// vanilla's own sweep reaches along the mob's move this tick, on the shared
-/// inside walk; a part's contact fires mid-walk there.
+/// or Z this tick), the honey block (`honey_slide`), the lava cauldron
+/// (`LavaCauldronBlock.entityInside`: clear freeze, ignite for 15 s, then
+/// lava hurt 4) and the layered cauldrons (`LayeredCauldronBlock.entityInside`:
+/// extinguish). The blocks are those vanilla's own sweep reaches along the
+/// mob's move this tick, on the shared inside walk; a part's contact fires
+/// mid-walk there.
 pub(crate) fn effects_from_blocks(
     m: &mut Mob,
     w: &MobWorld,
@@ -1644,7 +1649,8 @@ pub(crate) fn effects_from_blocks(
     // The box's own cells at the start, as the tick's first movement would
     // visit them (a hurt that teleports leaves the old position as the
     // path's start, #9607).
-    let start_box = m.bounds_at(start).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    let start_bounds = m.bounds_at(start);
+    let start_box = start_bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut inside = MobInside {
         m,
         w,
@@ -1653,9 +1659,15 @@ pub(crate) fn effects_from_blocks(
     };
     let lo = start_box.min_position();
     let hi = start_box.max_position();
-    for x in lo.x.floor_i32()..=hi.x.floor_i32() {
+    'start_scan: for x in lo.x.floor_i32()..=hi.x.floor_i32() {
         for y in lo.y.floor_i32()..=hi.y.floor_i32() {
             for z in lo.z.floor_i32()..=hi.z.floor_i32() {
+                // `Entity.checkInsideBlocks` stops the moment the entity
+                // dies: a dead mob is not walked, nor re-ignited while its
+                // death ticks run down.
+                if !inside.m.alive() {
+                    break 'start_scan;
+                }
                 let at = horizon_core::position::BlockPos::new(x, y, z);
                 let state = w.world.block(x, y, z);
                 let solid = w.registry.state(state).is_none_or(|d| {
@@ -1664,7 +1676,19 @@ pub(crate) fn effects_from_blocks(
                         "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
                     )
                 });
-                if solid
+                // The start box at a standstill: inside only where the shape
+                // says so (a cauldron's filled shape, not its whole cell), as
+                // the sweep below decides for the move itself.
+                let inside_start = solid
+                    && match crate::block_contact::InsideWalk::inside_shape(&mut inside, state, at)
+                    {
+                        crate::block_contact::InsideShape::Full => true,
+                        crate::block_contact::InsideShape::Empty => false,
+                        crate::block_contact::InsideShape::Boxes(boxes) => {
+                            start_bounds.collided_along_vector(Vec3::ZERO, &boxes)
+                        }
+                    };
+                if inside_start
                     && visited.insert(at.pack())
                     && let Ok(()) = crate::block_contact::InsideWalk::entity_inside(
                         &mut inside,
@@ -1679,7 +1703,12 @@ pub(crate) fn effects_from_blocks(
         }
     }
     let _ = crate::block_contact::sweep_movements(&mut inside, &movements, visited, &mut effects);
-    let MobInside { m, level, .. } = inside;
+    let MobInside {
+        m,
+        w,
+        level,
+        events,
+    } = inside;
     // `applyAndClear` for the part's queued writes, in the collector's order,
     // in this mob's tick, until it dies.
     for planned in effects.take_planned() {
@@ -1687,15 +1716,35 @@ pub(crate) fn effects_from_blocks(
             break;
         }
         if let mod_api::PlannedInside::Write(write) = planned {
-            apply_entity_write(m, level, write);
+            apply_entity_write(m, w, level, events, write);
         }
+    }
+}
+
+/// `LivingEntity.aiStep`'s block walk (`applyEffectsFromBlocks`) and freezing,
+/// in vanilla order before `pushEntities` (cramming) and the water hurt.
+fn walk_and_freeze(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+) {
+    effects_from_blocks(m, w, level, events);
+    if m.alive() {
+        freeze_tick(m, w, level, events);
     }
 }
 
 /// A typed entity write an `entity_inside` part queued for a mob, applied in
 /// its own tick. `Hurt` uses the generic damage kind: the block's own hurts
 /// keep their named kinds in the walk's arms above.
-fn apply_entity_write(m: &mut Mob, level: &mut DamageLevel<'_>, write: mod_api::EntityWrite) {
+fn apply_entity_write(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    events: &mut Vec<MobEvent>,
+    write: mod_api::EntityWrite,
+) {
     let triple = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
     match write {
         mod_api::EntityWrite::Push(v) => {
@@ -1708,6 +1757,7 @@ fn apply_entity_write(m: &mut Mob, level: &mut DamageLevel<'_>, write: mod_api::
         }
         mod_api::EntityWrite::Hurt { amount, .. } => {
             m.damage(level, amount, Damage::of(DamageKind::Generic));
+            hurt_teleports(m, w, events);
         }
         mod_api::EntityWrite::ResetFallDistance => m.fall_distance = 0.0,
         mod_api::EntityWrite::SetFireTicks(ticks) => m.fire_ticks = ticks,
@@ -1728,7 +1778,9 @@ fn apply_entity_write(m: &mut Mob, level: &mut DamageLevel<'_>, write: mod_api::
                     amplifier: i32::from(amplifier),
                     registry_index: None,
                     show_icon: true,
+                    pass_slot: None,
                 });
+                m.bump_effects_revision();
             }
         }
     }
@@ -1826,9 +1878,11 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             effects.absorb_step(staged);
             crate::block_contact::inside_written(state, at, writes);
         }
-        // PowderSnowBlock.entityInside: a burning mob destroys the
-        // block (`canEntityGrief` for the mob), then EXTINGUISH puts it out.
+        // PowderSnowBlock.entityInside: sets `isInPowderSnow` (FREEZE), and a
+        // burning mob destroys the block (`canEntityGrief` for the mob), then
+        // EXTINGUISH puts it out.
         if self.w.block_name(x, y, z) == "minecraft:powder_snow" {
+            self.m.in_powder_snow = true;
             if self.m.is_on_fire() && self.w.can_grief(self.m.id) {
                 self.events.push(MobEvent::BreakBlock {
                     pos: p,
@@ -1843,6 +1897,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             "minecraft:cactus" => {
                 self.m
                     .damage(self.level, 1.0, Damage::of(DamageKind::Cactus));
+                hurt_teleports(self.m, self.w, self.events);
             }
             // CampfireBlock.entityInside: a lit campfire hurts a
             // living entity by its fire damage (1, soul 2).
@@ -1856,6 +1911,28 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                 };
                 self.m
                     .damage(self.level, damage, Damage::of(DamageKind::Campfire));
+                hurt_teleports(self.m, self.w, self.events);
+            }
+            // LavaCauldronBlock.entityInside: CLEAR_FREEZE, LAVA_IGNITE
+            // (Entity.lavaIgnite, 15 s) and then Entity.lavaHurt (lava, 4)
+            // after the ignite, as ordinary lava does. The walk has already
+            // swept the cauldron's filled shape along this tick's move, so a
+            // mob that only crosses it between its endpoints burns here, in
+            // step order with the blocks around it.
+            "minecraft:lava_cauldron" => {
+                self.m.ticks_frozen = 0;
+                if !self.m.kind.flags.fire_immune {
+                    self.m.ignite_for_ticks(300);
+                    self.m.damage(self.level, 4.0, Damage::of(DamageKind::Lava));
+                    // Enderman.hurtServer / Shulker.hurtServer teleport
+                    // inside the hurt, as in lava.
+                    hurt_teleports(self.m, self.w, self.events);
+                }
+            }
+            // LayeredCauldronBlock.entityInside: EXTINGUISH, in this step's
+            // order against the lava cauldron's ignite above.
+            "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
+                self.m.extinguish_fire();
             }
             // WebBlock.entityInside -> makeStuckInBlock, which a
             // spider ignores for cobwebs and a wither always.
@@ -1888,6 +1965,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                 {
                     self.m
                         .damage(self.level, 1.0, Damage::of(DamageKind::SweetBerryBush));
+                    hurt_teleports(self.m, self.w, self.events);
                 }
             }
             // PowderSnowBlock.entityInside: a living entity is stuck
@@ -2059,13 +2137,27 @@ pub(super) fn in_rain(m: &Mob, w: &MobWorld) -> bool {
     let top = (m.position.y + f64::from(m.height())).floor_i32();
     w.raining_at(x, y, z) || w.raining_at(x, top, z)
 }
+/// `LivingEntity.baseTick`'s refill (`increaseAirSupply`) for a mob whose
+/// own air handler a NoAI tick skips: four air a tick, up to the maximum,
+/// and only while the air is below it. Air loaded above the maximum (a
+/// saved value) is left alone, never clamped down to the cap.
+/// `LivingEntity.baseTick` runs this only for a living entity, so a
+/// dead NoAI mob is not refilled (callers guard on `alive`).
+fn noai_refill_air(air: i32, max: i32) -> i32 {
+    if air < max { (air + 4).min(max) } else { air }
+}
 /// `LivingEntity.baseTick` refills a breather's air by 4, then
 /// `Axolotl.handleAirSupply` (unless the mob has no AI): water or rain fills
 /// it, anywhere else it runs down from the pre-tick value, and at -20 the
 /// axolotl dries out.
 fn axolotl_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
+    // NoAI scope: a dead NoAI axolotl keeps its air (`base_tick` only
+    // reaches the AI handler below while alive).
+    if !m.alive() {
+        return;
+    }
     if m.no_ai {
-        m.air = (m.air + 4).min(super::axolotl::MAX_AIR);
+        m.air = noai_refill_air(m.air, super::axolotl::MAX_AIR);
         return;
     }
     let breathes = m.fluids.in_water || in_rain(m, w);
@@ -2079,14 +2171,13 @@ fn axolotl_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
 /// takes it back out of water, where the nautilus dries out.
 fn nautilus_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
     const MAX_AIR: i32 = 300;
-    if m.no_ai {
-        if m.alive() {
-            m.air = (m.air + 4).min(MAX_AIR);
-        }
+    // NoAI scope: a dead NoAI nautilus keeps its air (`base_tick` only
+    // reaches the AI handler below while alive).
+    if !m.alive() {
         return;
     }
-    if !m.alive() {
-        m.air = MAX_AIR;
+    if m.no_ai {
+        m.air = noai_refill_air(m.air, MAX_AIR);
         return;
     }
     let (cx, wet) = (w.loop_context, m.fluids.in_water);
@@ -2094,6 +2185,25 @@ fn nautilus_air_supply(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
         m.damage(level, damage, Damage::of(DamageKind::DryOut));
     }
 }
+#[cfg(test)]
+mod noai_refill_air_tests {
+    use super::noai_refill_air;
+    #[test]
+    fn noai_refill_keeps_air_loaded_above_the_maximum() {
+        assert_eq!(noai_refill_air(301, 300), 301);
+        assert_eq!(noai_refill_air(6001, 6000), 6001);
+        assert_eq!(noai_refill_air(7000, 6000), 7000);
+    }
+    #[test]
+    fn noai_refill_adds_four_up_to_the_maximum_only() {
+        assert_eq!(noai_refill_air(100, 300), 104);
+        assert_eq!(noai_refill_air(299, 300), 300);
+        assert_eq!(noai_refill_air(300, 300), 300);
+        assert_eq!(noai_refill_air(5999, 6000), 6000);
+        assert_eq!(noai_refill_air(-19, 300), -15);
+    }
+}
+
 /// `Entity.isInWall` (minus the noPhysics early-out, which the caller applies):
 /// visit every cell covered by the thin eye box and ask whether a suffocating
 /// collision shape actually intersects it. Width multiplication is a float.
@@ -2168,7 +2278,11 @@ fn keeps_its_air(m: &Mob) -> bool {
 /// `LivingEntity.decreaseAirSupply`: the air one tick of drowning costs. With
 /// an `oxygen_bonus` (a Respiration helmet's), a draw of the mob's random keeps
 /// the air when it is at least `1 / (bonus + 1)`; with none, nothing is drawn.
+/// Reading the bonus goes through `getAttribute` (`AttributeMap.getInstance`),
+/// so the first drowning tick creates the instance at its base value and the
+/// save keeps that entry from then on, enchanted or not.
 fn decrease_air_supply(m: &mut Mob, w: &MobWorld) -> i32 {
+    m.ensure_attribute_instance(w.attributes, "minecraft:oxygen_bonus");
     let default = m
         .kind
         .attributes
@@ -2206,6 +2320,8 @@ fn base_tick(
             let _ = (m.random.next_double(), m.random.next_double());
         }
     }
+    m.was_in_powder_snow = m.in_powder_snow;
+    m.in_powder_snow = false;
     m.was_eye_in_water = m.fluids.eye_in_water;
     m.update_fluids(w, events);
     if m.species() == Species::Drowned {
@@ -2222,7 +2338,10 @@ fn base_tick(
         if m.kind.flags.fire_immune {
             m.fire_ticks = 0;
         } else {
-            if m.fire_ticks % 20 == 0 && !m.fluids.in_lava {
+            // `Entity.isInLava` is false on the first tick (`!firstTick && ...`),
+            // and `firstTick` clears below, after this check: a mob loaded
+            // burning into lava takes this hit on tick 1 only.
+            if m.fire_ticks % 20 == 0 && (m.first_tick || !m.fluids.in_lava) {
                 m.damage(level, 1.0, Damage::of(DamageKind::OnFire));
                 // Entity.baseTick's hurt teleports before later contact is
                 // checked, so the old spot's fire cannot ignite the landing.
@@ -2339,8 +2458,6 @@ fn base_tick(
             touches_lava(m, w),
         )
     };
-    // LavaCauldronBlock.entityInside: LAVA_IGNITE and lavaHurt, as in lava.
-    let lava = lava || crate::entities::lava_cauldron_contacts(w.world, w.registry, m.bounds()) > 0;
     // A dead mob's fire is not lit again, and a death from this contact is
     // counted from the next tick: the parity fuzzer's rows show a pig killed
     // in fire with DeathTime 0 on that tick and its Fire running down after.
@@ -2360,9 +2477,9 @@ fn base_tick(
     if m.alive() {
         let roll = m.random.next_int_bound(1000).unwrap_or(999);
         let t = m.ambient_timer;
-        m.ambient_timer += 1;
+        m.ambient_timer = m.ambient_timer.wrapping_add(1);
         if roll < t {
-            m.ambient_timer = -m.ambient_interval();
+            m.ambient_timer = m.ambient_interval().wrapping_neg();
             super::entity_sounds::ambient(m, w, events);
         }
     }
@@ -2370,10 +2487,10 @@ fn base_tick(
     super::leash::tick(m, w, events);
     was_on_fire
 }
-/// Freezing runs after movement and block effects.
-fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
-    let in_snow = in_powder_snow(m, w);
-    m.in_powder_snow = in_snow;
+/// Freezing runs after movement and block effects, reading the `in_powder_snow`
+/// flag set by the block walk.
+fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
+    let in_snow = m.in_powder_snow;
     if !in_snow && m.ticks_frozen == 0 {
         return;
     }
@@ -2386,6 +2503,7 @@ fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>) {
     }
     if m.age.is_multiple_of(40) && m.is_fully_frozen() && can_freeze {
         m.damage(level, 1.0, Damage::of(DamageKind::Freeze));
+        hurt_teleports(m, w, events);
     }
 }
 /// Whether the mob's box (shrunk by `1.0E-5`) touches a lava block: the
@@ -2453,8 +2571,12 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
         Species::Fox => {
             if super::fox::awake_ambient(m, w) == super::fox::SCREECH {
                 let pitch = m.voice_pitch();
-                let at = [m.position.x, m.position.y, m.position.z];
-                events.push(MobEvent::Sound(super::fox::SCREECH, at, 2.0, pitch));
+                // `Fox.playAmbientSound`: `playSound` at volume 2, drawn pitch
+                // and all, but nothing from a silent fox.
+                if !m.silent {
+                    let at = [m.position.x, m.position.y, m.position.z];
+                    events.push(MobEvent::Sound(super::fox::SCREECH, at, 2.0, pitch));
+                }
                 return;
             }
             super::fox::awake_ambient(m, w)
@@ -2671,6 +2793,11 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     if m.species() == Species::Blaze {
         super::nether::blaze_ai_step(m);
     }
+    // AbstractFish.aiStep flops out-of-water fish and tadpoles before
+    // super.aiStep(), so before travel.
+    if family(m.species()) == Family::Aquatic {
+        aquatic::pre_ai_step(m, events);
+    }
     // AbstractHorse.aiStep: the tail swishes now and then (moveTail).
     if super::equine::is_equine(m.species()) {
         super::equine::tail_tick(m);
@@ -2734,8 +2861,10 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
         // A fall's hurt (checkFallDamage) teleports at once.
         hurt_teleports(m, w, events);
     }
-    // LivingEntity.aiStep: applyEffectsFromBlocks follows travel.
+    // LivingEntity.aiStep: applyEffectsFromBlocks and freezing follow travel,
+    // before pushEntities (cramming) and the water hurt.
     m.apply_effects_from_blocks(w, events);
+    walk_and_freeze(m, w, level, events);
     push_entities(m, w, level, events);
     hurt_by_water(m, w, level, events);
     // Spider.tick: climbing while pressed against a wall.
@@ -2865,6 +2994,7 @@ pub(super) fn push_entities(
         && targets.iter().filter(|t| !t.2).count() as i64 > i64::from(limit) - 1
     {
         m.damage(level, 6.0, Damage::of(DamageKind::Cramming));
+        hurt_teleports(m, w, events);
     }
     // The server's collision cap, after the cramming check above, which counts every entity.
     let mut cap = Cap::new(m, w);
@@ -2956,7 +3086,7 @@ fn sun_burn_tick(m: &mut Mob, w: &MobWorld) -> bool {
         m.position.z.floor_i32(),
     );
     let br = w.brightness(x, y, z);
-    let wet = m.fluids.in_water || in_rain(m, w) || in_powder_snow(m, w) || m.in_powder_snow;
+    let wet = m.fluids.in_water || in_rain(m, w) || in_powder_snow(m, w) || m.was_in_powder_snow;
     br > 0.5 && m.random.next_float() * 30.0 < (br - 0.4) * 2.0 && !wet && w.can_see_sky(x, y, z)
 }
 // Keep the actual selectors (including partially updated goal state) attached to
@@ -3673,8 +3803,13 @@ pub fn feed_animal_with_love_decision(
     Some(sound)
 }
 /// `AgeableMob.canAgeUp`: a baby that no age lock holds back.
+/// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false` outright,
+/// so a baby undead horse never ticks or feeds its way to adulthood (it can
+/// still be a baby: neither overrides `canBeABaby`).
 pub fn can_age_up(m: &Mob) -> bool {
-    m.is_baby() && !m.extra.age_locked
+    m.is_baby()
+        && !m.extra.age_locked
+        && !matches!(m.species(), Species::SkeletonHorse | Species::ZombieHorse)
 }
 /// `AgeableMob.canUseGoldenDandelion`: a golden dandelion in hand, a baby
 /// whose particle timer has run out, and a type outside
@@ -3796,6 +3931,9 @@ pub fn eating_sound_is_bound(species: Species) -> bool {
     matches!(species, Species::Frog | Species::Goat | Species::Sniffer)
 }
 pub fn sound_volume(m: &Mob) -> f32 {
+    if let Some(volume) = m.kind.sound_overrides.volume {
+        return volume;
+    }
     match m.species() {
         Species::Ghast => 5.0,
         Species::HappyGhast => super::happy_ghast::volume(m),
@@ -4140,8 +4278,14 @@ pub(crate) fn tick_effects(
     // still in place: the damage a Poison or Wither tick deals reads the
     // list it finds (Resistance softens the hit, Infested spawns silverfish,
     // a totem adds its effects to it). An effect a tick appends ticks from
-    // the next tick on.
+    // the next tick on, and any structural edit during a tick callback stops
+    // the rest of the pass after the current entry counts down (matching
+    // Java's ConcurrentModificationException catch).
     let first = m.extra.effects.len();
+    for (slot, entry) in m.extra.effects.iter_mut().enumerate() {
+        entry.pass_slot = Some(slot);
+    }
+    let mut revision = m.effects_revision;
     let old_max_absorption = super::armor::max_absorption(m);
     let old_boost_amp = m
         .extra
@@ -4149,22 +4293,28 @@ pub(crate) fn tick_effects(
         .iter()
         .find(|e| e.id == "minecraft:health_boost")
         .map(|e| e.amplifier);
-    let mut i = 0;
-    while i < m.extra.effects.len() && i < first {
-        let (effect, amp) = (m.extra.effects[i].id, m.extra.effects[i].amplifier);
+    for slot in 0..first {
+        let Some(pos) = m
+            .extra
+            .effects
+            .iter()
+            .position(|e| e.pass_slot == Some(slot))
+        else {
+            continue;
+        };
+        let (effect, amp) = (m.extra.effects[pos].id, m.extra.effects[pos].amplifier);
         // MobEffectInstance.tickServer: an infinite (-1) effect times its
         // ticks by the mob's tickCount and never counts down.
-        let infinite = m.extra.effects[i].duration == -1;
+        let infinite = m.extra.effects[pos].duration == -1;
         // MobEffectInstance.tickServer: hasRemainingDuration is false at 0, so the
         // instance ticks nothing; LivingEntity.tickEffects drops it below.
-        if !infinite && m.extra.effects[i].duration == 0 {
-            i += 1;
+        if !infinite && m.extra.effects[pos].duration == 0 {
             continue;
         }
         let count = if infinite {
             m.age as i32
         } else {
-            m.extra.effects[i].duration
+            m.extra.effects[pos].duration
         };
         let interval = |base: i32| base.wrapping_shr(amp as u32).max(1);
         // A refused mod effect is left at 0 ticks for the retain below.
@@ -4209,12 +4359,11 @@ pub(crate) fn tick_effects(
             }
             id if horizon_client_core::potions::is_mod_effect(id) => {
                 // tickServer: one with no ticks left goes unasked.
-                if !infinite && m.extra.effects[i].duration <= 0 {
-                    i += 1;
+                if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
                 if let Some(mods) = mods
-                    && let Some(index) = m.extra.effects[i].registry_index
+                    && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     // Removed before it counts down.
                     expired = !mods.tick_mod_effect(level, index, m, count, amp);
@@ -4223,26 +4372,37 @@ pub(crate) fn tick_effects(
             }
             _ => {}
         }
-        if m.extra.effects.get(i).is_some_and(|e| e.id == effect) {
+        let structural_edit = m.effects_revision != revision;
+        if let Some(pos) = m
+            .extra
+            .effects
+            .iter()
+            .position(|e| e.pass_slot == Some(slot))
+        {
             if !expired {
                 if let Some(hidden) = m.extra.effect_chains.iter_mut().find(|e| e.id == effect) {
                     hidden.tick_down();
                 }
-                if !infinite {
-                    m.extra.effects[i].duration -= 1;
+                if m.extra.effects[pos].duration != -1 {
+                    m.extra.effects[pos].duration -= 1;
                 }
             } else {
-                m.extra.effects[i].duration = 0;
+                m.extra.effects[pos].duration = 0;
             }
             if !expired
-                && m.extra.effects[i].duration == 0
+                && m.extra.effects[pos].duration == 0
                 && let Some(chain) = m.extra.effect_chains.iter().position(|e| e.id == effect)
             {
                 let mut hidden = m.extra.effect_chains.remove(chain);
                 if effect == "minecraft:absorption" {
                     m.absorption = m.absorption.min(4.0 * (hidden.amplifier + 1) as f32);
                 }
-                m.extra.effects[i] = super::StoredEffect::from_instance(effect, &hidden);
+                m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
+                m.extra.effects[pos].pass_slot = Some(slot);
+                m.bump_effects_revision();
+                if !structural_edit {
+                    revision = m.effects_revision;
+                }
                 if effect == "minecraft:health_boost" {
                     super::finalize::health_boost_changed(m);
                 }
@@ -4259,16 +4419,18 @@ pub(crate) fn tick_effects(
                 }
                 m.effects_dirty = true;
             }
+            // LivingEntity.tickEffects refreshes a surviving effect every 600 ticks.
+            let current = &m.extra.effects[pos];
+            if current.duration > 0 && current.duration % 600 == 0 {
+                m.effects_dirty = true;
+            }
         }
-        // LivingEntity.tickEffects refreshes a surviving effect every 600 ticks.
-        if m.extra
-            .effects
-            .get(i)
-            .is_some_and(|e| e.id == effect && e.duration > 0 && e.duration % 600 == 0)
-        {
-            m.effects_dirty = true;
+        if structural_edit {
+            break;
         }
-        i += 1;
+    }
+    for entry in &mut m.extra.effects {
+        entry.pass_slot = None;
     }
     let mob_id = m.id;
     m.retain_effects(|e| {
@@ -6112,6 +6274,49 @@ mod feed_tests {
         assert_eq!(cow.extra.age, -24_000 + 120 * 20, "it grows a tenth");
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`:
+    /// `Animal.mobInteract`'s growing branch never takes a baby undead
+    /// horse's food, however negative its `Age` (it is still a baby, so the
+    /// age saves). A baby horse at the same age takes the food and grows a
+    /// tenth.
+    #[test]
+    fn feeding_a_baby_undead_horse_never_ages_it_up() {
+        let mob = |id: &str, species: Species, age: i32| {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let k = Arc::make_mut(&mut kind);
+            k.id = id.into();
+            k.species = species;
+            let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+            m.extra.age = age;
+            m
+        };
+        let mut level = crate::health::TestLevel::new(0);
+        for (id, species) in [
+            ("minecraft:skeleton_horse", Species::SkeletonHorse),
+            ("minecraft:zombie_horse", Species::ZombieHorse),
+        ] {
+            let mut m = mob(id, species, -24_000);
+            assert!(m.is_baby(), "{id}: a baby undead horse is a baby");
+            assert!(!can_age_up(&m), "{id}: canAgeUp is false");
+            assert!(!takes_food(&m), "{id}: the growing branch refuses its food");
+            assert!(feed_animal(&mut m, level.random(), None).is_none(), "{id}");
+            assert_eq!(m.extra.age, -24_000, "{id}: feeding does not age it");
+            assert_eq!(m.extra.forced_age, 0, "{id}: no forced age accrues");
+        }
+
+        let mut horse = mob("minecraft:horse", Species::Horse, -24_000);
+        assert!(horse.is_baby());
+        assert!(can_age_up(&horse), "a baby horse can age up");
+        assert!(takes_food(&horse));
+        assert!(feed_animal(&mut horse, level.random(), None).is_some());
+        // getSpeedUpSecondsWhenFeeding(24000): a tenth of 1200 seconds.
+        assert_eq!(
+            horse.extra.age,
+            -24_000 + 120 * 20,
+            "a baby horse grows a tenth"
+        );
+    }
+
     /// `Turtle.canFallInLove` (#8612): a turtle that already carries an egg
     /// cannot fall in love, so `Animal.mobInteract` refuses its food — it is
     /// neither eaten nor turned into love mode.
@@ -6586,6 +6791,38 @@ mod age_up_tests {
         }
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`, so
+    /// `AgeableMob.aiStep` never ticks a baby undead horse older: it stays a
+    /// baby however long it ticks. A baby horse on its last ticks grows up.
+    #[test]
+    #[ignore = "daily"]
+    fn baby_undead_horses_never_grow_up_on_their_ticks() {
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            for (species, expected) in [
+                ("skeleton_horse", [-2, -2, -2, -2]),
+                ("zombie_horse", [-2, -2, -2, -2]),
+                ("horse", [-1, 0, 0, 0]),
+            ] {
+                let kind = Arc::new(types.types[&format!("minecraft:{species}")].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(4.0, 220.0, 4.0), 0.0);
+                m.no_gravity = true;
+                m.persistent = true;
+                super::super::finalize::set_age(&mut m, -2, None);
+                assert!(m.is_baby(), "{species}: starts a baby");
+                let (mut test_level, mut events) = (crate::health::TestLevel::new(0), Vec::new());
+                let level = &mut test_level.level();
+                for expected_age in expected {
+                    tick(&mut m, w, level, &mut events);
+                    assert_eq!(m.extra.age, expected_age, "{species}");
+                }
+                assert_eq!(m.is_baby(), expected[3] < 0, "{species}");
+            }
+        });
+        if !ran {
+            eprintln!("undead horse aging regression needs prepared vanilla resources");
+        }
+    }
+
     /// A baby goat `age` ticks from adulthood, from no vanilla data.
     fn baby_goat(age: i32) -> Mob {
         let mut kind = crate::mobs::sensor_scan_tests::kind();
@@ -6754,13 +6991,13 @@ mod burn_and_rose_tests {
                 assert!(!burns(&mut m), "in the powder snow at (0, 64, 0)");
                 // The same mob out of it, in plain daylight: the same draws burn it.
                 m.position = Vec3::new(3.5, 64.0, 3.5);
-                assert!(!m.in_powder_snow);
+                assert!(!m.was_in_powder_snow);
                 assert!(burns(&mut m), "in plain daylight");
                 // Having been in the powder snow last tick (`wasInPowderSnow`).
-                m.in_powder_snow = true;
+                m.was_in_powder_snow = true;
                 assert!(!burns(&mut m), "was in the powder snow");
                 // It waits that one tick before the sun reaches it.
-                m.in_powder_snow = false;
+                m.was_in_powder_snow = false;
                 assert!(burns(&mut m), "the tick after it stepped out");
             },
         );
@@ -6898,6 +7135,57 @@ mod burn_and_rose_tests {
         assert!(ran, "the vanilla test resources must be available");
     }
 
+    /// `Entity.baseTick`: `isInLava()` is false while `firstTick` holds, so a
+    /// mob loaded burning (Fire a multiple of 20) into lava takes the 1-point
+    /// on-fire hit on its first tick; the lava contact after it then lands
+    /// only the excess over that hit (4 - 1) inside the hurt cooldown. From
+    /// the second tick the periodic hit is suppressed in lava again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_mob_loaded_into_lava_takes_on_fire_damage_on_its_first_tick() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            build_with("minecraft:lava"),
+            |w, types| {
+                let mut m = golem(types);
+                assert!(m.first_tick);
+                m.fire_ticks = 20;
+                let mut events = Vec::new();
+                let start = m.health;
+                base_tick(&mut m, w, level, &mut events);
+                let hits: Vec<(DamageKind, f32)> = m
+                    .combat
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.source.kind, entry.damage))
+                    .collect();
+                assert_eq!(
+                    hits,
+                    [(DamageKind::OnFire, 1.0), (DamageKind::Lava, 3.0)],
+                    "tick 1: on-fire hit, then lava's excess"
+                );
+                assert_eq!(
+                    m.health,
+                    start - 4.0,
+                    "one plus the excess is the lava hit's 4"
+                );
+                assert_eq!(
+                    m.fire_ticks, 300,
+                    "lava contact re-ignites to the full time"
+                );
+                assert!(!m.first_tick);
+                // Second tick: in lava for good now, so no periodic hit, and
+                // the lava hit is refused inside the first tick's cooldown.
+                base_tick(&mut m, w, level, &mut events);
+                assert_eq!(m.combat.entries.len(), 2, "no new hit on tick 2");
+                assert_eq!(m.health, start - 4.0);
+            },
+        );
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
     /// A mob killed by a fire block's hit starts counting its death on the
     /// next tick, and the fire it lies in does not light it again: its Fire
     /// runs down from 160.
@@ -6928,7 +7216,8 @@ mod burn_and_rose_tests {
     }
 
     /// `LavaCauldronBlock.entityInside` ignites and hurts a mob standing in a
-    /// lava cauldron as lava does (#13100: a chicken farm's cauldron).
+    /// lava cauldron as lava does (#13100: a chicken farm's cauldron), through
+    /// the inside-block sweep `applyEffectsFromBlocks` runs after the move.
     #[test]
     #[ignore = "daily"]
     fn a_lava_cauldron_burns_the_mob_inside_it() {
@@ -6937,11 +7226,143 @@ mod burn_and_rose_tests {
         let level = &mut test_level.level();
         let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
             let mut m = golem(types);
+            m.previous = m.position;
             let mut events = Vec::new();
             let start = m.health;
-            base_tick(&mut m, w, level, &mut events);
+            effects_from_blocks(&mut m, w, level, &mut events);
             assert_eq!(m.health, start - 4.0, "one lava hit");
             assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// A dead mob is not walked (`Entity.checkInsideBlocks` stops when
+    /// `!isAlive()`): a corpse in a lava cauldron is neither hurt nor
+    /// re-ignited while its death ticks run down.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_mob_in_a_lava_cauldron_is_not_reignited() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = golem(types);
+            m.previous = m.position;
+            m.health = 0.0;
+            m.fire_ticks = 7;
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert_eq!(m.health, 0.0, "no lava hit on a dead mob");
+            assert_eq!(m.fire_ticks, 7, "not re-ignited");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// Two cauldrons in a row on the stone floor: `first` at x=2, `second` at
+    /// x=4, both at y=64.
+    fn build_two_cauldrons(
+        first: &'static str,
+        second: &'static str,
+    ) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
+        move |world, registry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -4..8 {
+                for z in -4..4 {
+                    world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            world
+                .set(2, 64, 0, registry.default_state(first).unwrap())
+                .unwrap();
+            world
+                .set(4, 64, 0, registry.default_state(second).unwrap())
+                .unwrap();
+        }
+    }
+
+    /// `Entity.checkInsideBlocks` sweeps the move: a zombie crossing a lava
+    /// cauldron between its start and end boxes (neither box inside the
+    /// cauldron at (0, 64, 0)) is ignited and hurt, as `LavaCauldronBlock`
+    /// 's filled shape is swept along the move.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_crossing_a_lava_cauldron_between_its_endpoints_burns() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = zombie(types);
+            m.previous = Vec3::new(-2.5, 64.0, 0.5);
+            m.position = Vec3::new(2.5, 64.0, 0.5);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let start = m.health;
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert!(m.health < start, "the lava hit landed on the way past");
+            assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
+            assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// The cauldrons' effects land in step order along the move: crossing a
+    /// lava cauldron then a water cauldron ignites, hurts, and is put out;
+    /// crossing them the other way round ends burning.
+    #[test]
+    #[ignore = "daily"]
+    fn lava_and_water_cauldrons_apply_in_the_order_crossed() {
+        for (first, second, burning) in [
+            ("minecraft:lava_cauldron", "minecraft:water_cauldron", false),
+            ("minecraft:water_cauldron", "minecraft:lava_cauldron", true),
+        ] {
+            let ran = crate::mobs::world::with_built_test_world(
+                &[],
+                build_two_cauldrons(first, second),
+                |w, types| {
+                    let mut m = zombie(types);
+                    m.previous = Vec3::new(0.5, 64.0, 0.5);
+                    m.position = Vec3::new(5.5, 64.0, 0.5);
+                    let mut test_level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    let start = m.health;
+                    effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+                    assert!(m.health < start, "the lava hit landed either way round");
+                    assert_eq!(m.invulnerable, 20, "the hit's own invulnerable time");
+                    assert_eq!(
+                        m.fire_ticks > 0,
+                        burning,
+                        "burning after {first} then {second}"
+                    );
+                    if burning {
+                        assert_eq!(m.fire_ticks, 300, "ignited last, to the full time");
+                    }
+                },
+            );
+            assert!(ran, "the vanilla test resources must be available");
+        }
+    }
+
+    /// Above the lava content (15/16) and clear of the walls, the filled
+    /// shape is not swept: a zombie hovering with its feet at 64.97 over the
+    /// cauldron at (0, 64, 0) does not burn.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_above_a_lava_cauldrons_content_does_not_burn() {
+        let build = build_with("minecraft:lava_cauldron");
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let mut m = zombie(types);
+            m.previous = Vec3::new(0.5, 64.97, 0.5);
+            m.position = Vec3::new(0.5, 64.97, 0.5);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let start = m.health;
+            effects_from_blocks(&mut m, w, &mut test_level.level(), &mut events);
+            assert_eq!(m.health, start, "no lava hit above the content");
+            assert_eq!(m.fire_ticks, 0, "not ignited");
         });
         assert!(ran, "the vanilla test resources must be available");
     }
@@ -7996,13 +8417,67 @@ mod nautilus_noai_air_tests {
     }
 
     /// `Nautilus.baseTick`: NoAI skips only handleAirSupply; super.baseTick
-    /// still refills a breathing mob by four, capped at300.
+    /// still refills a breathing mob by four, capped at 300. Air loaded
+    /// above 300 is not refilled at all in vanilla
+    /// (`getAirSupply() < getMaxAirSupply()`), so it is kept, not clamped.
     #[test]
     #[ignore = "daily"]
     fn noai_nautilus_keeps_superclass_refill_in_both_media() {
         for water in [false, true] {
             check(water, true, 300, [300, 300]);
+            check(water, true, 299, [300, 300]);
             check(water, true, 100, [104, 108]);
+            check(water, true, 301, [301, 301]);
+        }
+    }
+
+    fn check_dead(water: bool, no_ai: bool, initial: i32) {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            if water {
+                let state = registry.default_state("minecraft:water").unwrap();
+                for x in 0..=4 {
+                    for z in 0..=4 {
+                        for y in 0..=8 {
+                            world.set(x, y, z, state).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:nautilus"].clone());
+            let mut mob = Mob::new(1, kind, Vec3::new(2.5, 3.0, 2.5), 0.0);
+            mob.no_ai = no_ai;
+            mob.no_gravity = true;
+            mob.persistent = true;
+            mob.attrs.speed = 0.0;
+            mob.health = 0.0;
+            mob.air = initial;
+            let mut events = Vec::new();
+            let mut test_level = crate::health::TestLevel::new(0);
+            base_tick(&mut mob, w, &mut test_level.level(), &mut events);
+            assert_eq!(mob.air, initial, "water={water}, NoAI={no_ai}");
+            assert_eq!(mob.health, 0.0);
+        });
+        if !ran {
+            eprintln!("Prepared mob data unavailable; dead Nautilus coverage did not run");
+        }
+    }
+
+    /// NoAI only: `Nautilus.baseTick` skips `handleAirSupply` without
+    /// AI (with AI, its else branch resets a dead nautilus to 300), and
+    /// `LivingEntity.baseTick`'s refill is alive-only, so a dead NoAI
+    /// nautilus keeps whatever air it died with.
+    #[test]
+    #[ignore = "daily"]
+    fn dead_nautilus_does_not_refill_air() {
+        for water in [false, true] {
+            check_dead(water, true, 100);
+            check_dead(water, true, 301);
         }
     }
 
@@ -8015,6 +8490,145 @@ mod nautilus_noai_air_tests {
         check(false, false, 100, [99, 98]);
         check(true, false, 300, [300, 300]);
         check(true, false, 100, [300, 300]);
+    }
+}
+
+#[cfg(test)]
+mod axolotl_noai_air_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn check(water: bool, no_ai: bool, initial: i32, expected: [i32; 2]) {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            if water {
+                let state = registry.default_state("minecraft:water").unwrap();
+                for x in 0..=4 {
+                    for z in 0..=4 {
+                        for y in 0..=8 {
+                            world.set(x, y, z, state).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:axolotl"].clone());
+            let mut mob = Mob::new(1, kind, Vec3::new(2.5, 3.0, 2.5), 0.0);
+            mob.no_ai = no_ai;
+            mob.no_gravity = true;
+            mob.persistent = true;
+            mob.attrs.speed = 0.0;
+            mob.air = initial;
+            let health = mob.health;
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            for (index, expected) in expected.into_iter().enumerate() {
+                assert!(tick(&mut mob, w, &mut test_level.level(), &mut events));
+                assert_eq!(mob.age, (index + 1) as u32);
+                assert_eq!(mob.fluids.eye_in_water, water);
+                assert_eq!(mob.health, health);
+                assert_eq!(mob.no_ai, no_ai);
+                assert_eq!(
+                    mob.air,
+                    expected,
+                    "water={water}, NoAI={no_ai}, initial={initial}, tick={}",
+                    index + 1
+                );
+            }
+        });
+        if !ran {
+            eprintln!("Prepared mob data unavailable; Axolotl full-tick coverage did not run");
+        }
+    }
+
+    /// NoAI skips `Axolotl.handleAirSupply`; `LivingEntity.baseTick`
+    /// refills only below the maximum, so loaded air above 6000 is kept
+    /// on the first tick instead of being clamped down to it.
+    #[test]
+    #[ignore = "daily"]
+    fn noai_axolotl_keeps_air_above_its_maximum() {
+        for water in [false, true] {
+            check(water, true, 6001, [6001, 6001]);
+            check(water, true, 7000, [7000, 7000]);
+        }
+    }
+
+    /// Alive and below the maximum, a NoAI axolotl still refills by
+    /// four a tick, never past 6000.
+    #[test]
+    #[ignore = "daily"]
+    fn noai_axolotl_refills_by_four_up_to_its_maximum() {
+        for water in [false, true] {
+            check(water, true, 6000, [6000, 6000]);
+            check(water, true, 5999, [6000, 6000]);
+            check(water, true, 100, [104, 108]);
+        }
+    }
+
+    /// With AI, handleAirSupply still uses the pre-super air on land and
+    /// writes the axolotl maximum in water. The NoAI exception must not
+    /// alter that policy.
+    #[test]
+    #[ignore = "daily"]
+    fn normal_axolotl_keeps_its_custom_handler() {
+        check(false, false, 6000, [5999, 5998]);
+        check(false, false, 100, [99, 98]);
+        check(true, false, 6000, [6000, 6000]);
+        check(true, false, 100, [6000, 6000]);
+    }
+
+    fn check_dead(water: bool, no_ai: bool, initial: i32) {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            if water {
+                let state = registry.default_state("minecraft:water").unwrap();
+                for x in 0..=4 {
+                    for z in 0..=4 {
+                        for y in 0..=8 {
+                            world.set(x, y, z, state).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:axolotl"].clone());
+            let mut mob = Mob::new(1, kind, Vec3::new(2.5, 3.0, 2.5), 0.0);
+            mob.no_ai = no_ai;
+            mob.no_gravity = true;
+            mob.persistent = true;
+            mob.attrs.speed = 0.0;
+            mob.health = 0.0;
+            mob.air = initial;
+            let mut events = Vec::new();
+            let mut test_level = crate::health::TestLevel::new(0);
+            base_tick(&mut mob, w, &mut test_level.level(), &mut events);
+            assert_eq!(mob.air, initial, "water={water}, NoAI={no_ai}");
+            assert_eq!(mob.health, 0.0);
+        });
+        if !ran {
+            eprintln!("Prepared mob data unavailable; dead Axolotl coverage did not run");
+        }
+    }
+
+    /// NoAI only: `Axolotl.baseTick` skips `handleAirSupply` without
+    /// AI (with AI, its else branch resets a dead axolotl to 6000), and
+    /// `LivingEntity.baseTick`'s refill is alive-only, so a dead NoAI
+    /// axolotl keeps whatever air it died with.
+    #[test]
+    #[ignore = "daily"]
+    fn dead_axolotl_does_not_refill_air() {
+        for water in [false, true] {
+            check_dead(water, true, 100);
+            check_dead(water, true, 6001);
+        }
     }
 }
 
@@ -8060,7 +8674,12 @@ mod freeze_tests {
                     // The freeze damage falls on a tick that is a multiple of 40.
                     m.age = 40;
                     let start = m.health;
-                    freeze_tick(&mut m, w, &mut crate::health::TestLevel::new(0).level());
+                    walk_and_freeze(
+                        &mut m,
+                        w,
+                        &mut crate::health::TestLevel::new(0).level(),
+                        &mut Vec::new(),
+                    );
                     (m.ticks_frozen, start - m.health)
                 };
                 let frozen = |id: &str, ticks_frozen: i32| frozen_with(id, ticks_frozen, None);
@@ -8777,3 +9396,6 @@ mod no_ai_block_effect_tests {
         assert_eq!(bubbles, 0, "no bubbles");
     }
 }
+
+#[cfg(test)]
+mod damage_order_tests;

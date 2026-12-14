@@ -148,6 +148,12 @@ fn usage_nodes(
                         ));
                     }
                     mod_api::CommandArgumentKind::Greedy => (json!({"type": "greedy"}), true),
+                    mod_api::CommandArgumentKind::Quotable if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes a quoted phrase"
+                        ));
+                    }
+                    mod_api::CommandArgumentKind::Quotable => (json!({"type": "phrase"}), false),
                     _ => {
                         return Err(format!(
                             "`{usage}`: argument type `{kind}` uses a kind this build cannot read"
@@ -516,7 +522,7 @@ impl Game<'_> {
             ));
         }
         let id = self.next_entity.checked_add(1)?;
-        let entity_id = i32::try_from(id).ok()?;
+        let entity_id = id as i32;
         let motion = PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
@@ -807,7 +813,10 @@ impl Game<'_> {
                 uuid,
             ));
         }
-        let (_, id) = self.player_lookup(uuid)?;
+        let Some((_, id)) = self.player_lookup(uuid) else {
+            // A player another region holds (native_far_players.rs).
+            return self.far_player_ref(&self.far_player(uuid)?);
+        };
         Some(mod_api::__private::game::player_ref(
             mod_api::EntityRef::new(epoch, id),
             uuid,
@@ -1007,7 +1016,10 @@ impl Game<'_> {
     /// `ServerPlayerGameMode.getGameModeForPlayer`; Paper `HumanEntity#getGameMode`.
     /// None for stale, offline or unavailable players (including displaced outer players).
     pub(super) fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode> {
-        match self.player_read_both(player)? {
+        let Some(read) = self.player_read_both(player) else {
+            return GameMode::from_id(self.far_of(player)?.place?.game_mode);
+        };
+        match read {
             PlayerRead::Acting { .. } => Some(self.mode),
             PlayerRead::Guest(guest) => GameMode::from_id(guest.game_mode),
         }
@@ -1199,18 +1211,26 @@ impl Game<'_> {
                     g.uuid,
                 )
             })
+            // The players other regions hold, and with regions on the server's own when this is a region.
+            .chain(host.hub.far_players().into_iter().map(|player| {
+                mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(epoch, player.entity_id),
+                    player.uuid,
+                )
+            }))
             .collect()
     }
 
     /// Find a connected player by their account name, case-insensitively.
     pub(super) fn native_player_by_name(&self, name: &str) -> Option<PlayerRef> {
         let epoch = self.native_lifecycle.epoch()?;
-        let player = self
-            .lan
-            .as_ref()?
-            .hub
+        let hub = &self.lan.as_ref()?.hub;
+        let Some(player) = hub
             .online_players()
-            .find(|player| player.name.eq_ignore_ascii_case(name))?;
+            .find(|player| player.name.eq_ignore_ascii_case(name))
+        else {
+            return self.far_player_ref(&hub.far_player_named(name)?);
+        };
         Some(mod_api::__private::game::player_ref(
             mod_api::EntityRef::new(epoch, player.entity_id as u32),
             player.uuid,
@@ -1233,7 +1253,10 @@ impl Game<'_> {
         if self.native_acting_player() == Some(player) {
             return self.lan_acting_name.clone();
         }
-        Some(self.online_player_record(player)?.name.clone())
+        match self.online_player_record(player) {
+            Some(guest) => Some(guest.name.clone()),
+            None => Some(self.far_of(player)?.name),
+        }
     }
 
     /// The dimension key of an online player (`ServerPlayer.level().dimension()`):
@@ -1258,6 +1281,9 @@ impl Game<'_> {
         }
         if let Some(guest) = self.online_player_record(player) {
             return Some(Dim::from_name(guest.dimension).key());
+        }
+        if let Some(far) = self.far_of(player) {
+            return Some(Dim::from_id(&far.place?.dimension).key());
         }
         if self.serving.is_some()
             && self.player(player.uuid()) == Some(player)
@@ -1331,8 +1357,10 @@ impl Game<'_> {
     /// Validate identity without requiring a live body: sending to an online
     /// displaced player still works, as it did through the UUID send path.
     pub(super) fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
-        (self.native_acting_player() == Some(player) || self.online_player_record(player).is_some())
-            .then_some(player.uuid())
+        (self.native_acting_player() == Some(player)
+            || self.online_player_record(player).is_some()
+            || self.far_of(player).is_some())
+        .then_some(player.uuid())
     }
     /// A system line in that player's chat, also inside a player's hook for
     /// the acting player; false when they aren't on.
@@ -1368,7 +1396,16 @@ impl Game<'_> {
             return false;
         };
         let Some(g) = host.hub.online_players().find(|g| g.uuid == uuid) else {
-            return false;
+            if self.away_server_players().any(|p| p.uuid == uuid) {
+                for packet in packets {
+                    self.queue_for_away(uuid, packet, false);
+                }
+                return true;
+            }
+            // A player another region holds: their region sends it at its next tick, after its own packets.
+            return self.forward_to_far_player(uuid, move |game| {
+                game.native_send_all(uuid, packets);
+            });
         };
         for packet in &packets {
             host.hub.send_to(g.conn, packet);
@@ -1761,10 +1798,8 @@ impl Game<'_> {
         let Some(host) = &mut self.lan else {
             return false;
         };
-        match level {
-            Some(level) => host.hub.hidden.insert(uuid, level),
-            None => host.hub.hidden.remove(&uuid),
-        };
+        // Every hub of the server takes it (with regions on, the other regions at their next tick).
+        host.hub.set_hidden(uuid, level);
         // A level replaces a hide by a permission node (`player_hide_node`).
         if self.node_hidden.remove(&uuid).is_some() {
             self.refresh_node_sight();
@@ -1790,7 +1825,8 @@ impl Game<'_> {
         let Some(host) = &mut self.lan else {
             return false;
         };
-        if !host.hub.online_players().any(|g| g.uuid == uuid) {
+        if !host.hub.online_players().any(|g| g.uuid == uuid) && host.hub.far_player(uuid).is_none()
+        {
             return false;
         }
         host.hub.set_nickname(uuid, nickname.map(str::to_owned));
@@ -1801,12 +1837,7 @@ impl Game<'_> {
     /// mod's to filter.
     pub(super) fn native_text_allowed(&self, text: &str) -> Option<bool> {
         let host = self.lan.as_ref()?;
-        Some(
-            host.hub
-                .chat_filter
-                .as_ref()
-                .is_none_or(|g| !g.matches(text)),
-        )
+        Some(!host.hub.chat_filter_matches(text))
     }
     /// A system line in every player's chat and the server's log.
     pub(super) fn native_broadcast(&self, mut line: Text) {
@@ -1844,14 +1875,12 @@ impl Game<'_> {
     /// A command's success feedback, routed to its originating source using
     /// vanilla's silence, send-command-feedback and block/cart track-output rules.
     pub(super) fn native_feedback(&mut self, line: Text) {
-        let source = self.command_source.unwrap_or_else(|| self.player_source());
-        self.with_source(
-            super::commands::execute::Source {
-                dimension: source.origin_dimension,
-                ..source
-            },
-            |game| game.feedback_unbroadcast(line),
-        );
+        self.send_success(line, false);
+    }
+    /// A command's success feedback, routed to its originating source and broadcast
+    /// to other operators and the server log (`CommandSourceStack.sendSuccess(..., true)`).
+    pub(super) fn native_feedback_broadcast(&mut self, line: Text) {
+        self.send_success(line, true);
     }
     /// The player whose action or command a hook hears, as their state is
     /// swapped in (`native_run_mod_command`, `native_right_click_block`,
@@ -1898,9 +1927,17 @@ impl Game<'_> {
         let outer = self.command_source.replace(server);
         let filter = std::mem::replace(&mut self.native_command_filter, true);
         let outer_capture = capture.then(|| self.chat_capture.replace(Vec::new()));
+        // With regions on, a command whose targets another region holds is sent there (region_scatter.rs) and
+        // runs at its next tick: it ran, though it found nothing here. What it tells there is not captured.
+        let outer_scatter = self.take_scattered();
+        let outer_routed = std::mem::take(&mut self.regions.routed_away);
         let result = self.as_console(|game| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| game.run_command(line)))
         });
+        let sent = !self.take_scattered().is_empty() || self.regions.routed_away;
+        self.regions.scatter_rx = outer_scatter;
+        self.regions.routed_away = outer_routed;
+        let result = result.map(|ran| ran || sent);
         let lines = match outer_capture {
             Some(outer_capture) => {
                 std::mem::replace(&mut self.chat_capture, outer_capture).unwrap_or_default()
@@ -2446,7 +2483,10 @@ impl Game<'_> {
         }
     }
 
-    fn native_command_player_target(&self, target: super::commands::Target) -> Option<PlayerRef> {
+    pub(super) fn native_command_player_target(
+        &self,
+        target: super::commands::Target,
+    ) -> Option<PlayerRef> {
         use super::commands::Target;
         match target {
             Target::Player => self.native_acting_player(),
@@ -3779,6 +3819,309 @@ mod tests {
         assert_eq!(suggestions[0].apply(typed), "replace dirt");
     }
 
+    struct QuestObjectArgument;
+
+    impl mod_api::CommandArgumentType for QuestObjectArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Quotable
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            prefix: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            let typed = prefix.trim_start_matches(['"', '\'']);
+            if "Getting Started".starts_with(typed) {
+                vec![mod_api::CommandSuggestion::new("\"Getting Started\"")]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn a_string_usage_and_a_quotable_type_read_a_quoted_phrase_before_the_next_argument() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:quest".into(),
+            Arc::new(QuestObjectArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[
+                mod_api::Command::new("saytitle <title:string> <count:integer>"),
+                mod_api::Command::new("quests open <object:test:quest> <count:integer>"),
+            ],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let title_node = &tree["children"]["saytitle"]["children"]["title"];
+        assert_eq!(title_node["parser"], "brigadier:string");
+        assert_eq!(title_node["properties"], json!({"type": "phrase"}));
+        assert!(title_node.get("suggestions").is_none());
+
+        let object_node = &tree["children"]["quests"]["children"]["open"]["children"]["object"];
+        assert_eq!(object_node["parser"], "brigadier:string");
+        assert_eq!(object_node["properties"], json!({"type": "phrase"}));
+        assert_eq!(object_node["suggestions"], "minecraft:ask_server");
+
+        // `token:<id>` requires a Word type, not Quotable.
+        let (_, _, bad_problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "quests bad <object:token:test:quest>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert_eq!(bad_problems.len(), 1);
+
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+
+        for (line, expected) in [
+            ("saytitle hello 3", "hello"),
+            (r#"saytitle "Some Title" 3"#, "Some Title"),
+            (r#"saytitle "a \"b\" \\ c" 3"#, r#"a "b" \ c"#),
+            (r#"saytitle "" 3"#, ""),
+        ] {
+            let parsed = dispatcher.parse(line, &registries);
+            let (ctx, _) = parsed.executable().unwrap();
+            assert_eq!(ctx.get("title"), Some(&Arg::Str(expected.into())), "{line}");
+            assert_eq!(ctx.get("count"), Some(&Arg::Int(3)), "{line}");
+        }
+
+        for (line, expected) in [
+            ("quests open 0A1B 4", "0A1B"),
+            (r##"quests open "#chapter_one" 4"##, "#chapter_one"),
+            (r#"quests open 'say "hi"' 4"#, r#"say "hi""#),
+            (r#"quests open "" 4"#, ""),
+        ] {
+            let parsed = dispatcher.parse(line, &registries);
+            let (ctx, _) = parsed.executable().unwrap();
+            assert_eq!(
+                ctx.get("object"),
+                Some(&Arg::Custom {
+                    kind: "test:quest".into(),
+                    value: expected.into(),
+                }),
+                "{line}"
+            );
+            assert_eq!(ctx.get("count"), Some(&Arg::Int(4)), "{line}");
+        }
+
+        let err = dispatcher
+            .parse(r#"quests open "unclosed"#, &registries)
+            .executable()
+            .unwrap_err();
+        assert_eq!(
+            err.message.translation_key(),
+            Some("parsing.quote.expected.end")
+        );
+        assert_eq!(err.cursor, r#"quests open "unclosed"#.len());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_command_feedback_broadcast_reaches_operators_and_respects_silence() {
+        use super::super::commands::execute::Source;
+        use horizon_client::chunk::block_entity::BlockEntity;
+        use horizon_client::gamerules::Value as RuleValue;
+        struct BroadcastMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for BroadcastMod {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.extend([
+                    mod_api::Command::new("announce"),
+                    mod_api::Command::new("announce_quietly"),
+                ]);
+            }
+            fn run_mod_command(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                match event.command.literals.first().map(String::as_str) {
+                    Some("announce") => {
+                        host.commands()
+                            .feedback_broadcast(mod_api::Text::literal("Disbanded team"))
+                            .unwrap();
+                        mod_api::Flow::Cancel
+                    }
+                    Some("announce_quietly") => {
+                        host.commands()
+                            .feedback(mod_api::Text::literal("Quiet line"))
+                            .unwrap();
+                        mod_api::Flow::Cancel
+                    }
+                    _ => mod_api::Flow::Continue,
+                }
+            }
+        }
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("broadcast", Box::new(BroadcastMod))].into(),
+            || {
+                with_command_sources(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+
+                    // Quiet feedback queues no admin broadcast.
+                    game.admin_feedback.clear();
+                    game.as_guest(12, |game| {
+                        assert!(game.run_command("announce_quietly"));
+                    })
+                    .unwrap();
+                    assert!(game.admin_feedback.is_empty());
+
+                    // Broadcast feedback queues an admin line for operators.
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("send_command_feedback", RuleValue::Bool(true))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("log_admin_commands", RuleValue::Bool(true))
+                    );
+                    game.admin_feedback.clear();
+                    game.as_guest(12, |game| {
+                        assert!(game.run_command("announce"));
+                    })
+                    .unwrap();
+                    assert_eq!(game.admin_feedback.len(), 1);
+                    let (ref line, to_ops, _) = game.admin_feedback[0];
+                    assert!(to_ops);
+                    assert_eq!(line.translation_key(), Some("chat.type.admin"));
+
+                    // Silent source suppresses both source feedback and admin broadcast.
+                    game.admin_feedback.clear();
+                    game.chat_capture = Some(Vec::new());
+                    let silent = Source {
+                        silent: true,
+                        ..game.player_source()
+                    };
+                    game.with_source(silent, |game| {
+                        game.native_feedback_broadcast(Text::literal("hidden"));
+                    });
+                    assert!(game.chat_capture.take().unwrap().is_empty());
+                    assert!(game.admin_feedback.is_empty());
+
+                    // Command block with send_command_feedback off still honours
+                    // command_block_output and log_admin_commands independently.
+                    game.admin_feedback.clear();
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("send_command_feedback", RuleValue::Bool(false))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("command_block_output", RuleValue::Bool(true))
+                    );
+                    assert!(
+                        game.ui
+                            .rules
+                            .set("log_admin_commands", RuleValue::Bool(true))
+                    );
+                    if let Some(BlockEntity::CommandBlock(block)) =
+                        game.world.block_entities.get_mut(&(1, 64, 1))
+                    {
+                        block.track_output = true;
+                        block.last_output = None;
+                    }
+                    let block_source = Source {
+                        block: Some((1, 64, 1)),
+                        silent: false,
+                        ..game.server_source()
+                    };
+                    game.with_source(block_source, |game| {
+                        game.native_feedback_broadcast(Text::literal("Block announced"));
+                    });
+                    if let Some(BlockEntity::CommandBlock(block)) =
+                        game.world.block_entities.get(&(1, 64, 1))
+                    {
+                        assert!(
+                            block.last_output.is_none(),
+                            "send_command_feedback off suppresses block last_output"
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_command_invocation_reports_executor_entity_rotation_and_player() {
+        type Heard = Arc<std::sync::Mutex<Vec<mod_api::CommandInvocation>>>;
+        struct Probe(Heard);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Probe {
+            fn register_commands(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RegisterCommandsEvent<'_>,
+            ) {
+                event.commands.extend([mod_api::Command::new("execprobe")]);
+            }
+            fn run_mod_command(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::RunModCommandEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.command.literals.first().map(String::as_str) == Some("execprobe") {
+                    self.0.lock().unwrap().push(event.command.clone());
+                    return mod_api::Flow::Cancel;
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let heard: Heard = Arc::default();
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "execprobe",
+                Box::new(Probe(heard.clone())),
+            )]
+            .into(),
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.build_registries();
+                    game.register_native_commands();
+
+                    // Console starts with no entity and zero rotation.
+                    assert!(game.native_run_command("execprobe"));
+                    // `execute as <player> rotated <yaw> <pitch>` sets entity, player, and rotation.
+                    assert!(
+                        game.native_run_command("execute as guest12 rotated 45 -15 run execprobe")
+                    );
+
+                    let guest12 = game.player(12).unwrap();
+                    let heard = heard.lock().unwrap();
+                    assert_eq!(heard.len(), 2);
+
+                    assert_eq!(heard[0].entity, None);
+                    assert_eq!(heard[0].player(), None);
+                    assert_eq!(heard[0].rotation, [0.0, 0.0]);
+
+                    assert_eq!(heard[1].entity, Some(guest12.entity()));
+                    assert_eq!(heard[1].player(), Some(guest12));
+                    assert_eq!(heard[1].rotation, [45.0, -15.0]);
+                });
+            },
+        );
+    }
+
     /// A test mod's account argument: one token, so `*` and `**` are taken as typed.
     struct TokenArgument;
 
@@ -4642,7 +4985,9 @@ mod tests {
                         heard[10].1.argument("pos"),
                         Some(&Value::Vec3([1.5, 64.25, -2.0]))
                     );
+                    // Both guards go before the guest commands: the listener takes the raw lines' lock too.
                     drop(heard);
+                    drop(raws);
                     game.lan
                         .as_mut()
                         .unwrap()
@@ -6741,6 +7086,39 @@ pub(super) mod fake_action_tests {
                 game.as_guest(real_conn, |g| g.native_may_board(99)),
                 Some(true)
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn fake_player_creation_continues_past_i32_max() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            let level = game.level(game.dim.id()).unwrap();
+            game.next_entity = i32::MAX as u32;
+
+            let expected_id = (i32::MAX as u32) + 1;
+            let player = game
+                .fake_player(level, 3, "past_signed")
+                .expect("fake player creation must succeed past i32::MAX");
+            assert_eq!(player.entity().id(), expected_id);
+            assert_eq!(game.next_entity, expected_id);
+
+            let guest = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 3)
+                .expect("fake guest must be stored");
+            assert_eq!(guest.entity_id, expected_id as i32);
+            assert_eq!(game.fake_player(level, 3, "past_signed"), Some(player));
+            assert!(game.player_remove_fake(player));
+
+            game.next_entity = u32::MAX;
+            assert_eq!(game.fake_player(level, 4, "overflow"), None);
         });
     }
 }

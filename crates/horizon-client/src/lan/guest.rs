@@ -78,6 +78,9 @@ pub struct SavedBody {
     /// (LivingEntity): a wind charge's launch goes on measuring its fall from the
     /// impact point after a rejoin.
     pub impulse: horizon_world::living_fall::ImpulseContext,
+    /// `spawn_extra_particles_on_fall` (ServerPlayer): the explosion-impact
+    /// launch still throws its extra particles on the landing after a rejoin.
+    pub spawn_extra_particles_on_fall: bool,
 }
 
 impl SavedBody {
@@ -95,6 +98,7 @@ impl SavedBody {
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
+            spawn_extra_particles_on_fall: motion.spawn_extra_particles_on_fall,
         }
     }
     /// Put it on a new body.
@@ -110,6 +114,7 @@ impl SavedBody {
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
+        motion.spawn_extra_particles_on_fall = self.spawn_extra_particles_on_fall;
     }
 }
 
@@ -181,6 +186,13 @@ impl InboxItem {
     }
 }
 
+/// What a player's game does for them once it holds them where they stand ([`Guest::after_arrival`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterArrival {
+    /// A respawn at the world spawn: find the free column once the chunks around it are lit.
+    WorldSpawnTrip,
+}
+
 /// A committed move still waiting for the guest body tick. The exact endpoints let an
 /// anticheat correction retain the part of the queue that ends at its trusted position.
 pub struct GuestMove {
@@ -202,6 +214,12 @@ pub(super) struct MoveOrigin {
     pub(super) boundary: Option<MoveBoundary>,
     pub(super) teleport: i32,
     pub(super) rests_on_ground: bool,
+}
+
+/// Detailed position and damage logs are for isolated movement diagnostics only.
+pub fn trace_movement() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HORIZON_TRACE_MOVEMENT").is_some_and(|v| v == "1"))
 }
 
 pub struct Guest {
@@ -455,6 +473,10 @@ pub struct Guest {
     pub far_cursor: usize,
     /// First far column waiting for a read slot or its result.
     pub far_retry: Option<usize>,
+    /// A far column was turned away at encode time by the shared body budget: the next far
+    /// scan starts at the cursor and leaves `far_retry` for the scan after, so a rejected
+    /// column cannot starve the columns behind it.
+    pub far_retry_deferred: bool,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
     /// may be (1 until the client's first acknowledgement, then 10), the
     /// rate the client asks for and the chunks the next batch may hold.
@@ -480,6 +502,8 @@ pub struct Guest {
     pub carried_ticks: Option<i32>,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
+    /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
+    pub saved_vehicle_waited: u32,
     /// The hurt and attack logs of the body it had before it respawned,
     /// until the new body takes them over (the control socket's `hurtlog`
     /// reads across a death).
@@ -592,6 +616,8 @@ pub struct Guest {
     /// Packets waiting for the player's next turn, and their bytes on the wire.
     pub inbox: VecDeque<InboxItem>,
     pub joined_tick: u64,
+    /// What sent this guest back, and how often (diagnostics, `lan::pullback`).
+    pub(super) pullbacks: super::pullback::Tally,
     pub ticks: u64,
     /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
     pub moves: Vec<GuestMove>,
@@ -605,6 +631,10 @@ pub struct Guest {
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
+    /// What the game that owns the ground the player stands on does at the start of its next tick: a respawn
+    /// that waits for the world spawn's chunks is set up there, in whichever region ends up holding the player
+    /// (a split, a merge or a hand-off may move them before then).
+    pub after_arrival: Option<AfterArrival>,
     /// `LivingEntity.deathTime`: ticks since the guest died.
     pub death_time: u32,
     /// The player record is materialized for gameplay and handle lookup.
@@ -675,6 +705,10 @@ pub struct Guest {
     pub drag: Option<(u8, Vec<usize>)>,
     /// The compound this player was loaded from, for fields Horizon does not model.
     pub saved: Option<horizon_core::nbt::Tag>,
+    /// `ServerPlayer.wardenSpawnTracker`: the player's own warning level toward
+    /// a warden, saved with them as `warden_spawn_tracker`. The game holds it
+    /// in `sculk.tracker` for the player's turn, as it holds `saved`.
+    pub warden: crate::sculk::WardenSpawnTracker,
     /// Server-owned attachment data for this player.
     pub attachments: horizon_mod_runtime::attachments::ResidentAttachments,
     /// `ServerPlayer.seenCredits`: the end poem has been shown.
@@ -705,6 +739,13 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// Mark the change of owner on the same log timeline as movement corrections and deaths.
+    pub fn trace_handoff(&self, reason: &str) {
+        if trace_movement() {
+            log::info!("[handoff] {}: {reason} in {}", self.name, self.dimension);
+        }
+    }
+
     /// Allocate the next protocol window and a non-reusable menu identity.
     pub fn next_menu_window(&mut self) -> i32 {
         self.next_window = self.next_window % 100 + 1;
@@ -964,6 +1005,7 @@ impl Guest {
             far_queue: Vec::new(),
             far_cursor: 0,
             far_retry: None,
+            far_retry_deferred: false,
             unacknowledged: 0,
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,
@@ -976,6 +1018,7 @@ impl Guest {
             carried_hit: None,
             carried_ticks: None,
             saved_vehicle: None,
+            saved_vehicle_waited: 0,
             logs_kept: None,
             inventory: vec![None; 36],
             armor: [None, None, None, None],
@@ -1028,6 +1071,7 @@ impl Guest {
             sent_selected: 0,
             inbox: VecDeque::new(),
             joined_tick: 0,
+            pullbacks: Default::default(),
             ticks: 0,
             moves: Vec::new(),
             moves_from_ground: false,
@@ -1036,6 +1080,7 @@ impl Guest {
             known_movement: [0.0; 3],
             dead: false,
             death_canceled: false,
+            after_arrival: None,
             death_time: 0,
             placed: false,
             handover: None,
@@ -1059,6 +1104,7 @@ impl Guest {
             menu_generation: menu_generation(),
             drag: None,
             saved: None,
+            warden: Default::default(),
             attachments: Default::default(),
             seen_credits: false,
             post_effects: Vec::new(),
@@ -2701,7 +2747,7 @@ pub(super) fn network_stack(
                 horizon_protocol::item::component::WRITABLE_BOOK_CONTENT,
                 horizon_protocol::item::Component::WritableBook {
                     pages: d.writable_pages.clone(),
-                    filtered: Vec::new(),
+                    filtered: d.writable_filtered().to_vec(),
                 },
             ));
         }
@@ -2825,10 +2871,15 @@ pub(super) fn network_stack(
     if s.data()
         .is_some_and(|d| d.other("!minecraft:tooltip_style").is_some())
     {
-        stack
+        if !stack
             .removed
-            .push(horizon_protocol::item::component::TOOLTIP_STYLE);
-    } else if let Some(style) = s.tooltip_style() {
+            .contains(&horizon_protocol::item::component::TOOLTIP_STYLE)
+        {
+            stack
+                .removed
+                .push(horizon_protocol::item::component::TOOLTIP_STYLE);
+        }
+    } else if let Some(style) = s.tooltip_style(None) {
         stack.added.push((
             horizon_protocol::item::component::TOOLTIP_STYLE,
             horizon_protocol::item::Component::Ident(style),
@@ -3125,7 +3176,7 @@ mod tests {
             .encode()
         };
         let now = std::time::Instant::now();
-        seat.settle([0.0; 3], "minecraft:overworld", None);
+        seat.settle([0.0; 3], "minecraft:overworld", None, None);
         seat.request(&far_off(1), now);
         assert_eq!(tap.0.lock().unwrap().len(), 1);
         guest.send(&play::Clientbound::Respawn(play::Respawn {
@@ -3149,7 +3200,7 @@ mod tests {
             1,
             "judged against the old level"
         );
-        seat.settle([0.0; 3], "minecraft:the_nether", None);
+        seat.settle([0.0; 3], "minecraft:the_nether", None, None);
         assert_eq!(tap.0.lock().unwrap().len(), 2);
         // Any other packet leaves it settled.
         guest.send(&play::Clientbound::SetTime(play::SetTime {

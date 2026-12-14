@@ -325,9 +325,9 @@ pub fn client_sounds(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if m.alive() {
         let roll = m.random.next_int_bound(1000).unwrap_or(999);
         let t = m.ambient_timer;
-        m.ambient_timer += 1;
+        m.ambient_timer = m.ambient_timer.wrapping_add(1);
         if roll < t {
-            m.ambient_timer = -m.ambient_interval();
+            m.ambient_timer = m.ambient_interval().wrapping_neg();
             if let Some(s) = ambient(m)
                 && !m.silent
             {
@@ -588,6 +588,7 @@ mod invulnerability_tests {
             from: Some([1.0, 0.0, 0.0]),
             attacker_species: Some(Species::Breeze),
             direct: false,
+            direct_on_fire: false,
         };
         assert!(
             !b.damage(&mut level, 3.0, other_breeze_proj),

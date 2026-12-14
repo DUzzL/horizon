@@ -1258,7 +1258,11 @@ fn a_hit_names_the_player_behind_it() {
     };
     let melee = source(DamageKind::PlayerAttack, Some(12), None);
     assert_eq!(melee, ("minecraft:player_attack", 12, 12));
-    let mut arrow = Projectile::new(ProjectileKind::Trident { critical: false }, Vec3::ZERO, None);
+    let mut arrow = Projectile::new(
+        ProjectileKind::Trident { critical: false },
+        Vec3::ZERO,
+        None,
+    );
     arrow.id = 37;
     let shot = source(DamageKind::Arrow, Some(12), Some(arrow.id as i32));
     assert_eq!(shot, ("minecraft:arrow", 12, 37));
@@ -1271,6 +1275,60 @@ fn a_hit_names_the_player_behind_it() {
     assert_eq!(blast, ("minecraft:player_explosion", 12, 0));
     let blast = source(DamageKind::Explosion, None, None);
     assert_eq!(blast, ("minecraft:explosion", 0, 0));
+}
+
+#[test]
+fn deferred_killing_blow_clamps_health_until_handle_killing_blow() {
+    let mut test_level = horizon_client::health::TestLevel::new(0);
+    let level = &mut test_level.level();
+    // Flying dragon: deferred killing blow leaves health at 0 without entering Dying,
+    // then handle_killing_blow starts the dying flight at health 1.
+    let mut d = dragon(flying());
+    d.health = 5.0;
+    assert_eq!(
+        d.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            None,
+            true,
+            false
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, 0.0);
+    d.settle_phases();
+    assert!(!matches!(d.phase, Phase::Dying { .. }));
+    d.handle_killing_blow();
+    d.settle_phases();
+    assert_eq!(d.health, 1.0);
+    assert!(matches!(d.phase, Phase::Dying { .. }));
+
+    // Sitting dragon: handle_killing_blow keeps health at 0 and does not enter Dying.
+    let mut sitting = dragon(Phase::Flaming { ticks: 0 });
+    sitting.health = 5.0;
+    assert_eq!(
+        sitting.hurt_part_with(
+            level,
+            0,
+            10.0,
+            HIT,
+            DamageKind::PlayerAttack,
+            None,
+            None,
+            true,
+            false,
+        ),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(sitting.health, 0.0);
+    sitting.handle_killing_blow();
+    sitting.settle_phases();
+    assert_eq!(sitting.health, 0.0);
+    assert!(!matches!(sitting.phase, Phase::Dying { .. }));
 }
 
 #[test]
@@ -1743,4 +1801,21 @@ fn a_dying_integrated_dragon_puffs_every_ten_ticks() {
         assert_eq!(d.health, 1.0, "still in the dying flight");
         assert!(matches!(d.phase, Phase::Dying { time: 21, .. }));
     });
+}
+
+/// `EntityHitboxDebugRenderer.showHitboxes` draws each `EnderDragonPart` at
+/// `getPosition(partialTick)`, the lerp from where the part stood last tick
+/// to where it stands now: a quarter of the way from (10, 64, -4) to
+/// (14, 66, -2) puts the 5-by-3 body around (11, 64.5, -3.5), not at its
+/// tick position.
+#[test]
+fn a_dragon_parts_debug_box_follows_the_partial_tick() {
+    let mut d = Dragon::new(Vec3::new(0.0, 64.0, 0.0), 0.0, 0);
+    d.parts[2].1 = Vec3::new(10.0, 64.0, -4.0);
+    d.parts[2].0 = Vec3::new(14.0, 66.0, -2.0);
+    let body = d.part_boxes_at(0.25)[2];
+    assert_eq!(
+        (body.min_position(), body.max_position()),
+        (Vec3::new(8.5, 64.5, -6.0), Vec3::new(13.5, 67.5, -1.0))
+    );
 }

@@ -11,8 +11,10 @@ Nothing. Minecraft Java 26.3 never calls GLFW's gamepad or joystick API, has
 no controller options and ships no button glyphs. Its only non-mouse UI input
 is keyboard focus navigation (`InputType.KEYBOARD_ARROW` / `KEYBOARD_TAB`:
 arrows and Tab move a focus ring between widgets). So controller support is
-Horizon's own feature. Its default buttons are Horizon's own; analog walking and toggle sneak follow
-Bedrock Edition on consoles.
+Horizon's own feature. Its default button glyphs adapt
+[GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui)
+(CC0 1.0), curated for Horizon by Atreus171; analog walking and toggle sneak follow Bedrock Edition
+on consoles.
 
 ## Input layer
 
@@ -54,6 +56,35 @@ once per loop iteration next to winit's events.
 - The pad last touched is the active one. Several pads are not merged.
 - `horizon-ctl pad ...` injects a virtual pad (buttons, sticks, triggers) into
   a running game, for tests without hardware.
+- **The log says what the reader saw**, so a player's `logs/latest.log` is
+  enough to read a "my controller does nothing" report:
+  - `Controller reader started: N connected` when gilrs opens (the Gamepad
+    option is on and this build has controllers). Without it, the game never
+    looked for a pad; `Controller reader unavailable` says gilrs has no backend
+    on that system.
+  - `Controller connected: <name> (<vendor>:<product>, mapping sdl|driver|none,
+    uuid <id>)` for each pad there at that moment and each one that connects
+    later: what `horizon-ctl pad status` lists. `mapping` is where the layout
+    came from (an SDL row, the driver's own, or nothing), `uuid` the id an SDL
+    mapping row for this pad starts with, and `listed as <name>` follows when
+    the row gave the pad another name than the system's. Without this line,
+    the system (or gilrs) never handed the pad over.
+  - `Controller first input: <the same>` once per pad, at its first press or
+    the first stick or trigger pushed far enough to make a pad the active one,
+    from splitscreen's reader too. A stick or trigger moved only a little can
+    work without it, so press a button. With the line before and, after a
+    press, not this one, the pad is listed and its input doesn't reach the
+    game.
+- `HORIZON_CONTROLLER_OUTPUT=0` in the environment turns off Horizon's own
+  output to the pads: no HID handle to a DualSense, an Xbox One pad or a
+  DualShock 4 is opened and no report is written to one ("DualSense output"
+  and "Xbox One and DualShock 4 output" below). The log says `Controller
+  output off` when the reader starts. Gilrs' force feedback is not part of
+  it: vibration still plays through the system's driver, and the Vibration
+  option turns that off. It is for a pad whose input stops after a press or
+  two: with the switch set and Vibration off the game only reads the pad, so
+  a pad that then keeps working was stopped by the game's writes, and one
+  that still stops was not.
 
 ## Default mapping
 
@@ -630,11 +661,12 @@ book's page text), the pad drives the pointer instead.
 
 ## Glyphs
 
-A button is drawn as Horizon's own art where its family has a picture, and otherwise as the label
-printed on the pad, in its colour, on a dark key (`pad_glyph.rs`; no Mojang assets, nothing from the
-player's jar). Gameplay and menu prompts go through that module by what the button does, so a
-rebinding or a pad's letters reach every prompt. A mod can also use it to show a specific physical
-button, without changing its position in Nintendo letter mode ([ui-kit.md](ui-kit.md)).
+A button is drawn with the built-in GreatDocBrown-derived art where its family has a picture, and
+otherwise as the label printed on the pad, in its colour, on a dark key (`pad_glyph.rs`; no Mojang
+assets, nothing from the player's jar). Gameplay and menu prompts go through that module by what the
+button does, so a rebinding or a pad's letters reach every prompt. A mod can also use it to show a
+specific physical button, without changing its position in Nintendo letter mode
+([ui-kit.md](ui-kit.md)).
 
 | Family | Art | Text |
 |---|---|---|
@@ -642,15 +674,17 @@ button, without changing its position in Nintendo letter mode ([ui-kit.md](ui-ki
 | PlayStation | `psx_*`: cross circle square triangle, l1 r1 l2 r2, create options, l3 r3, up down left right | none |
 | Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left right | none |
 
-Each family has its own file for every picture, so a family's art can change without touching another's.
-Only the sticks and the D-pad are the same picture in all three. Nintendo's letters are plain white, as the
-pad prints them, where Xbox's carry Xbox's colours. Text remains for what runs inside a line of text, and for
-an atlas without the sprite.
+Each family has its own file for every picture, so a family's art can change without touching
+another's. L3 and R3 share an Xbox-style GreatDocBrown design with family-specific colours; each
+family keeps its selected D-pad.
+Nintendo's letters are plain white, as the pad prints them, where Xbox's carry Xbox's colours. Text
+remains for what runs inside a line of text, and for an atlas without the sprite.
 
-Nintendo's art, Xbox's View and Menu and PlayStation's Create and Options are drawn by
-`tools/pad_glyphs/gen.py` (standard library only: `python3 tools/pad_glyphs/gen.py` rewrites them in place,
-byte for byte); the rest is hand-made. The script measures nothing at run time: the key shapes and bevel
-were measured from the hand-made art and typed in, so the set matches.
+The native PNGs adapt GreatDocBrown's CC0 sheets under Atreus171's direction. Their source and
+adaptation credits are in `CREDITS-GreatDocBrown.txt` beside the textures and in
+`THIRD_PARTY_NOTICES.md`. `tools/pad_glyphs/gen.py` remains only as a legacy drawing helper and
+requires an explicit output directory, preventing accidental overwrites on a no-argument run.
+Pointing it at the controller assets directory can still overwrite these PNGs.
 
 The art is in `crates/horizon-client/assets/horizon/textures/gui/controller/`, built into the binary, one
 line of `pad_glyph::ART` per picture: a button with no line is text, and adding one is that line and its
@@ -845,6 +879,12 @@ shared, so gilrs keeps reading the same pad), the HID API on Windows.
   pad reconnects. It opens the pad once this window has the pad in hand (the
   pad is active and the window has focus), and looks again whenever gilrs
   sees a controller come or go.
+- **A pad that fails as it opens.** A handle hidapi fails on is dropped, and
+  the thread looks for the pad again. One that failed within a second of
+  opening is opened again a second later, and after five of those in a row the
+  thread stops (`the DualSense opens for output and fails at once` in the log)
+  until gilrs sees a controller come or go; one that worked longer is looked
+  for at once (`retry.rs`, #21990). The Xbox writer follows the same rule.
 - **Off-safe.** Quitting (and the thread ending any other way) frees the
   triggers and stops the motors before the pad is closed. Another game on the
   same pad is left alone: nothing is written while this window is unfocused.
@@ -943,14 +983,15 @@ documents (none of it measured on Horizon's pad yet):
 
 Each event plays a short shape rather than one flat block: a hit opens at
 full strength and dies away in two steps, an explosion rolls on for half a
-second, a totem swells, a broken block is a 120 ms tick, a split a 90 ms one.
+second, a totem swells, a broken block is a 250 ms tick, a split a 90 ms one.
 Over HID they drive the motors' emulation (the compatible-vibration bytes).
 Measured on the pad, that emulation has inertia: after a full-strength step it
 takes about half a second to settle, so short shapes blur. The Xbox output
-(below) therefore plays a hit as one flat step at the pulse's level for the
-whole pulse: its shaped fade dropped the handle motors below what they answer,
-which left a hit in the trigger motors alone. A broken block and a split are
-one step on either path.
+(below) starts a broken block in the handles, then adds the triggers after
+150 ms without stopping the handles; a hit gives the grips 220 ms. Its shaped fade had dropped the
+handle motors below what they answer, while starting all four together let the
+immediate trigger motors mask the slower handles. A split remains one step on
+either path.
 
 The DualSense has no motors, but two voice-coil actuators, and on USB it is
 also a four-channel 48 kHz audio device whose channels 3 and 4 drive them
@@ -1056,24 +1097,34 @@ ids.
   on, and its handles never. Windows.Gaming.Input and the DualSense take 0..1
   or the byte, so they are unchanged.
 - **Windows on a cable.** A wired pad's HID endpoint is XGIP's stand-in and
-  takes no output report (SDL skips every `\\?\HID#` path there). Windows.
-  Gaming.Input is the way to its trigger motors: `Gamepad::SetVibration`
+  takes no output report (SDL skips every `\\?\HID#` path there).
+  Windows.Gaming.Input is the fallback for its trigger motors:
+  `Gamepad::SetVibration`
   carries `LeftMotor`, `RightMotor`, `LeftTrigger` and `RightTrigger`, all
   0..1, and it shares the pad with other programs (the launcher) instead of
   opening its HID endpoint. A player's wired 1708 pad proved the trigger motors
   reach it: the right trigger buzzed on a broken block, and the four motors
-  played over Bluetooth. Windows needs the app's window in front for any
-  vibration: it stops when the window loses focus. A Bluetooth pad is a real HID device on every OS, and Chromium's own
-  Xbox HID writer drives it there too, so on Windows Bluetooth takes the report
-  above and WGI is only the fallback when the endpoint can't be opened. On
-  Linux and macOS a wired pad takes the USB report. iOS has no hidapi, so the
-  crate builds without output there.
-- **Which link the pad is on.** Windows.Gaming.Input answers it (`IsWireless`),
-  so on Windows WGI is asked first: a wired pad takes WGI's four motors even
-  when Windows still lists a paired Bluetooth entry for it, and a wireless one
-  takes its HID report and falls back to WGI. That also settles the case where
-  a cable is plugged into a pad that is still paired over Bluetooth, which
-  otherwise opened a dead Bluetooth handle.
+  played over Bluetooth. A Series pad on a cable (045e:0b12) exposes why two
+  older APIs cannot be combined: WGI reaches its triggers but can leave its
+  grips still, while XInput reaches the grips and zeroes the triggers.
+  GameInput synchronously enumerates the connected gamepads and selects the
+  requested vendor, product and model rank, then sends the low-frequency,
+  high-frequency, left-trigger and right-trigger levels in one
+  `SetRumbleState`. No second API can overwrite half of the state. WGI's
+  four-field state remains the fallback on Windows installations without
+  GameInput. Windows needs the app's window in front for this vibration: it
+  stops when the window loses focus. A Bluetooth pad is a real HID device on
+  every OS, and Chromium's own Xbox HID writer drives it there too, so on
+  Windows Bluetooth takes the report above and WGI is only the fallback when
+  the endpoint can't be opened. On Linux and macOS a wired pad takes the USB
+  report. iOS has no hidapi, so the crate builds without output there.
+- **Which link the pad is on.** Windows.Gaming.Input answers it
+  (`IsWireless`), with GameInput's device status as the fallback. A wired pad
+  takes GameInput's four-motor state even when Windows still lists a paired
+  Bluetooth entry for it, and a wireless one takes its HID report and falls
+  back to GameInput or WGI. That also settles the case where a cable is plugged
+  into a pad that is still paired over Bluetooth, which otherwise opened a dead
+  Bluetooth handle.
 - **Which pad.** The output follows the pad the player is using, not the first
   one the system lists: the writer takes its ids and its place among identical
   pads, then asks WGI or hidapi for that one. Connecting a second controller
@@ -1168,11 +1219,13 @@ ids.
 - **Trigger levels.** The triggers feel where the action is: a broken block
   buzzes both, a stack split both lightly, an explosion and a totem both, a hit
   both (the handles carry it too), and the radial menu's ticks neither. The
-  broken block's tick is one fixed level: the grips at 60% for 120 ms, the
-  triggers at 35%, so every block feels the same and all four motors answer.
-  35% on the grips for 100 ms sat below what those motors deliver, and only the
-  triggers buzzed. A hit holds one flat step for its whole pulse (the handles
-  70–90%, the triggers 65%, 200–450 ms), so the grips spin up too. A split is
+  broken block's tick keeps the grips at 70%/65% for 250 ms and adds the
+  triggers at 45% after the first 150 ms, so the grips have time to spin up
+  before the faster trigger motors enter. A hit gives its grips a 220 ms lead
+  (both handles 100%, the triggers 65%, 350–600 ms). Turning Impulse Triggers
+  off uses the controller driver's native grip-only force feedback instead of a
+  four-channel Windows state with two zero trigger channels; three tested Xbox
+  pads made that four-channel grip output much weaker. A split is
   lighter and shorter: 55% in the grips, 30% in the triggers, 90 ms. Those are
   the pulses' own levels: the two strengths scale them, squared as "Rumble"
   explains, before any report is built. **Impulse Triggers** (`impulseTriggers:`,
@@ -1189,7 +1242,9 @@ ids.
 - **Failures.** A failed write drops the handle and the thread scans again
   after the usual second: a pad that refuses every report is not opened and
   dropped thousands of times a second, which is what a report ID its Bluetooth
-  collection doesn't declare (above) used to do. The writer does *not* probe
+  collection doesn't declare (above) used to do, and after five failures in a
+  row within a second of opening it is left alone until a controller comes or
+  goes (`retry.rs`). The writer does *not* probe
   with a zero-timeout read first: on Windows hidapi's overlapped read answers
   `ERROR_BUSY` (0xAA) whenever no input report is waiting, which closed the link
   on the first vibration over Bluetooth. A handle the launcher holds makes the

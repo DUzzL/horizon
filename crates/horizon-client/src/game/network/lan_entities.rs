@@ -8,7 +8,7 @@ use horizon_client::lan::{
     entity::{EntityState, Riding, States},
     playerdata::ints_uuid,
 };
-use horizon_protocol::entity_data::{Value, serializer};
+use horizon_protocol::entity_data::{Value, encode_optional_unsigned_int, serializer};
 use {horizon_core::nbt::Tag, horizon_world::registry::BlockStateId};
 
 /// Allocate once: a native summon may need its id before the tracking tick.
@@ -834,14 +834,11 @@ impl Game<'_> {
         for b in self.bolts.iter().filter(|b| b.id > after) {
             add_state(out, b.id, "minecraft:lightning_bolt", b.at, 0.0, false);
         }
+        let default_tnt_state = self.pack.assets.registry.default_state("minecraft:tnt");
         for t in self.tnts.iter().filter(|t| t.id > after) {
             let e = add_state(out, t.id, "minecraft:tnt", at(t.position), 0.0, t.on_ground);
             e.velocity = at(t.velocity);
-            // PrimedTnt.DATA_FUSE_ID, 80 by default; requiresPrecisePosition
-            // while it touches a block.
-            if t.fuse != 80 {
-                e.meta.push((8, serializer::INT, Value::Int(t.fuse)));
-            }
+            super::tnt_sync::tnt_meta(e, t.fuse, t.block_state, default_tnt_state);
             e.precise = t.on_ground;
         }
         for f in self.falling.iter().filter(|f| f.id > after) {
@@ -892,11 +889,8 @@ impl Game<'_> {
             if p.air_supply != 300 {
                 e.meta.push((1, serializer::INT, Value::Int(p.air_supply)));
             }
-            // A snowball's or egg's stack that is not its kind's plain item.
-            let thrown_as_other = match &p.item {
-                Some(i) => &*i.item != kind || i.count != 1 || i.extra.is_some(),
-                None => false,
-            };
+            // A throwable's stack that is not its kind's plain item.
+            let thrown_as_other = p.thrown_stack_differs_from_default();
             match &p.kind {
                 K::Arrow { critical, .. } => {
                     let a = p.arrow.as_deref();
@@ -943,11 +937,15 @@ impl Game<'_> {
                         Value::Item(hub.stack(&Some((**stack).clone()))),
                     ));
                 }
-                // ThrowableItemProjectile.DATA_ITEM_STACK of a snowball or an
-                // egg: the stack it was thrown as, which its break crumbs and
-                // its drawing read (a blue egg, another `item_model`). Its
-                // kind's plain item is the client's default and is not sent.
-                K::Snowball | K::Egg if thrown_as_other => {
+                // ThrowableItemProjectile.DATA_ITEM_STACK of a snowball, an
+                // egg, an ender pearl, an experience bottle or a mod's
+                // thrown type: the stack it was thrown as, which its break
+                // crumbs and its drawing read (a blue egg, a replaced
+                // pearl, another `item_model`). Its kind's plain item is
+                // the client's default and is not sent.
+                K::Snowball | K::Egg | K::EnderPearl | K::ExperienceBottle | K::Thrown(_)
+                    if thrown_as_other =>
+                {
                     e.meta
                         .push((8, serializer::ITEM_STACK, Value::Item(hub.stack(&p.item))));
                 }
@@ -1100,11 +1098,20 @@ impl Game<'_> {
             if r.attached
                 && let Some(player) = boosted
             {
-                e.meta
-                    .push((9, serializer::OPTIONAL_UNSIGNED_INT, Value::Id(player + 1)));
+                // DATA_ATTACHED_TO_TARGET: the entity id plus one, wrapping
+                // as Java's OPTIONAL_UNSIGNED_INT codec does.
+                e.meta.push((
+                    9,
+                    serializer::OPTIONAL_UNSIGNED_INT,
+                    Value::Id(encode_optional_unsigned_int(Some(player))),
+                ));
             }
             if r.angled {
                 e.meta.push((10, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            // Entity.DATA_SHARED_FLAGS_ID: FLAG_ONFIRE while the rocket burns.
+            if r.fire_ticks > 0 {
+                e.meta.push((0, serializer::BYTE, Value::Byte(1)));
             }
         }
         for c in self.crystals.iter().filter(|c| c.id > after) {

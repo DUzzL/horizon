@@ -1,9 +1,68 @@
 //! Pick Block on an entity (`Minecraft.pickBlockOrEntity`'s entity case and
 //! `ServerGamePacketListenerImpl.handlePickItemFromEntity`): the client aims,
 //! the server answers with `Entity.getPickResult`.
-use super::{Game, lan_actions::guest_within_entity_range};
-use horizon_client::{items::ItemStack, save::uuid_text};
+use super::{Game, interact_location, lan_actions::guest_within_entity_range, ray_box};
+use horizon_client::{
+    items::ItemStack,
+    mobs::{Mob, Species, sulfur_cube},
+    save::uuid_text,
+};
+use horizon_core::geometry::Vec3;
 use mod_api::{BlockPos, CrosshairTarget, EntityRef};
+
+/// `Entity.canBePickedFromInside`, with `SulfurCube`'s override: a sulfur
+/// cube carrying a block cannot be picked when the view ray starts inside
+/// its bounding box (`!this.hasBodyItem()`).
+pub(super) fn mob_can_be_picked_from_inside(m: &Mob) -> bool {
+    m.species() != Species::SulfurCube || !sulfur_cube::has_body(m)
+}
+
+/// Nearest pickable mob along the ray `(eye, dir)` within `reach`
+/// (`ProjectileUtil.getEntityHitResult`), skipping `skipped` (the ridden
+/// vehicle and the camera entity) and zero-distance candidates whose
+/// `Entity.canBePickedFromInside` is false.
+pub(super) fn pick_mob_within(
+    mobs: &[Mob],
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    skipped: [Option<u32>; 2],
+) -> Option<(usize, f64, [f64; 3])> {
+    let mut best: Option<(usize, f64, [f64; 3])> = None;
+    // Conservative rejection before computing pose/dims/bounds and ray-AABB intersection:
+    // every vanilla unscaled mob fits well within 16 blocks of `m.position`.
+    let cheap_limit = reach + 16.0;
+    for (i, m) in mobs.iter().enumerate() {
+        // ProjectileUtil.getEntityHitResult skips the mob the player rides (it shares
+        // the root vehicle) and the camera entity the pick starts from. CAN_BE_PICKED
+        // is isPickable, `!isRemoved` rather than alive (a health-0 fake player still
+        // answers a click), and NO_SPECTATORS skips a player in spectator mode.
+        if m.removed || m.extra.spectator || skipped.contains(&Some(m.id)) {
+            continue;
+        }
+        if m.extra.model_scale <= 1.0
+            && m.extra.size == 0
+            && m.size_answer.is_none()
+            && ((m.position.x - eye[0]).abs() > cheap_limit
+                || (m.position.z - eye[2]).abs() > cheap_limit
+                || (m.position.y - eye[1]).abs() > cheap_limit)
+        {
+            continue;
+        }
+        if let Some(t) = ray_box(eye, dir, reach, m.bounds())
+            && (t > 0.0 || mob_can_be_picked_from_inside(m))
+            && best.is_none_or(|b| t < b.1)
+        {
+            let point = Vec3::new(
+                eye[0] + dir[0] * t,
+                eye[1] + dir[1] * t,
+                eye[2] + dir[2] * t,
+            );
+            best = Some((i, t, interact_location(point, m.position)));
+        }
+    }
+    best
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CrosshairEntityHit {
@@ -133,8 +192,9 @@ impl Game<'_> {
 
     /// `Entity.getPickResult` of the entity `id`: a mob's spawn egg, the item
     /// of a boat, minecart, armor stand, cushion, painting, item frame (the
-    /// framed item when it holds one) or end crystal.
-    pub(super) fn entity_pick_result(&self, id: i32) -> Option<ItemStack> {
+    /// framed item when it holds one), end crystal, leash knot, or ender dragon
+    /// (and its parts).
+    pub(super) fn pick_result_of(&self, id: i32) -> Option<ItemStack> {
         let id = u32::try_from(id).ok()?;
         let item = if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
             // Mob.getPickResult: SpawnEggItem.byId.
@@ -156,6 +216,22 @@ impl Game<'_> {
             "minecraft:painting".to_owned()
         } else if self.crystals.iter().any(|c| c.id == id) {
             "minecraft:end_crystal".to_owned()
+        } else if self.natural_knot(id).is_some()
+            || self
+                .others
+                .iter()
+                .any(|o| o.id == id && o.kind == "minecraft:leash_knot")
+        {
+            // LeashFenceKnotEntity.getPickResult: Items.LEAD.
+            "minecraft:lead".to_owned()
+        } else if self.dragon.as_ref().is_some_and(|d| d.id == id)
+            || self.level_dragon_part(id).is_some()
+        {
+            // EnderDragon extends Mob; EnderDragonPart.getPickResult delegates to parentMob.
+            return self
+                .items()
+                .get("minecraft:ender_dragon_spawn_egg")
+                .map(|_| ItemStack::new("minecraft:ender_dragon_spawn_egg", 1));
         } else {
             return None;
         };
@@ -283,6 +359,94 @@ mod tests {
             Some(object)
         );
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_entitys_pick_result_reads_through_its_handle() {
+        use crate::game::native_entity_refs::tests::{bind_local_player, with_game};
+        use horizon_client::items::ItemStack;
+        use mod_api::{EntityRef, WorldEpoch};
+
+        with_game(|game| {
+            let pick_id = |game: &super::Game<'_>, entity: EntityRef| -> Option<String> {
+                entity.pick_result(game).map(|stack| stack.item().id(game))
+            };
+
+            assert!(game.run_command("summon minecraft:zombie 2 64 2"));
+            let zombie = game.entity(game.mobs.last().unwrap().id).unwrap();
+            assert_eq!(
+                pick_id(game, zombie).as_deref(),
+                Some("minecraft:zombie_spawn_egg")
+            );
+
+            assert!(game.run_command("summon minecraft:armor_stand 4 64 2"));
+            let stand = game.entity(game.armor_stands.last().unwrap().id).unwrap();
+            assert_eq!(
+                pick_id(game, stand).as_deref(),
+                Some("minecraft:armor_stand")
+            );
+
+            assert!(game.run_command("summon minecraft:oak_boat 6 64 2"));
+            let boat = game.entity(game.boats.last().unwrap().id).unwrap();
+            assert_eq!(pick_id(game, boat).as_deref(), Some("minecraft:oak_boat"));
+
+            assert!(game.run_command("summon minecraft:chest_minecart 8 64 2"));
+            let cart = game.entity(game.carts.last().unwrap().id).unwrap();
+            assert_eq!(
+                pick_id(game, cart).as_deref(),
+                Some("minecraft:chest_minecart")
+            );
+
+            assert!(game.run_command("summon minecraft:item_frame 10 64 2"));
+            let frame_id = game.item_frames.last().unwrap().id;
+            let frame = game.entity(frame_id).unwrap();
+            assert_eq!(
+                pick_id(game, frame).as_deref(),
+                Some("minecraft:item_frame")
+            );
+            game.item_frames.last_mut().unwrap().item =
+                Some(ItemStack::new("minecraft:diamond", 1));
+            assert_eq!(pick_id(game, frame).as_deref(), Some("minecraft:diamond"));
+
+            assert!(game.run_command("summon minecraft:end_crystal 12 64 2"));
+            let crystal = game.entity(game.crystals.last().unwrap().id).unwrap();
+            assert_eq!(
+                pick_id(game, crystal).as_deref(),
+                Some("minecraft:end_crystal")
+            );
+
+            assert!(game.run_command("summon minecraft:leash_knot 14 64 2"));
+            let knot_id = game
+                .others
+                .iter()
+                .rev()
+                .find(|o| o.kind == "minecraft:leash_knot")
+                .unwrap()
+                .id;
+            let knot = game.entity(knot_id).unwrap();
+            assert_eq!(pick_id(game, knot).as_deref(), Some("minecraft:lead"));
+
+            assert!(game.run_command("summon minecraft:arrow 16 64 2"));
+            let arrow = game
+                .entity(game.creatures.projectiles.last().unwrap().id)
+                .unwrap();
+            assert_eq!(arrow.pick_result(game), None);
+
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap(),
+            );
+            bind_local_player(game, 9900, 1);
+            let player = game.entity(9900).unwrap();
+            assert_eq!(player.pick_result(game), None);
+
+            let stale = EntityRef::new(WorldEpoch::new(zombie.epoch().get() + 1), zombie.id());
+            assert_eq!(stale.pick_result(game), None);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -325,5 +489,125 @@ mod frame_pick_tests {
                 .item,
             "minecraft:diamond"
         );
+    }
+
+    /// `ProjectileUtil.getEntityHitResult` checks `Entity.canBePickedFromInside`
+    /// when the ray starts inside an entity's box, and `SulfurCube` returns
+    /// `!hasBodyItem()`: a block-holding sulfur cube is skipped from inside its
+    /// box so it neither intercepts the crosshair nor blocks mobs behind it,
+    /// while an empty sulfur cube and outside rays still pick normally.
+    #[test]
+    fn a_block_holding_sulfur_cube_is_not_picked_from_inside_its_box() {
+        use super::pick_mob_within;
+        use horizon_client::mobs::{Anim, Brain, Flags, Mob, MobType, Part, Species};
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+
+        let make_type = |id: &str, species: Species, width: f64, height: f64| {
+            Arc::new(MobType {
+                shadow: None,
+                id: id.into(),
+                species,
+                width,
+                height,
+                eye_height: height * 0.8,
+                category: "monster".into(),
+                max_health: 10.0,
+                speed: 0.2,
+                flying_speed: 0.4,
+                attack_damage: 0.0,
+                attack_knockback: 0.0,
+                follow_range: 16.0,
+                step_height: 0.6,
+                armor: 0.0,
+                armor_toughness: 0.0,
+                knockback_resistance: 0.0,
+                jump_strength: 0.42,
+                attributes: Arc::default(),
+                item_stack_limits: Default::default(),
+                attribute_bounds: Default::default(),
+                gravity: 0.08,
+                safe_fall_distance: 3.0,
+                fall_damage_multiplier: 1.0,
+                water_efficiency: 0.0,
+                water_slowdown: 0.8,
+                air_speed: 0.02,
+                baby_scale: 0.5,
+                head_rot_speed: 10.0,
+                max_head_x_rot: 40.0,
+                max_head_y_rot: 75.0,
+                ambient_interval: 120,
+                flags: Flags::default(),
+                model: Arc::new(Part {
+                    name: "root".into(),
+                    pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    polygons: Vec::new(),
+                    children: Vec::new(),
+                }),
+                layers: Default::default(),
+                texture: String::new(),
+                brain: Brain::Passive,
+                anim: Anim::Rabbit,
+                sounds: [""; 3],
+                sound_overrides: Default::default(),
+                food: Arc::default(),
+                tempt: Arc::default(),
+                passenger_attachments: Vec::new(),
+            })
+        };
+
+        let sulfur_type = make_type("minecraft:sulfur_cube", Species::SulfurCube, 1.0, 1.0);
+        let cow_type = make_type("minecraft:cow", Species::Cow, 0.9, 1.4);
+
+        let mut cube = Mob::new(1, sulfur_type, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        cube.extra.size = 2;
+        cube.extra.set_body(Some("minecraft:stone".into()));
+        let inside_eye = [0.0, 0.5, 0.0];
+        let dir = [0.0, 0.0, 1.0];
+
+        // Inside a block-holding sulfur cube: not picked.
+        assert_eq!(
+            pick_mob_within(
+                std::slice::from_ref(&cube),
+                inside_eye,
+                dir,
+                4.5,
+                [None, None]
+            ),
+            None
+        );
+
+        // A mob behind the block-holding sulfur cube is still picked through it.
+        let behind = Mob::new(2, cow_type, Vec3::new(0.0, 0.0, 2.5), 0.0);
+        let hit = pick_mob_within(&[cube.clone(), behind], inside_eye, dir, 4.5, [None, None])
+            .expect("mob behind block-holding sulfur cube should be picked");
+        assert_eq!(hit.0, 1);
+        assert!(hit.1 > 0.0);
+
+        // From outside its box, the block-holding sulfur cube IS picked.
+        let outside_eye = [0.0, 0.5, -2.0];
+        let outside_hit = pick_mob_within(
+            std::slice::from_ref(&cube),
+            outside_eye,
+            dir,
+            4.5,
+            [None, None],
+        )
+        .expect("block-holding sulfur cube should be picked from outside");
+        assert_eq!(outside_hit.0, 0);
+        assert!(outside_hit.1 > 0.0);
+
+        // An empty sulfur cube (no body block) IS picked from inside its box at distance 0.
+        cube.extra.set_body(None);
+        let empty_hit = pick_mob_within(
+            std::slice::from_ref(&cube),
+            inside_eye,
+            dir,
+            4.5,
+            [None, None],
+        )
+        .expect("empty sulfur cube should be picked from inside");
+        assert_eq!(empty_hit.0, 0);
+        assert_eq!(empty_hit.1, 0.0);
     }
 }

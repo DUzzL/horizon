@@ -297,6 +297,9 @@ impl Component {
         if let Some(bytes) = v1_21_5::read(kind, r)? {
             return Ok(Self::Raw(bytes));
         }
+        if let Some(bytes) = v1_21_4::block_components_up(kind, r)? {
+            return Ok(Self::Raw(bytes));
+        }
         use component::*;
         Ok(match kind {
             MAX_STACK_SIZE
@@ -560,7 +563,8 @@ impl Component {
                     write_legacy_container(bytes).ok()
                 } else {
                     v1_21_5::write(kind, bytes)
-                };
+                }
+                .or_else(|| v1_21_4::block_components_down(kind, bytes));
                 w.bytes(legacy.as_deref().unwrap_or(bytes));
             }
             // Nothing renumbered (a 26.3 client): written as they are, as the enchantments below.
@@ -717,8 +721,9 @@ impl Component {
                 kept().for_each(|h| w.varint(h));
             }
             Self::Stacks(stacks) => {
-                w.varint(stacks.len() as i32);
-                stacks.iter().for_each(|s| Template::write(s, w));
+                let sent: Vec<_> = stacks.iter().filter(|s| sendable_template(s)).collect();
+                w.varint(sent.len() as i32);
+                sent.into_iter().for_each(|s| Template::write(s, w));
             }
             Self::Fireworks { flight, explosions } => {
                 w.varint(*flight);
@@ -893,7 +898,7 @@ fn read_removed(r: &mut Reader, negative: usize) -> Result<Vec<i32>> {
 /// An added component `raw` (the sender's id) and its value from `r`: its pinned id, the value, and the
 /// value's bytes in the pinned layout. An older server's component the pinned version lacks is read past
 /// (`None`), and one whose layout changed since that server's version is read in its layout.
-fn read_added<'a>(
+pub(crate) fn read_added<'a>(
     raw: i32,
     r: &mut Reader<'a>,
 ) -> Result<Option<(i32, Component, std::borrow::Cow<'a, [u8]>)>> {
@@ -964,6 +969,11 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
             w.varint(0);
             w.string(&tag);
             Older::Rewritten(w.data)
+        }
+        // Repairable: a HolderSet<Item> kept as its bytes and sent on as
+        // they are, so its items take their pinned ids here.
+        REPAIRABLE if ids::reading_older() => {
+            Older::Rewritten(v1_21_5::renumber_item_holder_set(r)?)
         }
         // BlocksAttacks.bypassedBy: a bare tag, not the pinned HolderSet (1.21.5 to 1.21.11). The whole
         // component is read in that layout and written again in the pinned one.
@@ -1246,9 +1256,16 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
             w.varint(n as i32);
             for _ in 0..n {
                 let slot = r.bool()?;
-                w.bool(slot);
-                if slot {
-                    Template::write(&read_pinned(&mut r)?, &mut w);
+                let stack = if slot {
+                    Some(read_pinned(&mut r)?)
+                } else {
+                    None
+                };
+                // A stack the older side lacks leaves its slot empty.
+                let stack = stack.filter(sendable_template);
+                w.bool(stack.is_some());
+                if let Some(s) = &stack {
+                    Template::write(s, &mut w);
                 }
             }
         }
@@ -1436,6 +1453,16 @@ impl Codec<Stack> for Template {
         w.varint(ids::item(s.item));
         w.varint(s.count);
         write_patch(s, w);
+    }
+}
+
+/// Whether a template is written for the side it is written for: an item that side lacks has no empty
+/// form (a slot has one), so the list or slot holding it leaves the stack out. Where a count comes first
+/// (`write_slot`) the empty stack is written as before.
+fn sendable_template(s: &Stack) -> bool {
+    match ids::active() {
+        Some((old, ids::Way::Down)) => old.quirks.count_first_templates || ids::item(s.item) >= 0,
+        _ => true,
     }
 }
 
@@ -1788,6 +1815,98 @@ mod tests {
     }
 
     #[test]
+    fn an_older_servers_repairable_items_take_pinned_ids_and_back() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_11.ids().unwrap();
+        // A HolderSet<Item> in 1.21.11 ids: emerald 899 (1013 pinned), stone 1.
+        let mut stored = Writer::new();
+        stored.varint(3);
+        stored.varint(899);
+        stored.varint(1);
+        let mut stack = Stack::new(1, 1);
+        stack
+            .added
+            .push((component::REPAIRABLE, Component::Raw(stored.data)));
+        let mut wire = Writer::new();
+        Template::write(&stack, &mut wire);
+        let pinned = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want = Writer::new();
+        want.varint(3);
+        want.varint(1013);
+        want.varint(1);
+        assert_eq!(
+            pinned.added,
+            vec![(component::REPAIRABLE, Component::Raw(want.data))]
+        );
+        // Back down for the older client, and up again: the same pinned set.
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&pinned, &mut wire);
+        }
+        let _up = ids::renumbering(old, Way::Up);
+        let back = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        assert_eq!(back.added, pinned.added);
+    }
+
+    #[test]
+    fn repairable_down_write_keeps_only_direct_counterparts() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_11.ids().unwrap();
+        // Pinned 266 has no 1.21.11 counterpart (its stand-in is 794, 687 there):
+        // written down, it drops out instead of becoming a repair material.
+        let mut stored = Writer::new();
+        stored.varint(3); // two entries
+        stored.varint(266);
+        stored.varint(794);
+        let mut stack = Stack::new(1, 1);
+        stack
+            .added
+            .push((component::REPAIRABLE, Component::Raw(stored.data)));
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let read = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        let mut want = Writer::new();
+        want.varint(2); // one entry left
+        want.varint(687);
+        assert_eq!(
+            read.added,
+            vec![(component::REPAIRABLE, Component::Raw(want.data))]
+        );
+    }
+
+    #[test]
+    fn an_older_servers_exact_matchers_read_with_pinned_kinds() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        // Exact list: 1.21.11's dyed_color (42 there, 47 pinned) with its i32
+        // colour, then custom_data (0 in both) with an empty NBT; the partial
+        // list is empty. Read as pinned kinds, 42 would be the varint-shaped
+        // additional_trade_cost and the list would desync.
+        let mut bytes = vec![2, 42];
+        bytes.extend_from_slice(&0x1122_3344i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]);
+        let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&bytes);
+        skip::component_matchers(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
     fn an_item_the_older_side_lacks_goes_as_no_stack_not_as_minus_one() {
         use crate::adapter::{ServerVersion, ids::Way};
         let old = ServerVersion::V1_21_5.ids().unwrap();
@@ -1804,6 +1923,18 @@ mod tests {
         let mut w = Writer::new();
         HashedSlot::write(&hashed, &mut w);
         assert_eq!(w.data, [0]);
+    }
+
+    #[test]
+    fn stacks_the_older_side_lacks_are_left_out_of_a_bundle() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
+        // Pinned 26 is sulfur, which 26.1 has no id for; pinned 1 is stone, which it has as 1.
+        let stacks = Component::Stacks(vec![Stack::new(26, 1), Stack::new(1, 2)]);
+        let mut w = Writer::new();
+        stacks.write(component::BUNDLE_CONTENTS, &mut w);
+        // The count of the stacks left, then stone as an ItemStackTemplate: item, count, no components.
+        assert_eq!(w.data, [1, 1, 2, 0, 0]);
     }
     use crate::text::literal;
 
@@ -2420,6 +2551,63 @@ mod tests {
         assert_eq!(
             written(ServerVersion::V26_2, vec![(component::DAMAGE_TYPE, raw(5))]),
             [1, 0x9e, 0x07, 1, 0, 8, 5]
+        );
+    }
+    /// Until 26.1 every stack nested in a component is ItemStack.STREAM_CODEC, the count before the item
+    /// (a 1.21.11 client threw "Invalid tag id" on bundle_contents and container written item-first).
+    #[test]
+    fn stacks_nested_in_components_are_count_first_for_1_21_11() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let version = ServerVersion::V1_21_11;
+        let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+        // Pinned 1012 is diamond (898 = 0x82 0x07) in 1.21.11.
+        let inner = Stack::new(1012, 32);
+        let mut bundle = Stack::new(1012, 1);
+        bundle.added = vec![(
+            component::BUNDLE_CONTENTS,
+            Component::Stacks(vec![inner.clone()]),
+        )];
+        let mut w = Writer::new();
+        Slot::write(&Some(bundle), &mut w);
+        let bundle_id = ids::component(component::BUNDLE_CONTENTS) as u8;
+        assert_eq!(
+            w.data,
+            [1, 0x82, 0x07, 1, 0, bundle_id, 1, 32, 0x82, 0x07, 0, 0]
+        );
+        // A container: a count, then each slot an optional stack (0 for none).
+        let mut chest = Stack::new(1012, 1);
+        chest.added = vec![(
+            component::CONTAINER,
+            Component::Raw({
+                let mut raw = Writer::new();
+                let _pinned = ids::unrenumbered();
+                raw.varint(2);
+                raw.bool(false);
+                raw.bool(true);
+                Template::write(&inner, &mut raw);
+                raw.data
+            }),
+        )];
+        let mut w = Writer::new();
+        Slot::write(&Some(chest), &mut w);
+        let container_id = ids::component(component::CONTAINER) as u8;
+        assert_eq!(
+            w.data,
+            [
+                1,
+                0x82,
+                0x07,
+                1,
+                0,
+                container_id,
+                2,
+                0,
+                32,
+                0x82,
+                0x07,
+                0,
+                0
+            ]
         );
     }
 }

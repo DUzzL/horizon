@@ -176,6 +176,15 @@ impl LegacyRandom {
         self.gaussian
     }
 
+    /// Restore a dumped generator (state masked to 48 bits, plus the cached gaussian): the
+    /// counterpart of [`state`](Self::state)/[`cached_gaussian`](Self::cached_gaussian), for
+    /// replaying another engine's recorded stream (the RNG tape). A gated lane keeps its gate,
+    /// whose first draw then takes the shared state over this one.
+    pub fn restore(&mut self, state: u64, gaussian: Option<f64>) {
+        self.state = state & Self::MASK;
+        self.gaussian = gaussian;
+    }
+
     /// A gated lane's first draw of an item waits for its turn and takes the shared state.
     #[inline]
     fn sync(&mut self) {
@@ -429,6 +438,23 @@ mod tests {
     }
 
     #[test]
+    fn restore_replays_the_dumped_stream() {
+        let mut source = LegacyRandom::new(4242);
+        source.next_gaussian();
+        source.next_long();
+        let mut replayed = LegacyRandom::new(0);
+        replayed.restore(source.state() | (7 << 48), source.cached_gaussian());
+        assert_eq!(replayed.state(), source.state());
+        for _ in 0..4 {
+            assert_eq!(
+                replayed.next_gaussian().to_bits(),
+                source.next_gaussian().to_bits()
+            );
+            assert_eq!(replayed.next_long(), source.next_long());
+        }
+    }
+
+    #[test]
     fn zero_state_fallback_and_reseed() {
         let mut a = XoroshiroRandom::from_state(0, 0);
         let mut b = XoroshiroRandom::from_state(
@@ -440,5 +466,134 @@ mod tests {
         }
         a.set_seed(-1);
         assert_eq!(a.next_long(), XoroshiroRandom::new(-1).next_long());
+    }
+
+    #[test]
+    fn next_gaussian_matches_vanilla_java_bits() {
+        // Double.doubleToRawLongBits from vanilla 26.3 LegacyRandomSource and
+        // XoroshiroRandomSource (first pair, second pair, and forked stream).
+        let legacy_cases: &[(i64, [u64; 4], [u64; 3])] = &[
+            (
+                0,
+                [
+                    0x3fe9_ae59_d1d6_f861,
+                    0xbfec_d977_2eb2_e0c8,
+                    0x4000_a5b9_cca3_a4b8,
+                    0x3fe8_70cf_6502_6a96,
+                ],
+                [
+                    0x3fd8_69e6_3cbd_17c0,
+                    0x3fef_f985_c795_ea37,
+                    0xbff0_395c_c4af_c729,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x3ff2_453e_8211_5d87,
+                    0x3fed_6bca_3812_0848,
+                    0xbfee_654e_b7a0_40c2,
+                    0xbff1_b63b_7251_3280,
+                ],
+                [
+                    0x3fb9_f1cf_5823_3c9e,
+                    0xbffb_87df_a90f_6221,
+                    0xbff8_0034_e6c0_adad,
+                ],
+            ),
+            (
+                -1,
+                [
+                    0x3ffc_90b7_b379_0a3a,
+                    0xbfed_740e_27d7_f93c,
+                    0x3fdf_2a03_38e4_5a13,
+                    0x3fdd_3daa_8a17_80ed,
+                ],
+                [
+                    0xbfea_fc2d_6c38_54f0,
+                    0xbff7_843c_956d_8637,
+                    0x3fe0_bccf_87ef_924a,
+                ],
+            ),
+        ];
+        for &(seed, expected, expected_fork) in legacy_cases {
+            let mut rng = LegacyRandom::new(seed);
+            let draws = [
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+            ];
+            assert_eq!(draws, expected, "LegacyRandom({seed})");
+            let mut forked = rng.fork();
+            let fork_draws = [
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+            ];
+            assert_eq!(fork_draws, expected_fork, "LegacyRandom({seed}).fork()");
+        }
+
+        let xoroshiro_cases: &[(i64, [u64; 4], [u64; 3])] = &[
+            (
+                0,
+                [
+                    0xbfdf_10e8_21b3_b757,
+                    0x3fdb_c687_8972_70ba,
+                    0xbfd5_034d_41ee_3932,
+                    0xbfe0_2b01_6f6c_d997,
+                ],
+                [
+                    0xbff0_bec1_7b36_ddb4,
+                    0x3fd2_77e2_c2b9_8435,
+                    0xbfd8_3133_8003_ed50,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x3ff7_7d68_4b37_57f5,
+                    0xbfe3_8681_9688_b030,
+                    0x3fe3_2692_7277_ed25,
+                    0xbff8_b209_1c41_d9ce,
+                ],
+                [
+                    0x3ff3_ea1c_8d00_1a96,
+                    0x3ff0_0497_eed6_d3c6,
+                    0xc007_114a_38fe_6514,
+                ],
+            ),
+            (
+                -1,
+                [
+                    0x3fa4_ce48_9927_0884,
+                    0x3fe3_ddca_bef9_4609,
+                    0x3fd4_40a2_9f6f_5899,
+                    0x3fe9_0e23_f3ce_43a6,
+                ],
+                [
+                    0x4007_3879_a949_ae03,
+                    0x3ff3_4618_a8e4_3866,
+                    0xbfe7_970b_8ccd_8c43,
+                ],
+            ),
+        ];
+        for &(seed, expected, expected_fork) in xoroshiro_cases {
+            let mut rng = XoroshiroRandom::new(seed);
+            let draws = [
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+            ];
+            assert_eq!(draws, expected, "XoroshiroRandom({seed})");
+            let mut forked = rng.fork();
+            let fork_draws = [
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+            ];
+            assert_eq!(fork_draws, expected_fork, "XoroshiroRandom({seed}).fork()");
+        }
     }
 }

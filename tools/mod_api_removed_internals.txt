@@ -11,6 +11,12 @@ horizon_client::game::native_replay::DEVICE_NAMES  #19310
 horizon_client::game::native_replay::MAX_RECORDING_ID  #19310
 horizon_client::game::native_replay::reparse_point  #19310
 horizon_client::game::native_replay::valid_id  #19310
+# The old per-player square cache of the spawning pass: the counter it fed is gone (#16223).
+horizon_client::game::natural_spawning::SpawnScratch::holds  #16223
+horizon_client::game::natural_spawning::SpawnScratch::neighbours  #16223
+horizon_client::game::natural_spawning::SpawnScratch::overlap  #16223
+horizon_client::game::natural_spawning::SpawnScratch::segments  #16223
+horizon_client::game::natural_spawning::SpawnScratch::stale  #16223
 horizon_mod_package::manifest::inject::Inject  #19576
 horizon_mod_package::manifest::inject::Kind  #19576
 horizon_client::game::Game<'_>::lod_blue_map  kind=field  #19554
@@ -41,6 +47,7 @@ horizon_client_render::ui::draw_sprite  #13220
 horizon_client_render::ui::nine_slice_metadata  #13220
 horizon_client::game::interactions::Game<'_>::interaction_hit  #15412
 horizon_client_render::font::TrueType::ids  kind=field  #20187
+horizon_client_render::audio::Stream  #16268
 horizon_client::game::Game<'_>::hud  #20196
 horizon_client::game::Game<'_>::hud_layers  #20196
 horizon_client::game::reused_hud_vertices  #20196
@@ -83,8 +90,25 @@ horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::slot  
 horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::table  #16831
 horizon_client::game::tnt::Game<'_>::prime_tnt_event_checked  #21954
 horizon_client::entry::horizon_look  #15407
+horizon_client_render::sprites::Sprites::decode_file  kind=method  #20091
+horizon_client_render::sprites::Sprites::decode_file_data  kind=method  #20091
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_hooks::Game<'_>::screen_menu  kind=method  #20038
+horizon_client::game::Game<'_>::realm_session  #15378
+horizon_client::game::extras::ExtrasState::reconnect  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_connecting  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_joined  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_left  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_retry  #15378
+horizon_client::game::extras::reconnect::Game<'_>::offer_reconnect  #15378
+horizon_client::game::extras::reconnect::Game<'_>::reconnect_after  #15378
+horizon_client::game::extras::reconnect::Game<'_>::server_address  #15378
+horizon_client::game::extras::reconnect::Game<'_>::server_is_lan  #15378
+horizon_client_lib::reconnect::Retry  #15378
+horizon_client_lib::reconnect::Tracker  #15378
+horizon_client::game::pad::Pads::player_replaced  #21747
+horizon_client::game::pad::Pads::health  kind=field  #21747
+horizon_client_input::gamepad::HealthWatch  kind=struct  #21747
 horizon_client::game::chat_filter  #21255
 horizon_client::game::chat_filter::BAN_REASON  #21255
 horizon_client::game::chat_filter::Game<'_>::chat_filter_command  #21255
@@ -116,6 +140,7 @@ horizon_client_lib::lan::hub::HostEvent::ChatFiltered::place  #21255
 horizon_client_lib::lan::hub::HostEvent::ChatFiltered::sender  #21255
 horizon_client_lib::lan::hub::HostEvent::ChatFiltered::text  #21255
 horizon_client_lib::lan::hub::chat_filter  #21255
+horizon_client::game::dedicated::ban_date  #20865
 horizon_client::game::dedicated::Lists::can_login  #21259
 horizon_client::game::dedicated::ip_ban_key  #21259
 horizon_client::game::dedicated::load_mutes  #21268
@@ -180,6 +205,7 @@ horizon_client::game::prediction::close  #21543
 horizon_client::game::prediction::entity_near  #21543
 horizon_client::game::prediction::excused  #21543
 horizon_client::game::prediction::player_near  #21543
+horizon_client::game::native_feature_types::FLAGS_WARNED  #21607
 horizon_client_render::gfx::Renderer::mesh_visible_scratch  kind=field  #11045
 horizon_client_lib::mobs::villager_brain::B::UseBonemeal::repick  kind=field  #21952
 horizon_client::game::win::Win::frame  kind=field  #21821
@@ -187,6 +213,8 @@ horizon_client::game::resource_load::GameplayTables::behaviour_json  kind=field 
 horizon_client::game::resource_load::GameplayTables::gameplay_projection  kind=field  #21237
 horizon_client::game::mob_gear::MAX_COST_SPAN  #21724
 horizon_client::game::mob_gear::MIN_COST  #21724
+horizon_client::game::split::NEW_WINDOW  #21888
+horizon_client::game::split::WINDOW_1  #21888
 horizon_client::game::functions::Game<'_>::datapack_settings_path  #20830
 horizon_client::game::functions::Game<'_>::save_datapack_settings  #20830
 horizon_client::game::end::GATEWAY_RADIUS  #20802
@@ -211,3 +239,20 @@ horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunks  kind=enu
 horizon_client_render::gfx::surface_setup::mesh_shader::PreparedPass  kind=struct  #11045
 horizon_client_render::gfx::surface_setup::mesh_shader::MeshShaderConfig  kind=struct  #11045
 horizon_client::game::remote_mob_use::dye_color  kind=fn  #22244
+horizon_client::game::sulfur_cubes::Game<'_>::burning_arrow_primes  #22447
+horizon_client::game::deflect::attackable  #22416
+horizon_client::game::deflect::redirectable  #22416
+horizon_client::game::explosion::redirectable_projectile_kind  #22416
+horizon_client::game::lan_actions::attack_checks::arrow_attackable  #22416
+horizon_client::game::creatures::pickable_projectile_hitboxes_into  #22416
+horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
+horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
+horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
+horizon_client::game::dragon::Dragon::hurt_part_from  cfg=  #22721
+horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
+horizon_client::game::pick_entity::Game<'_>::entity_pick_result  #22774
+horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
+horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
+horizon_client::game::native_entity_invulnerable::Game<'_>::saved_invulnerable_flag  #22673
+horizon_client::game::native_entity_invulnerable::Game<'_>::set_saved_invulnerable_flag  #22673
+horizon_client::game::native_entity_state::Body::Other::0  #22673

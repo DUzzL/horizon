@@ -245,6 +245,9 @@ impl ChunkGenerator for NoTerrain {
 /// A server entity the client tracks (position as last sent).
 pub(super) struct Tracked {
     kind: String,
+    /// The entity's UUID (`ClientboundAddEntityPacket`), as `Level.getEntity(UUID)`
+    /// resolves it for waypoint and camera identity.
+    uuid: u128,
     position: [f64; 3],
     /// `Entity.getPositionCodec`'s base: the position the server last
     /// reported (AddEntity, MoveEntity, EntityPositionSync), which a move
@@ -262,16 +265,56 @@ pub(super) struct Tracked {
 /// server's item display or marker on a player hides that player's name tag
 /// as vanilla's `isVehicle` does (#5666).
 ///
-/// The list is the server's and may be long: it is looked up as a set built
-/// once, not scanned once per entity.
-fn seat_passengers(entities: &mut HashMap<i32, Tracked>, vehicle: u32, passengers: &[i32]) {
-    let passengers = passenger_set(passengers);
-    for (id, t) in entities.iter_mut() {
-        if passengers.contains(id) {
+/// Only the listed passengers and the ones `previous` (the vehicle's last
+/// list, from `passenger_vehicles`) are looked up: with thousands of tracked
+/// falling blocks a `SetPassengers` packet must not scan every tracked
+/// entity. An entity that rode `vehicle` without being in `previous` keeps
+/// its seat until a later list names it or a snapshot catches it.
+fn seat_passengers(
+    entities: &mut HashMap<i32, Tracked>,
+    vehicle: u32,
+    passengers: &[i32],
+    previous: &[i32],
+) {
+    for &id in passengers {
+        if let Some(t) = entities.get_mut(&id) {
             t.vehicle = Some(vehicle);
-        } else if t.vehicle == Some(vehicle) {
+        }
+    }
+    if previous.is_empty() {
+        return;
+    }
+    let listed = passenger_set(passengers);
+    for &id in previous {
+        if !listed.contains(&id)
+            && let Some(t) = entities.get_mut(&id)
+            && t.vehicle == Some(vehicle)
+        {
             t.vehicle = None;
         }
+    }
+}
+
+/// Which list a tracked entity lives in, for the move and motion packets
+/// that name it: with its own list known, those packets search only that
+/// list instead of walking every other kind's list first (#13007).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TrackedKind {
+    Item,
+    FallingBlock,
+    Tnt,
+    ExperienceOrb,
+    Other,
+}
+
+/// `TrackedKind` for a tracked entity's type id.
+pub(super) fn tracked_kind(kind: &str) -> TrackedKind {
+    match kind {
+        "minecraft:item" => TrackedKind::Item,
+        "minecraft:falling_block" => TrackedKind::FallingBlock,
+        "minecraft:tnt" => TrackedKind::Tnt,
+        "minecraft:experience_orb" => TrackedKind::ExperienceOrb,
+        _ => TrackedKind::Other,
     }
 }
 /// The entity ids of a `SetPassengers` list, to look each entity up once
@@ -562,7 +605,7 @@ pub(super) struct Remote {
     /// while here the player is made at the first teleport.
     pub(super) logged_in: bool,
     status: String,
-    pub(super) entity_id: i32,
+    pub(in crate::game) entity_id: i32,
     local_entity_silent: bool,
     /// `Minecraft.cameraEntity` when the server put the view on another
     /// entity (ClientboundSetCameraPacket); None while it is the player.
@@ -637,7 +680,7 @@ pub(super) struct Remote {
     loaded_sent: bool,
     /// The dimension of the client level the mods heard made
     /// (`native_client_level_load`), to be told dropped once.
-    pub(super) heard_level: Option<String>,
+    pub(in crate::game) heard_level: Option<String>,
     /// `ClientPacketListener.levelLoadTracker`: the loading screen after a login
     /// or respawn, until the player's section is shown.
     pub(super) level_load: horizon_client::level_loading::LevelLoadTracker,
@@ -1205,8 +1248,21 @@ impl Game<'_> {
     pub(super) fn remote_vehicle_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.remote_vehicle_ids_body()
     }
-    pub(super) fn remote_seat_passengers(&mut self, vehicle: u32, passengers: &[i32]) {
-        self.remote_seat_passengers_body(vehicle, passengers)
+    pub(super) fn remote_seat_passengers(
+        &mut self,
+        vehicle: u32,
+        passengers: &[i32],
+        previous: &[i32],
+    ) {
+        self.remote_seat_passengers_body(vehicle, passengers, previous)
+    }
+    /// Which list this tracked entity lives in, for its move and motion
+    /// packets; `Other` when the client does not track it.
+    pub(super) fn tracked_entity_kind(&self, id: i32) -> TrackedKind {
+        self.remote
+            .as_ref()
+            .and_then(|r| r.entities.get(&id))
+            .map_or(TrackedKind::Other, |t| tracked_kind(&t.kind))
     }
     pub(super) fn client_attachment_entity_exists(&self, holder: Holder) -> bool {
         self.client_attachment_entity_exists_body(holder)
@@ -1214,11 +1270,12 @@ impl Game<'_> {
     pub(super) fn spawn_entity(
         &mut self,
         id: i32,
+        uuid: u128,
         kind: &str,
         position: [f64; 3],
         rotation: [f32; 3],
     ) {
-        self.spawn_entity_body(id, kind, position, rotation)
+        self.spawn_entity_body(id, uuid, kind, position, rotation)
     }
     fn move_entity(
         &mut self,
@@ -1361,8 +1418,14 @@ impl Game<'_> {
         entity_collisions: Vec<horizon_core::geometry::Aabb>,
         pushed: Vec3,
         sprint_window: i32,
+        was_gliding_before_hook: Option<bool>,
     ) -> Result<()> {
-        self.tick_local_player_body(entity_collisions, pushed, sprint_window)
+        self.tick_local_player_body(
+            entity_collisions,
+            pushed,
+            sprint_window,
+            was_gliding_before_hook,
+        )
     }
 
     // tick_entities.rs
@@ -1429,11 +1492,16 @@ impl Game<'_> {
     }
 
     // mining.rs
-    pub(super) fn stop_remote_mining(&mut self) -> bool {
+    pub(in crate::game) fn stop_remote_mining(&mut self) -> bool {
         self.stop_remote_mining_body()
     }
-    fn remote_mining(&mut self, start: bool) -> bool {
+    pub(in crate::game) fn remote_mining(&mut self, start: bool) -> bool {
         self.remote_mining_body(start)
+    }
+    /// `MultiPlayerGameMode.destroyDelay`: ticks before the local player's next block
+    /// starts breaking (5 after a break, counting down while continuing; 0 outside a world).
+    pub(in crate::game) fn mining_destroy_delay(&self) -> u32 {
+        self.remote.as_ref().map_or(0, |r| r.destroy_delay)
     }
     fn veto_mining_prediction(
         &self,
@@ -2522,6 +2590,22 @@ impl Remote {
             .find(|(_, u)| **u == uuid)
             .map(|(id, _)| *id as u32)
     }
+    /// The entity id of a tracked entity, by the UUID its spawn carried
+    /// (`Level.getEntity(UUID)` for any entity, not only players).
+    pub(super) fn entity_id_by_uuid(&self, uuid: u128) -> Option<u32> {
+        self.entities
+            .iter()
+            .find(|(_, t)| t.uuid == uuid)
+            .map(|(id, _)| *id as u32)
+    }
+    /// A tracked entity's UUID, by entity id: a player's profile UUID, or
+    /// the UUID its spawn carried.
+    pub(super) fn tracked_uuid(&self, id: u32) -> Option<u128> {
+        self.level_players
+            .get(&(id as i32))
+            .copied()
+            .or_else(|| self.entities.get(&(id as i32)).map(|t| t.uuid))
+    }
     /// The kind and last sent position of a tracked server entity.
     pub(super) fn tracked(&self, id: i32) -> Option<(&str, [f64; 3])> {
         self.entities.get(&id).map(|t| (&*t.kind, t.position))
@@ -2695,6 +2779,9 @@ mod item_menu_screen_tests;
 mod passage_cross_tests;
 #[cfg(test)]
 mod relative_teleport_tests;
+
+#[cfg(test)]
+mod death_confirm_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -1,5 +1,7 @@
 //! Chat, the command registries and the per-world state behind commands
 //! (game rules, the world clock, difficulty), bound to the game.
+#[path = "chat/submit.rs"]
+mod submit;
 #[cfg(test)]
 #[path = "chat/suggestion_completion_tests.rs"]
 mod suggestion_completion_tests;
@@ -810,6 +812,19 @@ impl Game<'_> {
         ids.sort();
         self.ui.registries.loot_tables = ids;
     }
+    /// `ResourceArgument`'s damage types are the server's: the installed
+    /// catalog's, vanilla's with the content mods' and the world packs'. A world
+    /// opening installs its catalog after [`Self::build_registries`] ran, so
+    /// function admission syncs again before it compiles the pack's functions.
+    pub(in crate::game) fn sync_damage_type_registry(&mut self) {
+        self.ui.registries.damage_types = self
+            .health_resources
+            .damage
+            .entries()
+            .map(|(_, d)| d.name.clone())
+            .collect();
+        self.ui.registries.sync_damage_type_ids();
+    }
     /// Registry contents for argument parsing (built when a world opens).
     pub(super) fn build_registries(&mut self) {
         let permission = owner_permission(self.allow_commands());
@@ -817,12 +832,6 @@ impl Game<'_> {
         reg.permission = permission;
         let ids = resource_ids(&self.options.resources);
         self.ui.registries.recipes = ids.recipes.clone();
-        self.ui.registries.damage_types = self
-            .health_resources
-            .damage
-            .entries()
-            .map(|(_, d)| d.name.clone())
-            .collect();
         self.sync_loot_table_ids();
         // ResourceOrIdArgument decodes an inline feature while the command is
         // parsed, with the codec and blocks placement uses (the world's live features,
@@ -937,6 +946,8 @@ impl Game<'_> {
                 break;
             }
         }
+        // After the export: its damage type entry brings vanilla's tags, which the ids join.
+        self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
@@ -1246,6 +1257,13 @@ impl Game<'_> {
             capture.push(text);
             return;
         }
+        self.system_message_local(text);
+    }
+    /// `system_message` without the command capture: a line the window
+    /// shows itself even while a guest's command output is being captured
+    /// for that guest, so the line is not echoed back to them a second
+    /// time with the feedback.
+    pub(super) fn system_message_local(&mut self, text: Text) {
         // Connected to a server (single player's own included), the chat on
         // screen is the connection's: the game's own messages join it.
         if self.remote.is_some() {
@@ -1371,20 +1389,7 @@ impl Game<'_> {
                 self.close_chat(ChatExit::Intentional);
             }
             ChatAction::Submit(message) => {
-                // InBedChatScreen sends without closing (`closeOnSubmit` is
-                // false): the box empties and the screen stays.
-                if self.ui.in_bed_chat && self.sleeping.is_some() {
-                    screen.suggest_command(&m, &c, "");
-                    self.ui.chat.reset_scroll();
-                    self.ui.chat_screen = Some(screen);
-                } else {
-                    // The screen is taken here, so close_chat sees no text: a sent
-                    // message discards the draft (DONE).
-                    self.close_chat(ChatExit::Done);
-                }
-                if !message.is_empty() {
-                    self.handle_chat_input(&message);
-                }
+                self.submit_chat_line(screen, &message);
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
@@ -2005,7 +2010,8 @@ impl Game<'_> {
         self.ui.registries.random_sequences = self.rand_sequences.ids();
         &mut self.ui.registries
     }
-    /// Advance every clock the world has met (ServerClockManager.tick) when `advance_time` allows
+    /// Advance every registered clock (ServerClockManager.init makes one per
+    /// WORLD_CLOCK element and tick ticks them all) when `advance_time` allows
     /// it: each at its own rate, unless paused. The active clock's total is World.day_time.
     pub(super) fn advance_clock(&mut self) {
         if !self
@@ -2018,6 +2024,11 @@ impl Game<'_> {
             return;
         }
         let mut names: Vec<String> = self.ui.command_clocks.keys().cloned().collect();
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         let active = self.active_clock().to_owned();
         for name in [
             OVERWORLD_CLOCK.to_owned(),
@@ -2106,7 +2117,8 @@ impl Game<'_> {
             .unwrap_or_else(|| OVERWORLD_CLOCK.to_owned())
     }
     /// What the LAN hub's time packets need: the Overworld's total while `World.day_time` follows
-    /// another clock, and that clock with its rate.
+    /// another clock, and that clock with its rate; each instance's partial tick
+    /// (`ServerClockInstance.packNetworkState`).
     pub(in crate::game) fn sync_hub_clocks(&mut self) {
         let active = self.active_clock().to_owned();
         let overworld = self.command_clock_time(OVERWORLD_CLOCK);
@@ -2122,13 +2134,25 @@ impl Game<'_> {
             0.0
         };
         if let Some(host) = self.lan.as_mut() {
+            host.hub.overworld_partial = self.ui.clock.partial;
+            host.hub.end_partial = self.ui.end_clock.partial;
             if active == OVERWORLD_CLOCK {
                 host.hub.overworld_day = None;
                 host.hub.level_clock = None;
             } else {
                 host.hub.overworld_day = Some(overworld);
-                host.hub.level_clock = Some((active, rate));
+                host.hub.level_clock = Some((active, rate, state.partial));
             }
+        }
+    }
+    /// A `/time` mutation of a clock instance (`ServerClockManager.modifyClock`):
+    /// refresh what the hub would tell and bump its clock revision for the next
+    /// publication to each audience, partial resets included — the jump threshold
+    /// in `sync_world` alone would swallow a reset whose total barely moved.
+    pub(in crate::game) fn note_clock_mutation(&mut self) {
+        self.sync_hub_clocks();
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.clock_revision = host.hub.clock_revision.wrapping_add(1);
         }
     }
     /// Makes `to` the clock `World.day_time` follows, as the level entered has it as its default
@@ -2279,6 +2303,14 @@ impl Game<'_> {
         self.world.day_time = self.switch_clock(&clock);
         self.ui.chat.clear();
         self.build_registries();
+        // `ServerClockManager.init`: one instance per registered world clock,
+        // loaded above where the save had it; the rest start at 0 here and
+        // tick from the first tick, never-met clocks included.
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if name != OVERWORLD_CLOCK && name != "minecraft:the_end" {
+                self.ui.command_clocks.entry(name).or_default();
+            }
+        }
         // The world opens with its test instances (`Registries.TEST_INSTANCE`).
         self.snapshot_test_defs();
         self.sync_rules();
@@ -3260,10 +3292,13 @@ mod enchantment_snapshot_tests {
                 .unwrap()
                 .unwrap(),
         );
-        let stations = &mut game.world_tables.as_mut().unwrap().stations;
-        std::sync::Arc::make_mut(stations).enchantments = synced.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            synced;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = synced.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = synced;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")
@@ -3306,10 +3341,13 @@ mod enchantment_snapshot_tests {
             assert_eq!(reg.ids("minecraft:item"), item_ids);
             assert_eq!(reg.effects, effects);
         }
-        let stations = &mut game.world_tables.as_mut().unwrap().stations;
-        std::sync::Arc::make_mut(stations).enchantments = base.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            base;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = base.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = base;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")

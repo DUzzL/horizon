@@ -115,6 +115,7 @@ fn a_written_slot_is_what_the_open_ender_chest_menu_shows_and_clicks() {
         hub.open_container(
             13,
             "minecraft:generic_9x3",
+            None,
             horizon_core::nbt::Tag::String("test".into()),
             (1, 64, 1),
             Slots::Ender,
@@ -174,6 +175,38 @@ fn a_write_while_the_local_ender_chest_is_open_survives_closing_it() {
         );
         game.close_ender_chest();
         assert_eq!(game.ender_items[3], Some(new), "closing keeps it");
+    });
+}
+
+/// `SimpleContainer.setItem`: a stack written to an ender chest slot is limited to the
+/// container max, `min(99, stack.getMaxStackSize())` — 100 dirt become 64, 2 shields 1,
+/// as the GUI path already did through the menu's put. The stack's own effective max
+/// counts in any numeric form: a byte `max_stack_size=99` admits 99.
+#[test]
+#[ignore = "daily"]
+fn an_over_max_stack_written_to_an_ender_slot_is_limited_to_the_container_max() {
+    with_guests(|game| {
+        game.ender_items = vec![None; 27];
+        assert!(game.slot_set(
+            &super::commands::items::Slot::Ender(0),
+            Some(horizon_client::items::ItemStack::new("minecraft:dirt", 100)),
+        ));
+        assert_eq!(game.ender_items[0].as_ref().map(|s| s.count), Some(64));
+        assert!(game.slot_set(
+            &super::commands::items::Slot::Ender(1),
+            Some(horizon_client::items::ItemStack::new("minecraft:shield", 2)),
+        ));
+        assert_eq!(game.ender_items[1].as_ref().map(|s| s.count), Some(1));
+        let mut wide = horizon_client::items::ItemStack::new("minecraft:dirt", 100);
+        wide.data_mut().set_other(
+            "minecraft:max_stack_size",
+            Some(horizon_core::nbt::Tag::Byte(99)),
+        );
+        assert!(game.slot_set(
+            &super::commands::items::Slot::Ender(2),
+            Some(wide),
+        ));
+        assert_eq!(game.ender_items[2].as_ref().map(|s| s.count), Some(99));
     });
 }
 

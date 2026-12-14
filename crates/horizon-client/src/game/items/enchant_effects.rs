@@ -754,6 +754,7 @@ impl Game<'_> {
                 from: Some([p.position.x, p.position.y, p.position.z]),
                 attacker_species: None,
                 direct: true,
+                direct_on_fire: false,
             };
             let alive = g.mobs[index].alive();
             if g.hurt_by_player(index, damage, source) {
@@ -1022,6 +1023,7 @@ impl Game<'_> {
                             from: Some(from),
                             attacker_species: Some(m.species()),
                             direct: true,
+                            direct_on_fire: false,
                         };
                         self.mob_hits_mob(id, damage, source);
                     }
@@ -1740,7 +1742,7 @@ fn mending_entries(stack: &ItemStack, slot: PlayerSlot, enchantments: &Enchantme
 /// repairs at the stack's `repair_with_xp` xp-per-point rate. Vanilla's
 /// `Enchantment.itemContext` puts the repaired stack in
 /// `LootContextParams.TOOL`, so `minecraft:match_tool` judges that item.
-fn repair_from_xp(
+pub(in crate::game) fn repair_from_xp(
     enchantments: &Enchantments,
     items: Option<&Items>,
     stack: &ItemStack,

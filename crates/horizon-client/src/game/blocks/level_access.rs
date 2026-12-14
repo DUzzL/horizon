@@ -17,6 +17,9 @@ impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
     }
+    fn golem_heads(&self) -> Option<&horizon_world::level::data::BlockSet> {
+        self.world.golem_heads.as_deref()
+    }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         if self.cake_probe {
             self.cake_requested.set(true);
@@ -591,6 +594,36 @@ impl LevelAccess for GameLevel<'_> {
             }
         }
     }
+    fn before_on_place(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: &mut BlockStateId,
+        old: BlockStateId,
+        moved: bool,
+        handled: &mut bool,
+    ) {
+        if self.native_authoritative
+            && api_values::block_state::block_listens(mod_api::HookId::OnPlace, *state)
+        {
+            // Any block the hook writes moves the world's revision on.
+            let revision = self.world.revision;
+            self.native_on_place(
+                ticks,
+                native_hooks::OnPlaceCall {
+                    dimension: self.dimension,
+                    pos,
+                    state: *state,
+                    old,
+                    moved,
+                    handled,
+                },
+            );
+            if !*handled && self.world.revision != revision {
+                *state = self.block_state(pos);
+            }
+        }
+    }
     fn before_tick_block(
         &mut self,
         ticks: &mut Ticks,
@@ -888,6 +921,9 @@ impl LevelAccess for GameLevel<'_> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
     }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
+    }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         // `Level.setBlock`: a server level of the Debug preset never changes.
         if self.debug && !self.client_side {
@@ -952,6 +988,35 @@ impl LevelAccess for GameLevel<'_> {
                 ..Default::default()
             })
             .sun_angle
+    }
+    /// `Level.environmentAttributes().getValue(EYEBLOSSOM_OPEN, pos)`: the
+    /// level's full stack (dimension, biome, its timelines on their clocks)
+    /// at `pos`, the one biome there (no interpolator). `TriState.DEFAULT`
+    /// (no layer answers) leaves the flower as it is.
+    fn eyeblossom_open(&self, pos: BlockPos) -> Option<bool> {
+        use horizon_world::environment_attributes::Value;
+        let noise = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4)).map(|chunk| {
+            let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
+            self.environment
+                .biome(&info.name)
+                .unwrap_or(&info.attributes)
+        });
+        let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
+        let weather = if self.world.shape.sky_light
+            && !self.world.shape.has_ceiling
+            && self.dimension != LevelDimension::End
+        {
+            self.world.weather.levels(1.0)
+        } else {
+            (0.0, 0.0)
+        };
+        match self
+            .environment
+            .value_at("gameplay/eyeblossom_open", &clock, weather, noise, noise)
+        {
+            Some(Value::TriState(state)) => state.as_bool(),
+            _ => None,
+        }
     }
     fn is_raining(&self) -> bool {
         self.raining
@@ -1236,11 +1301,7 @@ mod command_harness_tick_range_tests {
         }));
         let tickets = manager.levels();
 
-        assert!(scheduled_tick_in_range(
-            &tickets,
-            true,
-            ChunkPos::new(2, 0)
-        ));
+        assert!(scheduled_tick_in_range(&tickets, true, ChunkPos::new(2, 0)));
         assert!(!scheduled_tick_in_range(
             &tickets,
             true,
