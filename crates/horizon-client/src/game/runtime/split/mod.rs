@@ -83,8 +83,10 @@ impl Game<'_> {
     }
 }
 
-const WINDOW_1: &str = "Window 1";
-const NEW_WINDOW: &str = "New window";
+/// What a player still picking its profile is called.
+fn new_player() -> String {
+    horizon_client::lang::tr("horizon.splitscreen.new_player", &[])
+}
 
 struct Guest<'a> {
     game: Box<Game<'a>>,
@@ -316,10 +318,7 @@ impl<'a> Split<'a> {
     fn name(&self, i: usize) -> String {
         match i {
             0 => "P1".into(),
-            _ => self.guests[i - 1]
-                .name
-                .clone()
-                .unwrap_or_else(|| "New player".into()),
+            _ => self.guests[i - 1].name.clone().unwrap_or_else(new_player),
         }
     }
 
@@ -517,7 +516,7 @@ impl<'a> Split<'a> {
         if self.host.integrated.is_some() || self.host.remote.is_none() {
             return None;
         }
-        self.host.server_address().map(str::to_owned)
+        self.host.last_server.address().map(str::to_owned)
     }
 
     /// The pads' players who accepted, and the testing players (`HORIZON_SPLIT`, one a frame),
@@ -705,7 +704,10 @@ impl ApplicationHandler for Split<'_> {
                     && !holding
                 {
                     self.handoff(clicked);
-                    self.tag(clicked, "Keyboard and mouse");
+                    self.tag(
+                        clicked,
+                        &horizon_client::lang::tr("horizon.splitscreen.keyboard_mouse", &[]),
+                    );
                     let position = self.cursor_in_focus();
                     if let Some((player, id)) = self.player(clicked) {
                         player.window_event(
@@ -822,7 +824,7 @@ impl ApplicationHandler for Split<'_> {
         self.host.split_hud.badge = Some("P1".into());
         self.host.split_hud.names = names;
         for g in &mut self.guests {
-            g.game.split_hud.badge = Some(g.name.clone().unwrap_or_else(|| "New player".into()));
+            g.game.split_hud.badge = Some(g.name.clone().unwrap_or_else(new_player));
             g.game.split_hud.names = names;
         }
         let master = self.host.audio.master;

@@ -51,14 +51,33 @@ impl MobIndex {
         mobs.iter_mut().find(|m| m.id == id)
     }
 }
+// mob_index::IdIndex for the item / falling-block / TNT / orb lists: the
+// same answers as a linear search.
+#[derive(Default)]
+struct IdIndex;
+impl IdIndex {
+    fn find<T>(&mut self, items: &[T], id_of: impl Fn(&T) -> u32, id: u32) -> Option<usize> {
+        items.iter().position(|item| id_of(item) == id)
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum TrackedKind { Item, FallingBlock, Tnt, ExperienceOrb, Other }
 #[derive(Default)]
 struct Game {
     mobs: Vec<Entity>, mob_index: MobIndex, dropped: Vec<Entity>, falling: Vec<Entity>, tnts: Vec<Entity>, orbs: Vec<Entity>,
+    dropped_index: IdIndex, falling_index: IdIndex, tnt_index: IdIndex, orb_index: IdIndex,
     creatures: Creatures, dragon_fireballs: Vec<Entity>, tridents: Vec<Entity>,
-    rockets: Vec<Entity>, carts: Vec<Entity>, remote: Option<Remote>,
+    rockets: Vec<Entity>, carts: Vec<Entity>, boats: Vec<Entity>, remote: Option<Remote>,
     potions: Potions, end: End,
 }
 impl Game {
+fn tracked_entity_kind(&self, id: i32) -> TrackedKind {
+    if self.dropped.iter().any(|d| d.id == id as u32) { TrackedKind::Item }
+    else if self.falling.iter().any(|f| f.id == id as u32) { TrackedKind::FallingBlock }
+    else if self.tnts.iter().any(|t| t.id == id as u32) { TrackedKind::Tnt }
+    else if self.orbs.iter().any(|o| o.id == id as u32) { TrackedKind::ExperienceOrb }
+    else { TrackedKind::Other }
+}
 fn remote_dragon_motion(&mut self, _id: i32, _velocity: [f64; 3]) {}
 fn remote_hook_motion(&mut self, _id: u32, _v: Vec3) -> bool { false }
 METHOD
@@ -78,6 +97,9 @@ fn main() {
     game.carts.push(Entity { id: 44, ..Entity::default() });
     game.remote_motion(44, [-0.7, 0.25, 1.5]);
     assert_eq!(game.carts[0].velocity, Vec3::new(-0.7, 0.25, 1.5));
+    game.boats.push(Entity { id: 47, ..Entity::default() });
+    game.remote_motion(47, [0.25, 0.4, -0.15]);
+    assert_eq!(game.boats[0].velocity, Vec3::new(0.25, 0.4, -0.15));
     game.remote_motion(999, [1.0; 3]); // Untracked entity is harmless.
     // AbstractArrow.lerpMotion: life restarts on any motion; only a non-zero
     // motion takes a stuck arrow or trident out of its block.

@@ -87,6 +87,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -244,7 +245,14 @@ fn a_dispatched_mesh_keeps_streaming_busy_until_its_result_is_adopted() {
     let mut world = World::new(BlockStateId(0), 0);
     for z in -1..=1 {
         for x in -1..=1 {
-            streaming.insert_remote(&mut world, Chunk::empty(x, z));
+            // The centre section holds a block: an all-air section resolves
+            // inline on the update thread and never dispatches a job
+            // (#17408), so it cannot keep the streamer busy this way.
+            let mut chunk = Chunk::empty(x, z);
+            if (x, z) == (0, 0) {
+                chunk.set(0, -64, 0, 1);
+            }
+            streaming.insert_remote(&mut world, chunk);
         }
     }
     world.dirty_sections.clear();
@@ -541,6 +549,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -909,6 +918,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),
@@ -1210,6 +1220,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         sprite_size: 1,
         sprite_minimum_size: 1,
         pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
         texture_layers: 1,
         model_catalog: catalog,
         model_library: Err("unused synthetic item models".into()),

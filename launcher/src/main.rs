@@ -490,6 +490,8 @@ struct Launcher {
     /// ends or the player answers.
     api_notice: std::cell::RefCell<Option<ApiNoticeOf>>,
     crash: Option<Crash>,
+    /// The player pressed Stop for the running game, so its killed exit does not auto-open logs.
+    client_stop_pressed: bool,
     /// The Servers page (`servers_page.rs`).
     servers: servers_page::Servers,
     /// Its Friends over the internet panel (`internet.rs`).
@@ -840,6 +842,58 @@ mod tests {
         assert_eq!(
             super::row_menu_after_press(Some(("Other".into(), true)), "Horizon"),
             open("Horizon")
+        );
+    }
+
+    #[test]
+    fn right_clicking_another_row_moves_the_open_menu_there() {
+        use gpui::{point, px};
+        // Horizon's menu was open; this press lands on Other's row, so the menu's
+        // mouse-down-out already closed Horizon's and recorded its owner there.
+        let at_other = point(px(10.), px(60.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_other, "Horizon".to_string())),
+                Some(at_other),
+                "Other",
+            ),
+            Some(("Other".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn right_clicking_the_row_whose_menu_just_closed_leaves_it_closed() {
+        use gpui::{point, px};
+        let at_horizon = point(px(10.), px(20.));
+        assert_eq!(
+            super::row_menu_after_press_closed(
+                None,
+                Some((at_horizon, "Horizon".to_string())),
+                Some(at_horizon),
+                "Horizon",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_menu_closed_on_empty_space_stays_closed_until_the_next_press() {
+        use gpui::{point, px};
+        // The press on empty space only ran the menu's mouse-down-out: nothing is open,
+        // and its record sits at that empty position.
+        let at_empty = point(px(200.), px(20.));
+        let at_horizon = point(px(10.), px(20.));
+        let closed = Some((at_empty, "Horizon".to_string()));
+        // The next press, on Horizon's row at its own position, is new: it opens.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed.clone(), Some(at_horizon), "Horizon",),
+            Some(("Horizon".to_string(), false))
+        );
+        // A keyboard click has no press position, so it toggles as before too.
+        assert_eq!(
+            super::row_menu_after_press_closed(None, closed, None, "Horizon"),
+            Some(("Horizon".to_string(), false))
         );
     }
 

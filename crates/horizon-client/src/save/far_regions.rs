@@ -69,7 +69,17 @@ impl FarRegions {
         path: impl FnOnce() -> PathBuf,
     ) -> Option<ChunkRecord> {
         let region = (chunk.x >> 5, chunk.z >> 5);
-        let header = {
+        self.header(region, written, path)?.read_chunk(chunk).ok()?
+    }
+
+    /// The region's kept header, read again as `read` says.
+    fn header(
+        &self,
+        region: (i32, i32),
+        written: u64,
+        path: impl FnOnce() -> PathBuf,
+    ) -> Option<Arc<RegionHeader>> {
+        {
             let mut regions = self.0.lock().unwrap();
             match regions.get(&region) {
                 Some(kept) if kept.written == written && kept.checked.elapsed() < HEADER_TTL => {
@@ -89,8 +99,7 @@ impl FarRegions {
                     header
                 }
             }
-        };
-        header?.read_chunk(chunk).ok()?
+        }
     }
 }
 
@@ -111,6 +120,26 @@ impl SaveDir {
         let mut root = self.far_region_record(x, z)?;
         self.upgrade_record(Folder::Region, &mut root).ok()?;
         Some(root)
+    }
+
+    /// When chunk `x z`'s region record was written, as a far read finds it;
+    /// None while its region is being written, or for a chunk not saved.
+    pub(super) fn far_timestamp(&self, x: i32, z: i32) -> Option<u32> {
+        let region = (x >> 5, z >> 5);
+        let stamp = || {
+            let cache = self.regions.lock().ok()?;
+            Some(cache.written.get(&region).copied().unwrap_or(0))
+        };
+        let before = stamp()?;
+        if before & 1 == 1 {
+            return None;
+        }
+        let path = || self.region_path("region", region.0, region.1);
+        let timestamp = self
+            .far_regions
+            .header(region, before, path)?
+            .timestamp(ChunkPos::new(x, z));
+        (stamp()? == before).then_some(timestamp).flatten()
     }
 
     fn far_region_record(&self, x: i32, z: i32) -> Option<NamedTag> {
@@ -191,6 +220,40 @@ mod tests {
         assert_eq!(far(&save, a), None);
         assert_eq!(far(&save, c), Some((5, 5, 1)));
         assert_eq!(far(&save, b), Some((4, 5, 1)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A record the NBT writer refuses (nested past its depth bound) is
+    /// reported, and the valid chunks of its batch are still written.
+    #[test]
+    fn a_record_that_cannot_be_encoded_does_not_drop_its_batch() {
+        let (dir, save) = save_dir("unencodable");
+        let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
+        let mut deep = Tag::compound([("bottom", Tag::Int(1))]);
+        for _ in 0..Limits::saved().max_depth {
+            deep = Tag::compound([("nested", deep)]);
+        }
+        let bad_record = Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(bad.0)),
+                ("zPos", Tag::Int(bad.1)),
+                ("version", Tag::Int(1)),
+                ("block_entities", Tag::List(vec![deep])),
+            ]),
+        }));
+        let batch = [
+            (good, &record(good, 1)),
+            (bad, &bad_record),
+            (other, &record(other, 1)),
+        ];
+        let result = write_region_records(&save.root, &save.regions, "region", None, &batch);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("4,5"), "{message}");
+        assert_eq!(far(&save, good), Some((3, 5, 1)));
+        assert_eq!(far(&save, other), Some((5, 5, 1)));
+        assert_eq!(far(&save, bad), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

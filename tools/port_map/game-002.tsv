@@ -38,7 +38,7 @@ ServerEntityGetter.getNearbyEntities	inline	crates/horizon-client/src/mobs/world
 ServerLevel.<init>	inline	crates/horizon-client/src/game/world/world_loading.rs::WorldRequest::prepare
 ServerLevel.getNextEntityId	inline	crates/horizon-client/src/game/network/lan_entities.rs::Game::lan_assign_ids	one counter, Game::next_entity, bumped wherever an entity is created; ids for guests' tracking are given here
 ServerLevel.tickCustomSpawners	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::tick_creatures	wandering trader, patrol, cat and siege spawners; the phantom spawner runs from stats.rs
-ServerLevel.tickThunder	port	crates/horizon-client/src/game/entities/lightning.rs::Game::tick_thunder
+ServerLevel.tickThunder	port	crates/horizon-client/src/game/entities/lightning.rs::Game::thunder_pass
 ServerLevel.findLightningTargetAround	port	crates/horizon-client/src/game/entities/lightning.rs::Game::lightning_target
 ServerLevel.announceSleepStatus	port	crates/horizon-client/src/game/network/lan_actions/sleep.rs::Game::announce_sleep_status
 ServerLevel.getMoonBrightness	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::local_difficulty	MOON_BRIGHTNESS table indexed by day / 24000 mod 8
@@ -47,7 +47,7 @@ ServerLevel.advanceWeatherCycle	port	crates/horizon-client-render/src/world.rs::
 ServerLevel.resetWeatherCycle	inline	crates/horizon-client/src/game.rs::Game::tick_sleep	the sleep-through-night reset; /weather sets the timers itself
 ServerLevel.tickFluid	port	crates/horizon-world/src/level/tick.rs::Behaviours::scheduled_step
 ServerLevel.tickBlock	port	crates/horizon-world/src/level/tick.rs::Behaviours::scheduled_step
-ServerLevel.tickPassenger	inline	crates/horizon-client/src/game/entities/passengers.rs::Game::sync_riders	a rider whose vehicle is gone or dead lets go; others are re-seated each tick
+ServerLevel.tickPassenger	inline	crates/horizon-client/src/game/entities/passengers.rs::Game::sync_riders	a rider whose vehicle is gone or dead lets go; a passenger ticks and is re-seated only with its vehicle's chain in entity-ticking chunks
 ServerLevel.updateNeighboursOnBlockSet	inline	crates/horizon-world/src/level/update.rs::Sim::set_block_limit	neighbour and comparator updates inside setBlock
 ServerLevel.mayInteract	inline	crates/horizon-client/src/game/network/lan_actions/packets.rs::Game::under_spawn_protection	gap: minor: spawn protection only for guests on a dedicated server; the world border check is a stub that always allows (hand.rs within_border), so blocks can be built and broken outside the border
 ServerLevel.save	port	crates/horizon-client/src/game/world/saving.rs::Game::save_level	save_level_pass: changed chunks, entities and raids; wait drains generation and the writer

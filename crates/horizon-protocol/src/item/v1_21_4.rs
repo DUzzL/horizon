@@ -289,6 +289,10 @@ pub(super) fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
                 w.varint(0);
                 w.varint(0);
             } else {
+                // The bytes are pinned ones being rewritten down: their matcher
+                // kinds are pinned ids, spent here (the matchers are dropped), so
+                // they are read as pinned, not down-mapped first.
+                let _pinned = ids::unrenumbered();
                 skip::component_matchers(r)?;
             }
         }
@@ -301,6 +305,81 @@ pub(super) fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Vec<u8>> {
         } else {
             r.bool()?;
         }
+    }
+    Ok(w.data)
+}
+
+/// The block ids of a pinned `can_place_on`, `can_break` or `tool` value, renumbered for a client whose block
+/// numbering differs (`Quirks::block_components_renumbered`). The rest keeps the pinned layout, which those
+/// clients share. `None` when nothing is renumbered.
+pub(super) fn block_components_down(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+    let renumbered = match ids::active() {
+        Some((ids, ids::Way::Down)) => ids.quirks.block_components_renumbered,
+        _ => false,
+    };
+    let block_kind = matches!(
+        kind,
+        component::CAN_PLACE_ON | component::CAN_BREAK | component::TOOL
+    );
+    if !renumbered || !block_kind {
+        return None;
+    }
+    rewrite_blocks(kind, &mut Reader::new(bytes)).ok()
+}
+
+/// The block ids of a `can_place_on`, `can_break` or `tool` value a client of such a version sent, renumbered to
+/// the pinned ones: the reverse of [`block_components_down`], so the stored value and the bytes written back to
+/// that client agree. `None` (nothing read) when nothing is renumbered.
+pub(super) fn block_components_up(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
+    let renumbered = matches!(
+        ids::active(),
+        Some((ids, ids::Way::Up)) if ids.quirks.block_components_renumbered
+    );
+    let block_kind = matches!(
+        kind,
+        component::CAN_PLACE_ON | component::CAN_BREAK | component::TOOL
+    );
+    if !renumbered || !block_kind {
+        return Ok(None);
+    }
+    rewrite_blocks(kind, r).map(Some)
+}
+
+fn rewrite_blocks(kind: i32, r: &mut Reader) -> Result<Vec<u8>> {
+    let mut w = Writer::new();
+    let n = r.count(65536)?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        if kind == component::TOOL {
+            block_set(r, &mut w)?;
+            let speed = r.bool()?;
+            w.bool(speed);
+            if speed {
+                w.f32(r.f32()?);
+            }
+            let correct = r.bool()?;
+            w.bool(correct);
+            if correct {
+                w.bool(r.bool()?);
+            }
+        } else {
+            let blocks = r.bool()?;
+            w.bool(blocks);
+            if blocks {
+                block_set(r, &mut w)?;
+            }
+            let start = r.position();
+            skip::block_properties_and_nbt(r)?;
+            w.bytes(r.since(start));
+            let start = r.position();
+            skip::component_matchers(r)?;
+            w.bytes(r.since(start));
+        }
+    }
+    if kind == component::TOOL {
+        w.f32(r.f32()?);
+        w.varint(r.varint()?);
+        w.bool(r.bool()?);
     }
     Ok(w.data)
 }
@@ -435,6 +514,39 @@ mod tests {
             expected_old.bytes(&[3, 17]);
             assert_eq!(down.data, expected_old.data, "{version:?}");
         }
+    }
+
+    /// A pinned can-break whose exact matcher names a component the down
+    /// mapping would renumber to a different pinned kind (dyed_color 47 ->
+    /// 1.21.4's 34, pinned glider): the matcher is spent with the pinned
+    /// codec and dropped, and the block set is renumbered — not the pinned
+    /// bytes verbatim.
+    #[test]
+    fn a_pinned_can_break_matcher_is_spent_as_pinned_when_written_down() {
+        let mut raw = Writer::new();
+        raw.varint(1); // one predicate
+        raw.bool(true); // a block set follows
+        raw.varint(2); // one block, pinned id 24
+        raw.varint(24);
+        raw.bool(false); // no block-state properties
+        raw.bool(false); // no NBT predicate
+        raw.varint(1); // one exact matcher
+        raw.varint(component::DYED_COLOR);
+        raw.i32(0x0102_0304);
+        raw.varint(0); // no component predicates
+        let mut expected = Writer::new();
+        expected.varint(1);
+        expected.bool(true);
+        expected.varint(2);
+        expected.varint(23); // block 24 in 1.21.4's numbering
+        expected.bool(false);
+        expected.bool(false);
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+            write_component(component::CAN_BREAK, &Component::Raw(raw.data), &mut w);
+        }
+        assert_eq!(w.data, expected.data);
     }
 
     #[test]
@@ -729,5 +841,96 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn a_1_21_10_can_break_names_obsidian_by_its_own_block_id() {
+        // Obsidian is 237 in the pinned numbering and 192 in 1.21.10's. One predicate: a holder set of it, then
+        // no state properties, no nbt and no component matchers (empty exact and predicate lists).
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xc0, 1, 0, 0, 0, 0];
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Down);
+            assert_eq!(
+                block_components_down(component::CAN_BREAK, &pinned),
+                Some(old.to_vec())
+            );
+        }
+        let _down = ids::renumbering(ServerVersion::V1_21_4.ids().unwrap(), Way::Down);
+        assert_eq!(block_components_down(component::CAN_BREAK, &pinned), None);
+    }
+
+    #[test]
+    fn a_1_21_10_can_break_read_from_it_names_obsidian_by_the_pinned_id() {
+        // The same value as above, as a 1.21.10 client sends it: obsidian is 192 there and 237 pinned.
+        let old: [u8; 9] = [1, 1, 2, 0xc0, 1, 0, 0, 0, 0];
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let _up = ids::renumbering(ServerVersion::V1_21_10.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&old);
+        assert_eq!(
+            block_components_up(component::CAN_BREAK, &mut r).unwrap(),
+            Some(pinned.to_vec())
+        );
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn a_1_21_5_can_break_names_obsidian_by_its_own_block_id() {
+        // The predicate of the 1.21.10 test. Obsidian is 180 in 1.21.5's registry report (237 pinned).
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xb4, 1, 0, 0, 0, 0];
+        let _down = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Down);
+        assert_eq!(
+            block_components_down(component::CAN_BREAK, &pinned),
+            Some(old.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_1_21_6_can_break_names_obsidian_by_its_own_block_id() {
+        // Obsidian is 180 in 1.21.6's registry report, as in 1.21.5 (the same predicate as above).
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xb4, 1, 0, 0, 0, 0];
+        let _down = ids::renumbering(ServerVersion::V1_21_6.ids().unwrap(), Way::Down);
+        assert_eq!(
+            block_components_down(component::CAN_BREAK, &pinned),
+            Some(old.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_1_21_8_can_break_names_obsidian_by_its_own_block_id() {
+        // 1.21.7 and 1.21.8 share one protocol. Obsidian is 180 in 1.21.8's registry report (237 pinned).
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xb4, 1, 0, 0, 0, 0];
+        let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+        assert_eq!(
+            block_components_down(component::CAN_BREAK, &pinned),
+            Some(old.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_26_1_can_break_names_obsidian_by_its_own_block_id() {
+        // 26.1.1 and 26.1.2 share one protocol. Obsidian is 193 in their registry reports (237 pinned).
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xc1, 1, 0, 0, 0, 0];
+        let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
+        assert_eq!(
+            block_components_down(component::CAN_BREAK, &pinned),
+            Some(old.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_26_2_can_break_names_obsidian_by_its_own_block_id() {
+        // Obsidian is 193 in 26.2's registry report too (237 pinned), so the same bytes as 26.1.
+        let pinned: [u8; 9] = [1, 1, 2, 0xed, 1, 0, 0, 0, 0];
+        let old: [u8; 9] = [1, 1, 2, 0xc1, 1, 0, 0, 0, 0];
+        let _down = ids::renumbering(ServerVersion::V26_2.ids().unwrap(), Way::Down);
+        assert_eq!(
+            block_components_down(component::CAN_BREAK, &pinned),
+            Some(old.to_vec())
+        );
     }
 }

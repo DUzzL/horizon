@@ -147,10 +147,17 @@ fn write_via_temporary(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs_sync::sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
-/// `NbtUtils.getDataVersion`.
+/// `NbtUtils.getDataVersion`: `CompoundTag.getIntOr("DataVersion", default)`,
+/// which takes any numeric tag through `NumericTag.intValue` (float tags
+/// floor, long tags keep the low bits).
 pub fn data_version(tag: &Tag, default: i32) -> i32 {
     match tag.get("DataVersion") {
+        Some(Tag::Byte(v)) => i32::from(*v),
+        Some(Tag::Short(v)) => i32::from(*v),
         Some(Tag::Int(v)) => *v,
+        Some(Tag::Long(v)) => *v as i32,
+        Some(Tag::Float(v)) => f32::from_bits(*v).floor() as i32,
+        Some(Tag::Double(v)) => f64::from_bits(*v).floor() as i32,
         _ => default,
     }
 }
@@ -1393,10 +1400,20 @@ fn upgrade_json(path: &Path, ty: Ty) -> io::Result<()> {
 
 fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
+    let parsed =
+        parse_json(&text).ok_or_else(|| invalid(format!("bad JSON in {}", path.display())))?;
+    let out = upgraded_json(&parsed, ty, to);
+    // In place, a truncated file would not parse, the upgrade would fail before
+    // level.dat is stamped and the world would not open, at every open (#18771).
+    write_via_temporary(path, out.as_bytes())
+}
+fn parse_json(text: &str) -> Option<Json> {
     let units: Vec<u16> = text.encode_utf16().collect();
-    let parsed = json::parse_lenient(&units)
-        .ok_or_else(|| invalid(format!("bad JSON in {}", path.display())))?;
-    let mut tag = json_to_tag(&parsed);
+    json::parse_lenient(&units)
+}
+/// A statistics or advancements file's JSON brought to `to`, stamped with it.
+fn upgraded_json(parsed: &Json, ty: Ty, to: i32) -> String {
+    let mut tag = json_to_tag(parsed);
     let from = super::dynamic::as_int(tag.get("DataVersion"), 1343);
     if ty == Ty::Advancements {
         // `PlayerAdvancements`: the version field is not part of the data.
@@ -1404,10 +1421,41 @@ fn upgrade_json_to(path: &Path, ty: Ty, to: i32) -> io::Result<()> {
     }
     update(ty, &mut tag, from, to);
     set(&mut tag, "DataVersion", Tag::Int(to));
-    let out = json::to_stable_string(&tag_to_json(&tag));
-    // In place, a truncated file would not parse, the upgrade would fail before
-    // level.dat is stamped and the world would not open, at every open (#18771).
-    write_via_temporary(path, String::from_utf16_lossy(&out).as_bytes())
+    String::from_utf16_lossy(&json::to_stable_string(&tag_to_json(&tag)))
+}
+/// A player's statistics or advancements file as it is read, `text` brought to the current
+/// version: None when it is current already (its DataVersion, 1343 when it has none), isn't a
+/// JSON object or its fix failed, and the caller reads `text` as it is. A world 26.3 has opened keeps the files of a
+/// player who hasn't joined since an older version in that version's format (#20903).
+fn upgrade_player_json(text: &str, ty: Ty) -> Option<String> {
+    let parsed = parse_json(text)?;
+    if !matches!(parsed, Json::Obj(_)) {
+        return None;
+    }
+    // Only the version field converts here: a current file is read as it is,
+    // without converting the whole tree to NBT first.
+    let version = super::dynamic::as_int(parsed.get("DataVersion").map(json_to_tag).as_ref(), 1343);
+    if version >= CURRENT {
+        return None;
+    }
+    // A fix that fails leaves the file to be read as it is.
+    match std::panic::catch_unwind(|| upgraded_json(&parsed, ty, CURRENT)) {
+        Ok(out) => Some(out),
+        Err(_) => {
+            log::warn!("Horizon: upgrading an older {ty:?} file failed; it is read as saved");
+            None
+        }
+    }
+}
+/// `ServerStatsCounter.parse`: `DataFixTypes.STATS.updateToCurrentVersion` on a statistics file
+/// (`players/stats/<uuid>.json`) as it is read; see [`upgrade_player_json`].
+pub fn upgrade_stats_json(text: &str) -> Option<String> {
+    upgrade_player_json(text, Ty::Stats)
+}
+/// `PlayerAdvancements.load`: `DataFixTypes.ADVANCEMENTS.wrapCodec(..., 1343)` on an advancements
+/// file (`players/advancements/<uuid>.json`) as it is read; see [`upgrade_player_json`].
+pub fn upgrade_advancements_json(text: &str) -> Option<String> {
+    upgrade_player_json(text, Ty::Advancements)
 }
 
 /// Everything vanilla upgrades as it reads a world, done at once: every chunk,
@@ -1593,6 +1641,65 @@ pub fn upgrade_world_with(base: &Path, progress: &UpgradeProgress) -> io::Result
     Ok(version)
 }
 
+/// Whether a non-region file of the world (a player, saved-data, advancement
+/// or statistics file) is still below the current DataVersion, at the
+/// version [`upgrade_world_data_with`] reads a missing `DataVersion` with
+/// (player `-1`, the others 1343). Region records are not scanned: they are
+/// upgraded as they are read, so a current level.dat with old chunks needs
+/// no eager pass. This is the pending conversions a level.dat stamped at
+/// the current version before they ran leaves behind (`OptimizeWorldScreen`
+/// stamps in `create`, before its upgrader, which converts region files
+/// only; vanilla then fixes each of these files as it reads it, whatever
+/// level.dat says). Unreadable files do not count, so a current world that
+/// opens today keeps opening.
+pub fn data_files_need_upgrade(base: &Path) -> bool {
+    for file in files_with_suffix(&base.join("players/data"), ".dat") {
+        if let Ok(Some(tag)) = read_dat(&file)
+            && data_version(&tag, -1) < CURRENT
+        {
+            return true;
+        }
+    }
+    for folder in ["players/advancements", "players/stats"] {
+        for file in files_with_suffix(&base.join(folder), ".json") {
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let units: Vec<u16> = text.encode_utf16().collect();
+            if let Some(parsed) = json::parse_lenient(&units)
+                && data_version(&json_to_tag(&parsed), 1343) < CURRENT
+            {
+                return true;
+            }
+        }
+    }
+    let mut data_folders = vec![base.join("data")];
+    for namespace in subdirectories(&base.join("dimensions")) {
+        for dimension in subdirectories(&namespace) {
+            data_folders.push(dimension.join("data"));
+        }
+    }
+    for data in &data_folders {
+        let Ok(files) = saved_data_files(data) else {
+            continue;
+        };
+        for file in files {
+            let relative = file
+                .strip_prefix(data)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if super::saved_data_type(&relative).is_some()
+                && let Ok(Some(tag)) = read_saved_dat(&file)
+                && data_version(&tag, 1343) < CURRENT
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
@@ -1600,6 +1707,24 @@ mod upgrade_tests {
     fn level_version(base: &Path) -> i32 {
         let root = read_dat(&base.join("level.dat")).unwrap().unwrap();
         data_version(root.get("Data").unwrap(), -1)
+    }
+
+    #[test]
+    fn data_version_reads_any_numeric_tag() {
+        // `getIntOr`: every numeric tag through `intValue`, the default
+        // only for a missing or non-numeric one.
+        let version = |tag: Tag| data_version(&Tag::compound([("DataVersion", tag)]), -1);
+        assert_eq!(version(Tag::Byte(7)), 7);
+        assert_eq!(version(Tag::Short(300)), 300);
+        assert_eq!(version(Tag::Int(4899)), 4899);
+        assert_eq!(version(Tag::Long(8_589_934_692)), 100);
+        assert_eq!(version(Tag::Float(4752.9f32.to_bits())), 4752);
+        assert_eq!(version(Tag::Double((-1.5f64).to_bits())), -2);
+        assert_eq!(version(string("4899")), -1);
+        assert_eq!(
+            data_version(&Tag::compound(Vec::<(&str, Tag)>::new()), 1343),
+            1343
+        );
     }
 
     #[test]

@@ -16,11 +16,13 @@ use horizon_client::{
     text::Text,
 };
 use horizon_client_core::who::EventSource;
-use horizon_world::level::sculk::{CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS};
 use horizon_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
     random::RandomSource,
+};
+use horizon_world::level::sculk::{
+    CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS,
 };
 use horizon_world::registry::BlockStateId;
 use mod_api::client::particles::PositionSource;
@@ -116,7 +118,8 @@ pub(super) struct PlayerEvents {
 
 #[derive(Default)]
 pub(super) struct SculkState {
-    /// The player's warning level toward a warden.
+    /// The warning level toward a warden of the player in place: the game's
+    /// own, or a served player's own (`Guest::warden`) for their turn.
     pub tracker: WardenSpawnTracker,
     tables: Tables,
     /// The sculk block entities in the order they were added.
@@ -134,6 +137,8 @@ pub(super) struct SculkState {
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
     /// How many health-taking hits were already posted for each mob.
     damaged: FxHashMap<u32, u64>,
+    /// Mobs teleported since this scan's snapshot: their sample is stale.
+    teleported: FxHashSet<u32>,
     /// Set while the mobs' events are posted (`tick_mob_sculk_events`).
     mob_slots: Option<MobSlots>,
     last_health: Option<f32>,
@@ -143,10 +148,47 @@ pub(super) struct SculkState {
     pub actor: Option<Who>,
     ticks: u32,
     pub tracker_loaded: bool,
+    /// Who sets off the shrieker `try_shriek` is trying, whose tracker
+    /// `try_to_warn` warns with (`try_shriek_by`).
+    shrieker: ShriekPlayer,
+    /// The vibration the sensor `activate_sensor` activates for, as it was
+    /// heard (`activate_sensor_by`): its relayed events keep that source.
+    heard: Option<Info>,
+    /// The served player who threw the projectile whose landing
+    /// `projectile_landed_event` posts, by UUID (`projectile_landed_by`).
+    thrower: Option<[i32; 4]>,
     /// The wardens' and allays' slots in the mob list, and the list they were
     /// read from: see `listener_slots`.
     listeners: Vec<u32>,
     listeners_of: Option<ListStamp>,
+    /// Whether `steps`, `damaged`, `mounts` and `vehicle_steps` were primed
+    /// for the current stretch with a listener present (see
+    /// `sculk_prime_entity_trackers`). An idle tick drops them all, so the
+    /// first active tick primes instead of replaying what happened while
+    /// nothing could hear it.
+    trackers_primed: bool,
+}
+
+/// The player who set a shrieker off, as far as their warden spawn tracker
+/// goes (`SculkShriekerBlockEntity.tryShriek`'s `player`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShriekPlayer {
+    /// The player in place: a served player in their turn, else the game's own.
+    #[default]
+    InPlace,
+    /// A served player outside their turn, by connection.
+    Guest(u32),
+    /// A player whose tracker is out of reach: one who left since, or the
+    /// player in place on a server, which has none of its own.
+    Gone,
+}
+
+/// Where a warned player's tracker is kept while `try_to_warn` reads it.
+#[derive(Clone, Copy)]
+enum Kept {
+    InPlace,
+    Guest(usize),
+    Gone,
 }
 
 /// How far from a warden's or an allay's feet an event may be heard: their
@@ -227,6 +269,11 @@ impl SculkState {
         std::mem::swap(&mut self.index, &mut other.index);
         std::mem::swap(&mut self.known, &mut other.known);
         std::mem::swap(&mut self.vehicle_steps, &mut other.vehicle_steps);
+        // `steps`/`damaged`/`mounts` stay with this state across levels, so
+        // neither level's priming may be trusted after a swap: the next
+        // active tick in either primes from its own entities.
+        self.trackers_primed = false;
+        other.trackers_primed = false;
     }
 }
 /// An insertion-ordered set of block positions (`Level.blockEntityTickers`
@@ -435,12 +482,14 @@ impl Game<'_> {
             .then(|| self.sculk.tracker.to_nbt())
     }
     /// Write the tracker into the player data being saved. With a LAN owner,
-    /// `store_owner` rewrites that from the owner's guest, so it puts the
-    /// tracker there as well (`playerdata::with_warden`).
+    /// `store_owner` rewrites that from the owner's guest, whose own tracker
+    /// (`Guest::warden`) `playerdata::store` writes.
     pub(super) fn save_warden_tracker(&mut self) {
         // Vanilla always stores it: read the saved one before writing.
         self.load_warden_tracker();
-        let tag = self.sculk.tracker.to_nbt();
+        let Some(tag) = self.warden_tracker_tag() else {
+            return;
+        };
         let extra = self
             .level
             .player_extra
@@ -740,6 +789,16 @@ impl Game<'_> {
         }
     }
 
+    /// `Entity.teleport` moves a mob without `Entity.move`: no distance is
+    /// walked, so its next step counts from where it landed (#15158,
+    /// mob_command_damage_vibration: a `/tp` posted a STEP).
+    pub(in crate::game) fn sculk_mob_teleported(&mut self, id: u32, at: Vec3) {
+        if let Some(steps) = self.sculk.steps.get_mut(&Who::Mob(id)) {
+            steps.last = [at.x, at.y, at.z];
+        }
+        self.sculk.teleported.insert(id);
+    }
+
     /// `GameEvent.Context.of(entity, state)` for a non-living entity.
     pub(in crate::game) fn entity_event_context(
         &self,
@@ -945,12 +1004,16 @@ impl Game<'_> {
         ctx
     }
     /// The saved UUID of a vibration's mob through the save layer's
-    /// `save_who_uuid`. `Who::Player` stays `None`: on a server it can be the
-    /// acting guest as well as the host, so it names no single entity here.
+    /// `save_who_uuid`, and a served player's own in their turn, which tells
+    /// the shrieker whose tracker to warn (`shriek_player`). The game's own
+    /// player stays `None`.
     fn vibration_uuid(&self, who: Option<Who>) -> Option<[i32; 4]> {
         match who {
             Some(who @ Who::Mob(_)) => self.save_who_uuid(who),
-            _ => None,
+            Some(Who::Player) => self
+                .lan_acting_uuid
+                .map(horizon_client::lan::playerdata::uuid_ints),
+            None => None,
         }
     }
     /// The mob at `index` hears a game event, if it is a warden or an allay.
@@ -1207,9 +1270,10 @@ impl Game<'_> {
 
     // ---- ticking ----
 
-    /// The entity phase of a tick for sculk: the player's warden spawn
-    /// tracker (`ServerPlayer.tick`), and the events of entities standing on
-    /// and moving over blocks.
+    /// The entity phase of a tick for sculk: the game's own player's warden
+    /// spawn tracker (`ServerPlayer.tick`; served players tick theirs in
+    /// `tick_guests`), and the events of entities standing on and moving over
+    /// blocks.
     pub(super) fn tick_sculk_entities(&mut self) {
         self.sculk.ticks = self.sculk.ticks.wrapping_add(1);
         // Its steps as spans for `horizon-report` (nothing is read while spans are off).
@@ -1220,10 +1284,227 @@ impl Game<'_> {
         self.sculk.tracker.tick();
         self.tick_darkness_blend();
         laps.lap("sculk_wardens");
+        // Idle fast path (#14221): with no sculk block listener loaded, no
+        // warden or allay to hear a vibration and no mod subscribed to
+        // game events, the step/entity-event passes over every mob can
+        // only track counters nobody observes. The tracker and darkness
+        // above still tick (they are the player's own state, and a saved
+        // warning must decay on schedule). Becoming active again primes
+        // the trackers from the entities' own movement counters, so
+        // nothing from the idle stretch replays.
+        if self.sculk_no_listeners() {
+            self.sculk_idle_entity_tick();
+            laps.lap("sculk_step_on");
+            laps.lap("sculk_entity_events");
+            return;
+        }
+        // Fallback for a listener that appeared during the entity tick
+        // itself (after the start-of-tick priming in `tick_world`): the
+        // baselines are post-move, so that one tick's steps/hits for
+        // already-ticked entities are folded into the baseline instead
+        // of replayed afterwards. Everything from the next tick on is
+        // tracked normally; a listener present at tick start is primed
+        // pre-move (see `sculk_prime_if_listening`) and loses nothing.
+        if !self.sculk.trackers_primed {
+            self.sculk_prime_entity_trackers();
+            self.sculk.trackers_primed = true;
+        }
         self.sculk_step_on();
         laps.lap("sculk_step_on");
         self.tick_entity_events();
         laps.lap("sculk_entity_events");
+    }
+    /// Prime the entity trackers at tick start when a listener is present
+    /// (called from `tick_world` before any entity moves): baselines taken
+    /// here are start-of-tick state, so the end-of-tick scan still sees —
+    /// and posts — this tick's genuine steps, landings, splashes, mounts
+    /// and hits. Priming only in `tick_sculk_entities` (after movement)
+    /// would baseline those away on the very tick a sensor/warden/allay
+    /// first appears between ticks. A remote copy keeps its tracking, as
+    /// its events are not posted from here.
+    pub(super) fn sculk_prime_if_listening(&mut self) {
+        if self.remote.is_none()
+            && !self.sculk.trackers_primed
+            && !self.sculk_no_listeners()
+        {
+            self.sculk_prime_entity_trackers();
+            self.sculk.trackers_primed = true;
+        }
+    }
+    /// Whether nothing in this level can hear a game event this tick: no
+    /// sculk sensor, shrieker or catalyst in the index, no warden or allay
+    /// among the mobs, and no mod subscribed to `VanillaGameEvent` (which
+    /// hears every event before the vanilla listeners). A remote copy
+    /// keeps its tracking, as its events are not posted from here.
+    fn sculk_no_listeners(&mut self) -> bool {
+        if self.remote.is_some()
+            || !self.sculk.index.set.is_empty()
+            || mod_api::__private::listened(mod_api::HookId::VanillaGameEvent)
+        {
+            return false;
+        }
+        !self
+            .mobs
+            .iter()
+            .any(|m| matches!(m.species(), Species::Warden | Species::Allay))
+    }
+    /// The idle tick: redstone ore still lights under whoever stands on it
+    /// (vanilla `stepOn` needs no listener), the player's health baseline
+    /// follows, and every tracker is dropped so the maps cannot grow unbounded
+    /// and nothing stale (steps crossed, hits taken, mounts changed) replays
+    /// when a listener arrives.
+    fn sculk_idle_entity_tick(&mut self) {
+        let player = self.player.as_ref().map(|p| {
+            (
+                [p.position.x, p.position.y, p.position.z],
+                p.ground.on_ground,
+                p.health.health(),
+            )
+        });
+        if let Some((at, on_ground, health)) = player {
+            if on_ground && !self.spectator() {
+                let crouch = self.keys.held(Action::Sneak);
+                self.step_on_redstone_ore(at, crouch, true);
+            }
+            self.sculk.last_health = Some(health);
+        }
+        self.sculk.steps.clear();
+        self.sculk.damaged.clear();
+        self.sculk.mounts.clear();
+        self.sculk.vehicle_steps.clear();
+        self.sculk.falling_items.clear();
+        self.sculk.trackers_primed = false;
+        let ticking = self.entity_ticking_area();
+        for i in 0..self.mobs.len() {
+            let (id, at, on_ground, alive) = {
+                let m = &self.mobs[i];
+                (
+                    m.id,
+                    [m.position.x, m.position.y, m.position.z],
+                    m.on_ground,
+                    m.alive(),
+                )
+            };
+            if alive
+                && on_ground
+                && (ticking(at[0].floor() as i32, at[2].floor() as i32)
+                    || self.creatures.ticked.contains(&id))
+            {
+                self.step_on_redstone_ore(at, false, false);
+            }
+        }
+        for i in 0..self.dropped.len() {
+            let (at, on_ground) = {
+                let d = &self.dropped[i];
+                (
+                    [d.position.x, d.position.y, d.position.z],
+                    d.on_ground,
+                )
+            };
+            if on_ground && ticking(at[0].floor() as i32, at[2].floor() as i32) {
+                self.step_on_redstone_ore(at, false, false);
+            }
+        }
+    }
+    /// Prime the trackers for the first tick with a listener, from the
+    /// counters the entities keep themselves: a mob's and the player's
+    /// `moveDist`/`nextStep` (already advanced by their own movement
+    /// emission while idle), the hits each mob already took, and the
+    /// rides already in place. Vehicles keep no counters of their own,
+    /// and `vehicle_steps` swaps with the level (`swap_level` forces a
+    /// re-prime on every swap), so existing vehicle entries and
+    /// `falling_items` are kept and only missing vehicles start where
+    /// they stand — clearing them here would reset every cart and boat
+    /// to zero travel on multi-level servers each time levels alternate.
+    /// (After an idle stretch both are already empty: the idle tick
+    /// clears them.) Nothing is posted.
+    fn sculk_prime_entity_trackers(&mut self) {
+        self.sculk.steps.clear();
+        self.sculk.damaged.clear();
+        self.sculk.mounts.clear();
+        let player = self.player.as_ref().map(|p| {
+            (
+                [p.position.x, p.position.y, p.position.z],
+                p.ground.on_ground,
+                p.health.health(),
+                p.steps.movement,
+                p.steps.next_step,
+            )
+        });
+        if let Some((at, on_ground, health, move_dist, next_step)) = player {
+            let in_water = self.in_water_at(at);
+            self.sculk.last_health = Some(health);
+            self.sculk.steps.insert(
+                Who::Player,
+                Steps {
+                    move_dist,
+                    next_step,
+                    last: at,
+                    on_ground,
+                    in_water,
+                },
+            );
+            if let Some(vehicle) = self.riding
+                && let Some(at) = self.vehicle_position(vehicle)
+            {
+                self.sculk.mounts.insert(Who::Player, (vehicle, at));
+            }
+        }
+        for i in 0..self.mobs.len() {
+            let (id, at, on_ground, in_water, move_dist, next_step, damaged, mount, alive) = {
+                let m = &self.mobs[i];
+                (
+                    m.id,
+                    [m.position.x, m.position.y, m.position.z],
+                    m.on_ground,
+                    m.fluids.in_water,
+                    m.ai.steps.move_dist,
+                    m.ai.steps.next_step,
+                    m.combat.damage_count(),
+                    m.extra.mount,
+                    m.alive(),
+                )
+            };
+            if !alive {
+                continue;
+            }
+            self.sculk.steps.insert(
+                Who::Mob(id),
+                Steps {
+                    move_dist,
+                    next_step,
+                    last: at,
+                    on_ground,
+                    in_water,
+                },
+            );
+            self.sculk.damaged.insert(id, damaged);
+            if let Some(vehicle) = mount
+                && let Some(at) = self.vehicle_position(vehicle)
+            {
+                self.sculk.mounts.insert(Who::Mob(id), (vehicle, at));
+            }
+        }
+        for i in 0..self.carts.len() {
+            let c = &self.carts[i];
+            self.sculk.vehicle_steps.entry(c.id).or_insert(Steps {
+                move_dist: 0.0,
+                next_step: 1.0,
+                last: [c.position.x, c.position.y, c.position.z],
+                on_ground: c.on_ground,
+                in_water: c.in_water,
+            });
+        }
+        for i in 0..self.boats.len() {
+            let b = &self.boats[i];
+            self.sculk.vehicle_steps.entry(b.id).or_insert(Steps {
+                move_dist: 0.0,
+                next_step: 1.0,
+                last: [b.position.x, b.position.y, b.position.z],
+                on_ground: b.on_ground,
+                in_water: b.in_liquid(),
+            });
+        }
     }
     /// The block entity phase for sculk: vibration tickers and catalysts, in
     /// the order the block entities were added (`Level.tickBlockEntities`).
@@ -1374,22 +1655,19 @@ impl Game<'_> {
                         e.last_frequency = frequency;
                     }
                     let power = sculk::redstone_strength(distance, radius);
-                    self.activate_sensor(key, info.source, info.owner, power, frequency)?;
+                    self.activate_sensor_by(key, info, power, frequency)?;
                 }
             }
             SculkKind::Shrieker => {
-                // `tryGetPlayer(context.sourceEntity())`: a projectile counts
-                // for its owner only when that is a player
-                // (`Projectile.getOwner() instanceof ServerPlayer`), any other
-                // source for the player that steers it.
-                let by_player = match info.owner {
-                    Some(owner) => owner == Who::Player,
-                    None => {
-                        let source = info.source.and_then(EventSource::actor);
-                        source == Some(Who::Player) || self.rides_player(source)
-                    }
+                // tryGetPlayer: the projectile's owner, else the source.
+                let player = match info.owner {
+                    Some(owner) => self.shriek_player(owner, info.owner_uuid),
+                    None => info
+                        .source
+                        .and_then(EventSource::actor)
+                        .and_then(|source| self.shriek_player(source, info.source_uuid)),
                 };
-                self.try_shriek(key, by_player)?;
+                self.try_shriek_by(key, player)?;
             }
             SculkKind::Catalyst => {}
         }
@@ -1402,6 +1680,33 @@ impl Game<'_> {
     /// a pig without a carrot on a stick.
     fn rides_player(&self, who: Option<Who>) -> bool {
         matches!(who, Some(Who::Mob(id)) if self.mobs.iter().any(|m| m.id == id && equine::controlled(m)))
+    }
+    /// `SculkShriekerBlockEntity.tryGetPlayer(entity)`: the player `who` is,
+    /// or rides, by whose tracker the shriek warns. A served player's events
+    /// keep their UUID (`vibration_uuid`); a ridden mob's rider is the player
+    /// in place or the served player on it.
+    fn shriek_player(&self, who: Who, uuid: Option<[i32; 4]>) -> Option<ShriekPlayer> {
+        let guests = self
+            .lan
+            .as_ref()
+            .map_or(&[][..], |host| host.hub.guests.as_slice());
+        match who {
+            Who::Player => Some(match uuid.map(horizon_client::lan::playerdata::ints_uuid) {
+                Some(uuid) if self.lan_acting_uuid != Some(uuid) => guests
+                    .iter()
+                    .find(|g| g.uuid == uuid)
+                    .map_or(ShriekPlayer::Gone, |g| ShriekPlayer::Guest(g.conn)),
+                _ => ShriekPlayer::InPlace,
+            }),
+            Who::Mob(id) if self.rides_player(Some(who)) => Some(
+                guests
+                    .iter()
+                    .find(|g| g.vehicle == Some(id))
+                    .filter(|_| self.riding != Some(id))
+                    .map_or(ShriekPlayer::InPlace, |g| ShriekPlayer::Guest(g.conn)),
+            ),
+            Who::Mob(_) => None,
+        }
     }
     /// `SculkSensorBlock.activate`.
     ///
@@ -1425,7 +1730,9 @@ impl Game<'_> {
         };
         let mut active_ticks = None;
         self.native_sculk_pulse_length("sensor_active", default, &mut active_ticks);
-        self.with_level(|b, level, ticks| b.sculk_sensor_activate(level, ticks, pos, power, active_ticks));
+        self.with_level(|b, level, ticks| {
+            b.sculk_sensor_activate(level, ticks, pos, power, active_ticks)
+        });
         self.process_level_events()?;
         // tryResonateVibration.
         if (1..=15).contains(&frequency) {
@@ -1434,7 +1741,7 @@ impl Game<'_> {
                 let relative = (key.0 + n[0], key.1 + n[1], key.2 + n[2]);
                 let state = self.world.block(relative.0, relative.1, relative.2);
                 if self.state_is(&self.sculk.tables.resonator, state) {
-                    let ctx = self.event_source_context(source, Some(state));
+                    let ctx = self.relay_context(source, Some(state));
                     let ctx = self.with_projectile_owner(ctx, owner);
                     self.post_game_event(
                         sculk::RESONANCE[frequency as usize - 1],
@@ -1450,11 +1757,46 @@ impl Game<'_> {
                 }
             }
         }
-        let ctx = self.event_source_context(source, None);
+        let ctx = self.relay_context(source, None);
         let ctx = self.with_projectile_owner(ctx, owner);
         self.post_game_event(sculk::TENDRILS_CLICKING, center(key), ctx);
         self.with_level(|b, level, ticks| b.sculk_sensor_click(level, ticks, pos));
         self.process_level_events()
+    }
+    /// `activate(sourceEntity, ...)` for a vibration the sensor heard:
+    /// [`Self::activate_sensor`], whose relayed events keep the source as
+    /// `heard` names it (`relay_context`): a served player's UUID after their
+    /// turn, a projectile's owner.
+    fn activate_sensor_by(
+        &mut self,
+        key: (i32, i32, i32),
+        heard: Info,
+        power: i32,
+        frequency: i32,
+    ) -> Result<()> {
+        let outer = self.sculk.heard.replace(heard);
+        let activated = self.activate_sensor(key, heard.source, heard.owner, power, frequency);
+        self.sculk.heard = outer;
+        activated
+    }
+    /// The context of an event a sensor relays from `source`
+    /// (`GameEvent.Context.of(sourceEntity, state)`), still naming the source
+    /// the vibration was heard from when `activate_sensor_by` activates for it
+    /// (`sculk::relayed_context`).
+    fn relay_context(
+        &mut self,
+        source: Option<EventSource>,
+        state: Option<BlockStateId>,
+    ) -> Context {
+        let ctx = self.event_source_context(source, state);
+        match self.sculk.heard.filter(|heard| heard.source == source) {
+            Some(heard) => {
+                let owner_is_player =
+                    heard.owner == Some(Who::Player) || self.rides_player(heard.owner);
+                sculk::relayed_context(ctx, &heard, owner_is_player)
+            }
+            None => ctx,
+        }
     }
     /// `SculkSensorBlock.stepOn` and `SculkShriekerBlock.stepOn`: standing on
     /// them is heard (or seen) every tick. `Entity.applyEffectsFromBlocks`
@@ -1577,20 +1919,15 @@ impl Game<'_> {
                 }
                 KIND_SHRIEKER => match (who, thrower) {
                     // SculkShriekerBlockEntity.tryGetPlayer: the player, the
-                    // player riding a mob, or the player who threw an item.
+                    // player riding a mob, or the player who threw an item,
+                    // warning with that player's own tracker.
                     (Some(who), _) => {
-                        if who == Who::Player || self.rides_player(Some(who)) {
-                            let _ = self.try_shriek(key, true);
-                        }
+                        let player = self.shriek_player(who, None);
+                        let _ = self.try_shriek_by(key, player);
                     }
                     (None, Some(uuid)) => {
-                        let mut found = false;
-                        self.for_each_player(|g| {
-                            if !found && g.acting_uuid() == uuid {
-                                found = true;
-                                let _ = g.try_shriek(key, true);
-                            }
-                        });
+                        let player = self.shriek_player(Who::Player, Some(uuid));
+                        let _ = self.try_shriek_by(key, player);
                     }
                     (None, None) => {}
                 },
@@ -1610,6 +1947,14 @@ impl Game<'_> {
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::SPAWN_WARDENS)
     }
+    /// `tryShriek(level, player)`: [`Self::try_shriek`], warning with the
+    /// tracker of `player` (none: not a player, and nothing happens).
+    fn try_shriek_by(&mut self, key: (i32, i32, i32), player: Option<ShriekPlayer>) -> Result<()> {
+        self.sculk.shrieker = player.unwrap_or_default();
+        let shrieked = self.try_shriek(key, player.is_some());
+        self.sculk.shrieker = ShriekPlayer::InPlace;
+        shrieked
+    }
     /// `SculkShriekerBlockEntity.tryShriek`.
     fn try_shriek(&mut self, key: (i32, i32, i32), by_player: bool) -> Result<()> {
         if !by_player {
@@ -1627,7 +1972,60 @@ impl Game<'_> {
         }
         Ok(())
     }
-    /// `WardenSpawnTracker.tryWarn` for the one player.
+    /// The level's players a shriek may warn (`level.getPlayers`), each with
+    /// the tracker of their own and where it is kept: the player in place,
+    /// the served players resting in this level, and the trigger wherever
+    /// they are (a new tracker for one out of reach).
+    fn warned_players(&self, trigger: ShriekPlayer) -> (Vec<sculk::WarnedPlayer>, Vec<Kept>) {
+        let mut players = Vec::new();
+        let mut kept = Vec::new();
+        if let Some(p) = self.player.as_ref()
+            && (!self.lan_acting_fake || trigger == ShriekPlayer::InPlace)
+        {
+            players.push(sculk::WarnedPlayer {
+                position: [p.position.x, p.position.y, p.position.z],
+                spectator: self.spectator(),
+                alive: !p.health.dead_or_dying(),
+                trigger: trigger == ShriekPlayer::InPlace,
+                tracker: self.sculk.tracker,
+            });
+            kept.push(Kept::InPlace);
+        }
+        if let Some(host) = self.lan.as_ref() {
+            for (i, g) in host.hub.guests.iter().enumerate() {
+                // A record whose turn is running holds another player's tracker.
+                if self.lan_guest_swaps.contains(&g.conn) {
+                    continue;
+                }
+                let triggered = trigger == ShriekPlayer::Guest(g.conn);
+                if triggered || (g.participates_in_player_simulation() && host.hub.here(g)) {
+                    players.push(sculk::WarnedPlayer {
+                        position: g.position,
+                        spectator: g.spectator(),
+                        alive: !g.dead && g.health > 0.0,
+                        trigger: triggered,
+                        tracker: g.warden,
+                    });
+                    kept.push(Kept::Guest(i));
+                }
+            }
+        }
+        if !players.iter().any(|p| p.trigger) {
+            players.push(sculk::WarnedPlayer {
+                position: [0.0; 3],
+                spectator: false,
+                alive: false,
+                trigger: true,
+                tracker: WardenSpawnTracker::default(),
+            });
+            kept.push(Kept::Gone);
+        }
+        (players, kept)
+    }
+    /// `WardenSpawnTracker.tryWarn(level, pos, player)`: the players near the
+    /// shrieker and the one who set it off (`sculk.shrieker`) share the highest
+    /// of their own trackers, raised once (`sculk::try_warn_nearby`); the
+    /// others keep theirs.
     fn try_to_warn(&mut self, key: (i32, i32, i32)) -> bool {
         let c = center(key);
         let warden_nearby = self.mobs.iter().any(|m| {
@@ -1637,10 +2035,32 @@ impl Game<'_> {
                 && (m.position.y + f64::from(m.height()) / 2.0 - c[1]).abs() < 24.0
                 && (m.position.z - c[2]).abs() < 24.0
         });
-        // The only player is the one who set it off.
-        let mut trackers = [self.sculk.tracker];
-        let level = WardenSpawnTracker::try_warn(&mut trackers, warden_nearby);
-        self.sculk.tracker = trackers[0];
+        let trigger = match self.sculk.shrieker {
+            // The acting guest's tracker is the one in place, not in their record.
+            ShriekPlayer::Guest(conn) if self.lan_acting == Some(conn) => ShriekPlayer::InPlace,
+            // A server has no player of its own.
+            ShriekPlayer::InPlace if self.player.is_none() => ShriekPlayer::Gone,
+            other => other,
+        };
+        let (mut players, kept) = self.warned_players(trigger);
+        let level = sculk::try_warn_nearby(c, &mut players, warden_nearby);
+        if level.is_some() {
+            for (player, place) in players.iter().zip(kept) {
+                match place {
+                    Kept::InPlace => self.sculk.tracker = player.tracker,
+                    Kept::Guest(i) => {
+                        if let Some(tracker) = self
+                            .lan
+                            .as_mut()
+                            .and_then(|host| host.hub.guests.warden_mut(i))
+                        {
+                            *tracker = player.tracker;
+                        }
+                    }
+                    Kept::Gone => {}
+                }
+            }
+        }
         match level {
             Some(level) => {
                 if let Some(e) = self.sculk_entity(key) {
@@ -1675,7 +2095,8 @@ impl Game<'_> {
         if !self.try_summon_warden(key, warning) {
             self.warden_reply_sound(key, warning);
         }
-        self.apply_darkness(center(key), 40.0);
+        // `SculkShriekerBlockEntity.shriek`: the source is null.
+        self.apply_darkness(center(key), 40.0, None);
     }
     /// A `shrieker_respond` block event.
     pub(super) fn shrieker_block_event(&mut self, pos: BlockPos, state: BlockStateId) {
@@ -1853,9 +2274,17 @@ impl Game<'_> {
         0.0
     }
 
-    /// `Warden.applyDarknessAround` / `MobEffectUtil.addEffectToPlayersAround`.
-    pub(super) fn apply_darkness(&mut self, at: [f64; 3], radius: f64) {
-        self.for_each_player(|g| g.darkness_on_player(at, radius));
+    /// `Warden.applyDarknessAround` / `MobEffectUtil.addEffectToPlayersAround`:
+    /// a player allied to `source` (the warden; none for a shrieker) is spared.
+    pub(super) fn apply_darkness(&mut self, at: [f64; 3], radius: f64, source: Option<u32>) {
+        self.for_each_player(|g| {
+            let allied = source.is_some_and(|id| {
+                horizon_client::scoreboard::teams_allied(g.mob_team(id), g.player_team())
+            });
+            if !allied {
+                g.darkness_on_player(at, radius);
+            }
+        });
     }
     fn darkness_on_player(&mut self, at: [f64; 3], radius: f64) {
         if self.creative || self.spectator() {
@@ -2180,7 +2609,11 @@ impl Game<'_> {
         owner: Option<Who>,
         at: [f64; 3],
     ) {
-        self.projectile_source_event("minecraft:projectile_land", id, owner, at);
+        let player = owner == Some(Who::Player) || self.rides_player(owner);
+        // Taken, so an event posted while this one is heard doesn't name them.
+        let thrower = self.sculk.thrower.take();
+        let ctx = sculk::projectile_land_context(id, owner, thrower, player);
+        self.post_game_event("minecraft:projectile_land", at, ctx);
     }
     /// An event of the projectile `id` itself (`Context.of(this)`): the
     /// projectile is its source and the shooter its owner, also once the
@@ -2245,6 +2678,26 @@ impl Game<'_> {
             Who::Player => true,
         });
         BlastEventSource::projectile(id, owner, guest)
+    }
+    /// [`Self::projectile_landed_event`] for a projectile the served player
+    /// `guest` threw, named by their UUID (`VibrationInfo.projectileOwnerUuid`):
+    /// a trident lands outside their turn, and a projectile that hits another
+    /// player lands in that player's turn, where `Who::Player` is someone
+    /// else. A shrieker a sensor's click sets off from it then warns by the
+    /// thrower's own tracker.
+    pub(in crate::game) fn projectile_landed_by(
+        &mut self,
+        id: u32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        at: [f64; 3],
+    ) {
+        let thrower = guest
+            .and_then(|conn| self.lan.as_ref()?.hub.guest(conn))
+            .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid));
+        let outer = std::mem::replace(&mut self.sculk.thrower, thrower);
+        self.projectile_landed_event(id, owner, at);
+        self.sculk.thrower = outer;
     }
     /// A projectile's own event (`gameEvent(event)`, `Context.of(this, state)`):
     /// its owner as the projectile's owner, `state` the affected state. A
@@ -2518,7 +2971,7 @@ impl Game<'_> {
         }))
     }
 
-    pub(super) fn tick_mob_sculk_events(&mut self) {
+    pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
         let snapshot: Vec<(
             u32,
             [f64; 3],
@@ -2563,6 +3016,7 @@ impl Game<'_> {
             listeners,
             next_entity: self.next_entity,
         });
+        self.sculk.teleported.clear();
         // Steps, landings, splashes, flaps and stepping on redstone ore come
         // from the mob's own tick (Entity.move, LivingEntity.aiStep's
         // applyEffectsFromBlocks), which ServerLevel.tick runs only in
@@ -2571,7 +3025,20 @@ impl Game<'_> {
         // mobs tick). Damage and mounting are raised by `hurt` and
         // `startRiding`, ticking or not.
         let ticking = self.entity_ticking_area();
-        for (id, at, on_ground, in_water, species, damaged, vehicle, age, resting) in snapshot {
+        for (id, mut at, mut on_ground, mut in_water, species, mut damaged, mut vehicle, age, resting) in
+            snapshot
+        {
+            // A mob a hook moved after the snapshot ticks from where it is
+            // now: `last` was reset there, so no step is walked. Its mount
+            // (a `/tp` dismounts) and damage count are likewise the live ones.
+            if self.sculk.teleported.contains(&id)
+                && let Some(m) = self.mobs.iter().find(|m| m.id == id)
+            {
+                at = [m.position.x, m.position.y, m.position.z];
+                (on_ground, in_water) = (m.on_ground, m.fluids.in_water);
+                vehicle = m.extra.mount;
+                damaged = m.combat.damage_count();
+            }
             let ticked = self.creatures.ticked.contains(&id)
                 || ticking(at[0].floor() as i32, at[2].floor() as i32);
             if on_ground && ticked {
@@ -3151,6 +3618,49 @@ mod tests {
         });
     }
 
+    /// `MobEffectUtil.addEffectToPlayersAround` spares a player allied to the
+    /// source: a warden's darkness does not land on its own team, while a
+    /// shrieker's sourceless darkness (source null) lands on everyone.
+    #[test]
+    #[ignore = "daily"]
+    fn a_warden_spares_its_allies_the_darkness() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::motion::PlayerMotion;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            let warden_kind = game
+                .res
+                .mob_types()
+                .get("minecraft:warden")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(77, warden_kind, Vec3::new(0.5, 64.0, 0.5), 0.0));
+            let words = [0, 0, 0, 77];
+            game.persist.uuids.insert(77, words);
+            game.score.board.add_team("red");
+            let player_name = game.acting_player_name().to_owned();
+            assert!(game.score.board.add_to_team(&player_name, "red"));
+            assert!(game
+                .score
+                .board
+                .add_to_team(&crate::save::uuid_text(words), "red"));
+            let at = [0.5, 64.0, 0.5];
+            game.apply_darkness(at, 20.0, Some(77));
+            assert!(
+                game.potions.effects.get("darkness").is_none(),
+                "a player on the warden's team is spared"
+            );
+            game.apply_darkness(at, 20.0, None);
+            assert!(
+                game.potions.effects.get("darkness").is_some(),
+                "a sourceless shrieker darkness still lands"
+            );
+        });
+    }
+
     /// `ServerExplosion.explode` posts `explode` from the wind charge, with its
     /// shooter as the projectile's owner; the sensor that hears it relays
     /// both (`SculkSensorBlock.activate`), so the shrieker beside it answers
@@ -3281,6 +3791,90 @@ mod tests {
         });
     }
 
+    /// Multi-level servers swap sculk state between levels every tick
+    /// (`swap_level` unprimes both), so priming must not reset vehicle
+    /// steps: a cart rolling on rails keeps accumulating travel across
+    /// swaps and its steps still reach the sensor.
+    #[test]
+    #[ignore = "daily"]
+    fn a_minecart_keeps_its_sculk_steps_across_level_swaps() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chunk::Chunk;
+        use horizon_gameplay::minecarts::{CartKind, Minecart};
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.sculk_prepare();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let (stone, rail) = {
+                let registry = &game.pack.assets.registry;
+                (
+                    registry.default_state("minecraft:stone").unwrap(),
+                    registry.default_state("minecraft:rail").unwrap(),
+                )
+            };
+            for x in 0..8 {
+                game.world.set(x, 63, 1, stone).unwrap();
+                game.world.set(x, 64, 1, rail).unwrap();
+            }
+            let sensor = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:sculk_sensor")
+                .unwrap();
+            game.world.set(6, 64, 4, sensor).unwrap();
+            game.sculk_sync_index();
+            let mut cart = Minecart::new(71, CartKind::Rideable, Vec3::new(0.5, 64.0625, 1.5));
+            cart.on_rails = true;
+            game.carts.push(cart);
+            use horizon_client::items::ItemStack;
+            game.spawn_item(
+                ItemStack::new("minecraft:stone", 1),
+                [0.5, 70.0, 0.5],
+                [0.0; 3],
+                0,
+            )
+            .unwrap();
+            let falling_id = game.dropped[0].id;
+            game.sculk.falling_items.insert(falling_id);
+
+            // Another level's sculk state, ticked between this level's
+            // ticks: every swap unprimes, so each tick here re-primes.
+            let mut other = SculkState::default();
+            for tick in 0..10 {
+                game.sculk_prime_if_listening();
+                game.carts
+                    .update(0, |c| c.position = Vec3::new(0.5 + 0.4 * f64::from(tick), 64.0625, 1.5));
+                game.tick_entity_events();
+                game.sculk.swap_level(&mut other);
+                game.sculk_prime_if_listening();
+                game.sculk.swap_level(&mut other);
+            }
+            assert!(
+                game.sculk.falling_items.contains(&falling_id),
+                "priming across swaps keeps falling items (only idle ticks clear them)"
+            );
+            let (info, _) = game
+                .sculk_entity((6, 64, 4))
+                .unwrap()
+                .vibration
+                .selector
+                .current
+                .expect("the sensor heard the rolling cart across level swaps");
+            assert_eq!(info.event, "minecraft:step");
+            assert_eq!(info.source, Some(EventSource::Entity(71)));
+            assert!(
+                game.sculk.vehicle_steps[&71].next_step > 2.0,
+                "travel accumulated across swaps through earned steps: {:?}",
+                game.sculk.vehicle_steps[&71]
+            );
+        });
+    }
+
     /// `AbstractBoat.getMovementEmission` is `EVENTS` too: a boat moving on
     /// water, neither on the ground nor on rails, is heard as `swim`.
     #[test]
@@ -3365,6 +3959,168 @@ mod tests {
                 .unwrap();
             assert_eq!(info.event, "minecraft:step");
             assert_eq!(info.source, Some(Who::Player.into()));
+        });
+    }
+
+    /// #14221: with no sculk listener anywhere, the entity tick drops
+    /// every tracker (nothing grows, nothing replays) while the warden
+    /// tracker still ticks. Placing a sensor and priming at tick start
+    /// baselines the trackers from the entities' own counters before
+    /// anything moves, so the very next step lands exactly where
+    /// vanilla's `moveDist`/`nextStep` put it and is heard, and standing
+    /// on a sensor is heard at once.
+    #[test]
+    #[ignore = "daily"]
+    fn idle_sculk_tick_drops_trackers_and_a_placed_sensor_primes_steps() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            step_on_world(game);
+            game.player.as_mut().unwrap().position = Vec3::new(1.5, 65.0, 1.5);
+            game.player.as_mut().unwrap().ground.on_ground = true;
+            // A stone floor for the pig to walk on (the sensor replaces
+            // one block of it below).
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in 0..9 {
+                game.world.set(x, 64, 2, stone).unwrap();
+            }
+            let pig_kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut pig = Mob::new(1, pig_kind, Vec3::new(5.5, 65.0, 2.5), 0.0);
+            pig.on_ground = true;
+            // The pig's own movement emission advanced its counters while
+            // it walked (as its tick does), just short of a step.
+            pig.ai.steps.move_dist = 0.9;
+            pig.ai.steps.next_step = 1.0;
+            game.mobs.push(pig);
+            // Stale tracker entries from an earlier stretch with a listener.
+            game.sculk.steps.insert(
+                Who::Mob(1),
+                Steps {
+                    move_dist: 41.0,
+                    next_step: 42.0,
+                    last: [0.0, 0.0, 0.0],
+                    on_ground: false,
+                    in_water: false,
+                },
+            );
+            game.sculk.damaged.insert(1, 7);
+            game.sculk.mounts.insert(Who::Mob(1), (99, [0.0, 0.0, 0.0]));
+            game.sculk.falling_items.insert(1234);
+            game.sculk.tracker.cooldown_ticks = 3;
+            assert!(game.sculk.index.set.is_empty());
+
+            for _ in 0..2 {
+                game.tick_sculk_entities();
+            }
+            assert!(game.sculk.steps.is_empty(), "no steps tracked while idle");
+            assert!(game.sculk.damaged.is_empty(), "no hits tracked while idle");
+            assert!(game.sculk.mounts.is_empty(), "no mounts tracked while idle");
+            assert!(
+                game.sculk.falling_items.is_empty(),
+                "no falling items tracked while idle"
+            );
+            assert!(!game.sculk.trackers_primed);
+            assert_eq!(
+                game.sculk.tracker.cooldown_ticks, 1,
+                "the warden tracker itself still ticks down while idle"
+            );
+
+            let registry = game.pack.assets.registry;
+            let sensor = registry.default_state("minecraft:sculk_sensor").unwrap();
+            game.world.set(1, 64, 1, sensor).unwrap();
+            game.world.set(2, 64, 2, sensor).unwrap();
+            game.sculk_sync_index();
+            // Tick start, as `tick_world` does it before anything moves:
+            // baselines are start-of-tick state, so this tick's movement
+            // is still posted by the scan at its end.
+            game.sculk_prime_if_listening();
+            assert!(game.sculk.trackers_primed, "activation primes the trackers");
+            assert_eq!(
+                game.sculk.steps[&Who::Mob(1)].move_dist, 0.9,
+                "primed from the pig's own counter, before it moves"
+            );
+            assert_eq!(
+                game.sculk.damaged[&1], 0,
+                "hits already taken are baselined, not replayed"
+            );
+            game.tick_sculk_entities();
+            let (info, _) = game
+                .sculk_entity((1, 64, 1))
+                .unwrap()
+                .vibration
+                .selector
+                .current
+                .expect("standing on the new sensor is heard at once");
+            assert_eq!(info.event, "minecraft:step");
+            assert_eq!(info.source, Some(Who::Player.into()));
+            assert!(
+                game.sculk_entity((2, 64, 2))
+                    .unwrap()
+                    .vibration
+                    .selector
+                    .current
+                    .is_none(),
+                "the pig has not stepped yet: its sensor heard nothing"
+            );
+
+            // The pig walks the rest of the metre its own counter had due.
+            // It never stands on the sensor at (2, 64, 2), so a vibration
+            // there can only be this tick's motion event — posted because
+            // priming ran before the move, not after it.
+            game.mobs.update(0, |m| m.position.x += 0.2);
+            game.tick_sculk_entities();
+            let pig_steps = game.sculk.steps[&Who::Mob(1)];
+            assert!(
+                pig_steps.move_dist > 1.0,
+                "walked past the primed threshold: {pig_steps:?}"
+            );
+            assert_eq!(pig_steps.next_step, 2.0, "the step was earned and posted");
+            let (info, _) = game
+                .sculk_entity((2, 64, 2))
+                .unwrap()
+                .vibration
+                .selector
+                .current
+                .expect("the pig's sensor heard it");
+            assert_eq!(info.event, "minecraft:step");
+            assert_eq!(info.source, Some(Who::Mob(1).into()));
+        });
+    }
+
+    /// Redstone ore lit by standing on it needs no sculk listener: a mob
+    /// on ore lights it on an otherwise idle tick, as on an active one.
+    #[test]
+    #[ignore = "daily"]
+    fn idle_sculk_tick_still_lights_redstone_ore_under_a_mob() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        with_game(|game| {
+            step_on_world(game);
+            let registry = game.pack.assets.registry;
+            let ore = registry.default_state("minecraft:redstone_ore").unwrap();
+            game.world.set(2, 64, 2, ore).unwrap();
+            let pig_kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut pig = Mob::new(1, pig_kind, Vec3::new(2.5, 65.0, 2.5), 0.0);
+            pig.on_ground = true;
+            game.mobs.push(pig);
+            assert!(game.sculk.index.set.is_empty(), "no sculk listener anywhere");
+            assert_eq!(game.state_property(game.world.block(2, 64, 2), "lit"), Some("false"));
+
+            game.tick_sculk_entities();
+            assert_eq!(
+                game.state_property(game.world.block(2, 64, 2), "lit"),
+                Some("true"),
+                "the ore under the pig lit while idle"
+            );
         });
     }
 
@@ -3521,6 +4277,55 @@ mod tests {
             });
         });
         assert_eq!(*heard.lock().unwrap(), vec![Some(BlockStateId(3)), None]);
+    }
+
+    /// Each served player keeps a warden spawn tracker of their own
+    /// (`ServerPlayer.wardenSpawnTracker`): A setting a shrieker off raises
+    /// A's, never B's across the map, and B's own shriek isn't held by A's
+    /// cooldown. Each one's tracker ticks once a tick (`ServerPlayer.tick`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_shriek_warns_only_the_served_players_near_it() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let tracker = |game: &Game<'_>, conn: u32| {
+                let guests = &game.lan.as_ref().unwrap().hub.guests;
+                guests[guests.connection_index(conn).unwrap()].warden
+            };
+            let raised = |warning_level: i32| WardenSpawnTracker {
+                ticks_since_last_warning: 0,
+                warning_level,
+                cooldown_ticks: 200,
+            };
+            // A (12) stays by the shrieker; B (13) stands a hundred blocks off.
+            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+            let b = guests.connection_index(13).unwrap();
+            guests.update(b, |g| {
+                g.position = [103.0, 64.0, 5.0];
+                g.warden.set_warning_level(2);
+            });
+            let warned = game
+                .as_guest(12, |game| game.try_to_warn((3, 63, 5)))
+                .unwrap();
+            assert!(warned);
+            assert_eq!(tracker(game, 12), raised(1));
+            let b_before = WardenSpawnTracker {
+                warning_level: 2,
+                ..Default::default()
+            };
+            assert_eq!(tracker(game, 13), b_before, "B is far away");
+            // A vibration of B's sets one off by B after B's turn: A's cooldown
+            // holds nothing there.
+            game.sculk.shrieker = ShriekPlayer::Guest(13);
+            assert!(game.try_to_warn((103, 63, 5)));
+            game.sculk.shrieker = ShriekPlayer::InPlace;
+            assert_eq!(tracker(game, 13), raised(3));
+            assert_eq!(tracker(game, 12), raised(1));
+            game.tick_guests();
+            for conn in [12, 13] {
+                let t = tracker(game, conn);
+                assert_eq!((t.ticks_since_last_warning, t.cooldown_ticks), (1, 199));
+            }
+        });
     }
 
     /// The wardens that hear an event are those in the list when it is

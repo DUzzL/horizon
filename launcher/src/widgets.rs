@@ -26,9 +26,13 @@ pub(crate) fn track_hover(el: Stateful<Div>, id: SharedString) -> Stateful<Div> 
 
 /// Whether `id` is the element [`hover_fade`] shows hovered now.
 pub(crate) fn hover_is(id: &SharedString) -> bool {
-    HOVER
+    hover_is_in(&HOVER, id)
+}
+
+fn hover_is_in(hover: &Mutex<HoverState>, id: &SharedString) -> bool {
+    hover
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .on
         .as_ref()
         .is_some_and(|(h, _)| h == id)
@@ -37,7 +41,7 @@ pub(crate) fn hover_is(id: &SharedString) -> bool {
 /// Records that `id` is now hovered or not, for [`hover_fade`]: an element whose own hover
 /// listener does more calls it.
 pub(crate) fn note_hover(id: &SharedString, hovered: bool, window: &mut Window) {
-    let mut state = HOVER.lock().unwrap();
+    let mut state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     let is_on = state.on.as_ref().is_some_and(|(h, _)| h == id);
     if hovered && !is_on {
         state.off = state.on.take();
@@ -84,7 +88,7 @@ pub(crate) fn hover_ease(
     paint: impl Fn(Div, f32) -> Div + 'static,
     on: horizon_theme::Motion,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap();
+    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     // Each transition gets its own animation id, from when it started, so it plays once.
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
@@ -119,7 +123,7 @@ pub(crate) fn hover_move(
     el: Stateful<Div>,
     paint: impl Fn(Stateful<Div>, f32) -> Stateful<Div> + 'static,
 ) -> AnyElement {
-    let state = HOVER.lock().unwrap();
+    let state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
     let key = |dir: &str, at: Instant| {
@@ -351,12 +355,9 @@ pub(crate) fn copied_message(text: &str) -> String {
 }
 
 /// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
-/// (`horizon_launcher::desktop_seams`).
-pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
-    match item.text() {
-        Some(text) => glass_toast::say(copied_message(&text)),
-        None => glass_toast::say(tr("Copied the picture")),
-    }
+/// (`horizon_launcher::desktop_seams`), without raising a toast. Use this when the button itself
+/// shows confirmation.
+pub(crate) fn copy_to_clipboard_quietly(cx: &mut App, item: gpui::ClipboardItem) {
     if let Some(file) = horizon_launcher::desktop_seams::clipboard_file() {
         let bytes = match item.entries().first() {
             Some(gpui::ClipboardEntry::Image(image)) => image.bytes.clone(),
@@ -372,6 +373,16 @@ pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
     if let Some(text) = item.text() {
         sync_system_clipboard(text);
     }
+}
+
+/// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
+/// (`horizon_launcher::desktop_seams`).
+pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
+    match item.text() {
+        Some(text) => glass_toast::say(copied_message(&text)),
+        None => glass_toast::say(tr("Copied the picture")),
+    }
+    copy_to_clipboard_quietly(cx, item);
 }
 
 /// GPUI's Wayland clipboard sends the last key press's serial, which a compositor ignores
@@ -712,6 +723,28 @@ pub(crate) fn row_menu_after_press(
     Some((id.to_owned(), false))
 }
 
+/// The row menu a press on row `id` leaves open when that same press may first have closed
+/// a menu from outside it: `closed_at` is where the press went down and whose menu it
+/// closed, `press_at` where this row's press went down. A press on the row whose menu just
+/// closed leaves it closed; a press on another row moves the menu there; any other press
+/// (a new one, at another position, or a keyboard click) toggles as
+/// [`row_menu_after_press`] does.
+pub(crate) fn row_menu_after_press_closed(
+    open: Option<(String, bool)>,
+    closed_at: Option<(Point<Pixels>, String)>,
+    press_at: Option<Point<Pixels>>,
+    id: &str,
+) -> Option<(String, bool)> {
+    let closed_owner = closed_at
+        .filter(|(at, _)| press_at.as_ref() == Some(at))
+        .map(|(_, owner)| owner);
+    match closed_owner.as_deref() {
+        Some(owner) if owner == id => None,
+        Some(_) => Some((id.to_owned(), false)),
+        None => row_menu_after_press(open, id),
+    }
+}
+
 pub(crate) fn disabled(b: Stateful<Div>) -> Stateful<Div> {
     b.opacity(theme::DISABLED).cursor_default().tab_stop(false)
 }
@@ -1023,6 +1056,34 @@ mod tests {
             copied_message(&emoji),
             format!("Copied {}…", "a".repeat(78))
         );
+    }
+
+    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                let thread = scope.spawn(|| {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    panic!("deliberately poisoned lock");
+                });
+                let _ = thread.join();
+            });
+        }));
+        assert!(lock.lock().is_err(), "the lock is poisoned");
+    }
+
+    #[test]
+    fn a_poisoned_hover_state_recovers() {
+        let id: SharedString = "poisoned-hover-probe".into();
+        let other: SharedString = "not-hovered".into();
+        let hover = std::sync::Mutex::new(HoverState {
+            on: Some((id.clone(), Instant::now())),
+            off: None,
+        });
+        assert!(hover_is_in(&hover, &id));
+        poison_lock(&hover);
+        assert!(hover_is_in(&hover, &id));
+        assert!(!hover_is_in(&hover, &other));
     }
 
     #[test]

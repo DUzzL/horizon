@@ -366,6 +366,7 @@ impl Game<'_> {
     }
     /// `AbstractBoat.tick` for one boat (`controlled` when the player rides it).
     pub(super) fn tick_boat(&mut self, mut b: Boat, controlled: bool) -> Boat {
+        b.last_tick = Some(self.ticks);
         b.previous = b.position;
         b.previous_yaw = b.yaw;
         // Entity.baseTick ends with Leashable.tickLeash, on a server only
@@ -1258,7 +1259,7 @@ impl Game<'_> {
             boat.position.x.floor() as i32 >> 4,
             boat.position.z.floor() as i32 >> 4,
         );
-        self.world.modified.insert(key);
+        self.world.mark_dirty(key);
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
         self.boats.push(boat);
         self.apply_item_stack_config(super::commands::Target::Boat(id), &kind, stack, true);
@@ -1534,8 +1535,9 @@ impl Game<'_> {
         // Player.onAttack: the hit starts the attack strength again.
         self.attack_ticks = 0;
     }
-    /// `VehicleEntity.hurtServer`: wobble, add the damage and break past 40
-    /// (`creative`: a creative player's hit discards it straight away).
+    /// `VehicleEntity.hurtServer`: wobble, post the damage event, add the
+    /// damage and break past 40 (`creative`: a creative player's hit discards
+    /// it straight away).
     /// `AbstractChestBoat.remove` drops the chest contents for every removal
     /// reason that destroys the boat (DISCARDED included), while the boat item
     /// itself only drops on the death path (`VehicleEntity.destroy`), not when

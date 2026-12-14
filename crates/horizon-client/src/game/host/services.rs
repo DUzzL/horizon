@@ -87,6 +87,14 @@ impl Commands for Game<'_> {
         self.native_feedback(line.try_into_engine(&())?);
         Ok(())
     }
+    fn feedback_broadcast(&mut self, line: Text) -> Result<(), mod_api::text::TextFormError> {
+        mod_api::__private::check_access(
+            "feedback_broadcast",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_feedback_broadcast(line.try_into_engine(&())?);
+        Ok(())
+    }
     fn detach_reply(&mut self) -> Option<mod_api::CommandReplyHandle> {
         mod_api::__private::check_access("detach_reply", mod_api::__private::LoadAccess::WorldOnly);
         self.native_detach_reply()
@@ -172,6 +180,13 @@ impl Players for Game<'_> {
             mod_api::__private::LoadAccess::WorldOnly,
         );
         self.native_acting_player()
+    }
+    fn singleplayer_profile(&self) -> Option<GameProfile> {
+        mod_api::__private::check_access(
+            "singleplayer_profile",
+            mod_api::__private::LoadAccess::WorldOnly,
+        );
+        self.native_singleplayer_profile()
     }
 }
 impl Profiles for Game<'_> {

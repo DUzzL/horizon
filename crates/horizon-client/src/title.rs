@@ -110,9 +110,14 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// The SafetyScreen's column (WarningScreen: title, 12 px around the message
 /// box of its lines and 4 px padding, the checkbox, then the buttons, 8 px
 /// apart): the title's top.
-/// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
-/// edition banner's top 14 of 16 rows overlapping its bottom by 7.
-fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+// Cap live 208 KB atlas uploads to ~60 Hz on high-refresh monitors.
+const LIVE_UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn edition_rect(w: f32) -> [f32; 4] {
+    [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0]
+}
+
+fn draw_minecraft_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     batch.texture_blit(
         atlas,
         "gui/title/minecraft",
@@ -120,14 +125,29 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
         [0.0; 2],
         [256.0, 64.0],
     );
+}
+
+fn draw_static_edition(atlas: &HudAtlas, batch: &mut HudBatch, rect: [f32; 4]) {
     // The edition banner is generated in the atlas for Horizon's branding.
-    batch.sprite_region(
-        atlas,
-        crate::title_edition::SPRITE,
-        [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
-        128.0,
-        16.0,
-    );
+    batch.sprite_region(atlas, crate::title_edition::SPRITE, rect, 128.0, 16.0);
+}
+
+/// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
+/// edition banner's top 14 of 16 rows overlapping its bottom by 7.
+fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+    draw_minecraft_logo(atlas, batch, w);
+    draw_static_edition(atlas, batch, edition_rect(w));
+}
+
+#[derive(Default)]
+struct Edition3d {
+    main_secs: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    last_frame: Option<std::time::Instant>,
+    last_upload: Option<std::time::Instant>,
+    uploaded: Option<(u64, u64, f32, f32)>,
+    scratch: crate::title_edition::Scratch,
 }
 
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
@@ -187,6 +207,8 @@ pub struct WorldEntry {
     pub version: String,
     /// `LevelSummary.isLocked`: another running copy has the world open.
     pub locked: bool,
+    /// McRegion saves require conversion in an older game before Anvil can read them.
+    pub manual_conversion: bool,
     /// `LevelSummary.CorruptedLevelSummary`: level.dat did not read, so the row
     /// only knows its folder and offers recovery instead of play.
     pub corrupted: bool,
@@ -202,8 +224,8 @@ pub struct WorldEntry {
 }
 impl WorldEntry {
     /// Whether `other` is the same save as this one: its folder, and the level data that names and dates it
-    /// (name, version, modified time, game mode, hardcore, corrupted). Play's own state (locked, files to fix)
-    /// is not part of it.
+    /// (name, version, storage format, modified time, game mode, hardcore, corrupted). Play's own state
+    /// (locked, files to fix) is not part of it.
     pub fn is_same_save(&self, other: &WorldEntry) -> bool {
         self.folder == other.folder
             && self.name == other.name
@@ -211,6 +233,7 @@ impl WorldEntry {
             && self.game_mode == other.game_mode
             && self.hardcore == other.hardcore
             && self.version == other.version
+            && self.manual_conversion == other.manual_conversion
             && self.corrupted == other.corrupted
     }
     /// `LevelSummary.isCompatible`: the saved series is this build's.
@@ -219,7 +242,7 @@ impl WorldEntry {
     }
     /// `LevelSummary.isDisabled`.
     fn disabled(&self) -> bool {
-        self.locked || !self.compatible()
+        self.locked || self.manual_conversion || !self.compatible()
     }
     /// `LevelSummary.primaryActionActive`: a corrupted world offers recovery.
     fn can_play(&self) -> bool {
@@ -245,6 +268,7 @@ impl WorldEntry {
             commands: false,
             version: String::new(),
             locked: false,
+            manual_conversion: false,
             corrupted: true,
             incompatible: None,
             file_fixing: false,
@@ -404,7 +428,7 @@ pub enum Action {
     Options,
     Accessibility,
     Language,
-    /// The Mods icon of the main menu: the NeoForge-style mod list.
+    /// The Mods screen.
     Mods,
     /// AccessibilityOnboardingScreen's Music & Sounds button.
     Sounds,
@@ -472,6 +496,9 @@ pub struct Title {
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
     credits_button: Cell<[f32; 4]>,
+    /// Gates idle 3D cursor parallax via the off-by-default `titleBannerParallax` Extra.
+    title_banner_parallax: Cell<bool>,
+    edition_3d: RefCell<Edition3d>,
     /// `Minecraft.allowsMultiplayer()` once the account's attributes are known.
     pub allows_multiplayer: bool,
     /// `TitleScreen.getMultiplayerDisabledReason` (a key), read with
@@ -532,7 +559,13 @@ pub struct Title {
     preparing: bool,
     /// The confirm screen's Back: the Data Packs screen reopens.
     reopen_data_packs: bool,
+    /// Installed mod packages, refreshed while the title draws for registered title buttons.
+    pub mods: usize,
+    #[cfg(test)]
+    added_buttons_override: Option<&'static [&'static dyn horizon_hooks::title::Button]>,
 }
+/// First button id reserved for buttons registered through `horizon_hooks::title`.
+const ADDED_BUTTON_BASE: u8 = 128;
 pub(crate) struct Button {
     x: f32,
     y: f32,
@@ -666,6 +699,7 @@ fn read_world(path: &Path, folder: String) -> Option<WorldEntry> {
             })
             .unwrap_or_else(|| lang::get_or("selectWorld.versionUnknown", "Unknown")),
         locked: crate::save::SessionLock::is_locked(path),
+        manual_conversion: crate::save::level_data_version(data) == Some(19132),
         corrupted: false,
         incompatible: crate::save::incompatible_version(path),
         file_fixing: crate::save::needs_file_fixes(path),
@@ -709,6 +743,12 @@ fn world_info(world: &WorldEntry) -> crate::text::Text {
                 "Locked by another running instance of Minecraft.",
             ),
             0xFF5555,
+        );
+    }
+    if world.manual_conversion {
+        return crate::text::Text::colored(
+            lang::get_or("selectWorld.conversion", "Must be converted!"),
+            crate::text::RED,
         );
     }
     // LevelSummary.createInfo: a world from another series says so in red.
@@ -991,6 +1031,8 @@ impl Title {
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
             credits_button: Cell::new([0.0; 4]),
+            title_banner_parallax: Cell::new(false),
+            edition_3d: RefCell::new(Edition3d::default()),
             allows_multiplayer: true,
             multiplayer_disabled: "title.multiplayer.disabled",
             ban_queue: Default::default(),
@@ -1020,7 +1062,131 @@ impl Title {
             confirm_experiments: RefCell::new(None),
             preparing: false,
             reopen_data_packs: false,
+            mods: 0,
+            #[cfg(test)]
+            added_buttons_override: None,
         }
+    }
+    /// Gate idle 3D cursor parallax on the off-by-default `titleBannerParallax` Extra.
+    pub fn set_title_banner_parallax(&self, enabled: bool) {
+        self.title_banner_parallax.set(enabled);
+    }
+
+    pub(super) fn draw_main_logo(
+        &self,
+        atlas: &HudAtlas,
+        batch: &mut HudBatch,
+        w: f32,
+        h: f32,
+        cursor: (f32, f32),
+    ) {
+        draw_minecraft_logo(atlas, batch, w);
+        let rect = edition_rect(w);
+        let Some((palette, live_rect)) = atlas.edition_palette.zip(
+            atlas
+                .sprites
+                .get(crate::title_edition::LIVE_SPRITE)
+                .copied(),
+        ) else {
+            draw_static_edition(atlas, batch, rect);
+            return;
+        };
+        let mut state = self.edition_3d.borrow_mut();
+        let now = std::time::Instant::now();
+        let raw_dt = state
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        if raw_dt > 0.5 {
+            // Returning from another screen or pause forces a fresh live upload
+            // without counting away-time toward the main-screen idle ramp.
+            state.uploaded = None;
+        } else {
+            state.main_secs += raw_dt;
+        }
+        let dt = raw_dt.min(0.1);
+        let strength = crate::title_edition::reactivity(state.main_secs);
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let ny = ((cursor.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let target_yaw = nx * crate::title_edition::MAX_YAW_DEG * strength;
+        let target_pitch = ny * crate::title_edition::MAX_PITCH_DEG * strength;
+        if dt > 0.0 {
+            let alpha = 1.0 - (-dt * 8.0).exp();
+            state.yaw_deg += (target_yaw - state.yaw_deg) * alpha;
+            state.pitch_deg += (target_pitch - state.pitch_deg) * alpha;
+        }
+        if strength == 0.0 && state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
+            state.yaw_deg = 0.0;
+            state.pitch_deg = 0.0;
+        }
+        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
+            draw_static_edition(atlas, batch, rect);
+            return;
+        }
+        let epoch = crate::title_edition::live_upload_epoch();
+        let needs_upload = match state.uploaded {
+            None => true,
+            Some((rev, prev_epoch, _, _)) if rev != atlas.revision || prev_epoch != epoch => true,
+            Some((_, _, prev_yaw, prev_pitch)) => {
+                let moved = (prev_yaw - state.yaw_deg).abs() > 0.008
+                    || (prev_pitch - state.pitch_deg).abs() > 0.008;
+                moved
+                    && state
+                        .last_upload
+                        .is_none_or(|t| now.saturating_duration_since(t) >= LIVE_UPLOAD_INTERVAL)
+            }
+        };
+        if needs_upload {
+            let (yaw, pitch) = (state.yaw_deg, state.pitch_deg);
+            let rgba =
+                crate::title_edition::render_live_pose(palette, yaw, pitch, &mut state.scratch);
+            batch.patches.push(crate::font::Patch {
+                x: (live_rect.u0 * atlas.width as f32).round() as u32,
+                y: (live_rect.v0 * atlas.height as f32).round() as u32,
+                width: crate::title_edition::LIVE_WIDTH as u32,
+                height: crate::title_edition::LIVE_HEIGHT as u32,
+                rgba,
+            });
+            state.uploaded = Some((atlas.revision, epoch, yaw, pitch));
+            state.last_upload = Some(now);
+        }
+        // Atlas texels are 4x GUI px; shifting by -LIVE_PAD/4 keeps neutral aligned with SPRITE.
+        let pad_gui = crate::title_edition::LIVE_PAD as f32 / 4.0;
+        batch.sprite_scaled(
+            atlas,
+            crate::title_edition::LIVE_SPRITE,
+            rect[0] - pad_gui,
+            rect[1] - pad_gui,
+            crate::title_edition::LIVE_WIDTH as f32 / 4.0,
+            crate::title_edition::LIVE_HEIGHT as f32 / 4.0,
+            u32::MAX,
+        );
+    }
+
+    pub(super) fn registered_title_buttons(
+        &self,
+    ) -> &'static [&'static dyn horizon_hooks::title::Button] {
+        #[cfg(test)]
+        if let Some(buttons) = self.added_buttons_override {
+            return buttons;
+        }
+        horizon_hooks::title::engine::all()
+    }
+
+    pub(super) fn added_buttons(&self) -> Vec<(u8, &'static dyn horizon_hooks::title::Button)> {
+        let state = horizon_hooks::title::Title::new(self.mods);
+        self.registered_title_buttons()
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, button)| button.shown(&state))
+            .filter_map(|(i, button)| {
+                let id = ADDED_BUTTON_BASE.checked_add(u8::try_from(i).ok()?)?;
+                Some((id, button))
+            })
+            .collect()
     }
     /// Retain additional repository sources across world-creation screens.
     pub fn set_additional_data_packs(
@@ -1414,16 +1580,18 @@ impl Title {
             self.scroll.set(scroll);
         }
     }
-    /// The button was released (`onRelease`).
-    pub fn release(&mut self) {
+    /// The button was released (`onRelease`). True when a Realms slider was let
+    /// go, so the caller plays its down sound.
+    pub fn release(&mut self) -> bool {
         if let Some(rules) = self.rules.get_mut() {
             rules.release();
         }
         if let Some(screen) = self.experiments.get_mut().as_mut() {
             screen.release_scroll();
         }
+        let mut slider_released = false;
         if let Mode::Realms(screen) = &mut self.mode {
-            screen.release();
+            slider_released = screen.release();
         }
         if let Mode::Multiplayer(screen) = &mut self.mode {
             screen.release(&self.saves);
@@ -1435,6 +1603,7 @@ impl Title {
             buffet::release(buffet);
         }
         self.scroll.get_mut().release();
+        slider_released
     }
     /// Mouse wheel over the classic world and server lists, or cycle buttons. Returns true if a button was cycled.
     pub fn scroll_worlds(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) -> bool {
@@ -1650,8 +1819,8 @@ impl Title {
     /// `play`, with `return_to` as the main page an alert returns to (a request's Yes returns to Main, not to
     /// its question).
     fn play_from(&mut self, world: WorldEntry, return_to: Mode) -> Action {
-        // LevelSummary.primaryActionActive: a world another copy has open cannot be joined.
-        if world.locked {
+        // A request or Continue after recovery can reach Play without the list's buttons.
+        if world.locked || world.manual_conversion {
             return Action::None;
         }
         // `LevelStorageSource.validateAndCreateAccess`: a world folder holding
@@ -1685,10 +1854,19 @@ impl Title {
         }
         // openWorldLoadLevelData: a level.dat that does not read opens
         // RecoverWorldDataScreen instead of the world.
-        let issues = recover_issues(&self.saves.join(&world.folder));
-        if issues[0].is_some() {
-            self.set_mode(Mode::Recover { world, issues });
-            return Action::None;
+        let dir = self.saves.join(&world.folder);
+        match crate::save::level_dat_version(&dir, false) {
+            Err(issue) => {
+                let issues = [Some(issue), crate::save::level_dat_issue(&dir, true)];
+                self.set_mode(Mode::Recover { world, issues });
+                return Action::None;
+            }
+            // Continue still carries the corrupted entry from before level.dat_old was restored.
+            Ok(19132) => {
+                self.back_from_world(&world.folder);
+                return Action::None;
+            }
+            Ok(_) => {}
         }
         // openWorldCheckVersionCompatibility: a world from another series is an AlertScreen.
         if let Some(version) = crate::save::incompatible_version(&self.saves.join(&world.folder)) {
@@ -1780,10 +1958,11 @@ impl Title {
         *self.recent.borrow_mut() = None;
         self.set_mode(Mode::Recovered { world, success });
     }
-    /// `OptimizeWorldScreen.create`: a world that still needs its file fixes or whose level data
-    /// does not read can't be optimized (vanilla logs and `setScreen(null)`, the main menu here).
-    /// Horizon stamps level.dat when the run finishes, not before: opening a world with an
-    /// older DataVersion is what converts it whole.
+    /// `OptimizeWorldScreen.create`: a world that still needs its file fixes, whose level data
+    /// does not read, or whose enabled data packs' stems do not load can't be optimized (vanilla
+    /// logs `Failed to load datapacks, can't optimize world` and `setScreen(null)`, the main menu
+    /// here). A world that loads is stamped at the current version here (`saveDataTags`), before
+    /// the upgrader runs, so cancelling or stopping part way leaves it stamped.
     fn begin_optimize(&mut self, world: WorldEntry, erase_cache: bool) {
         let dir = self.saves.join(&world.folder);
         // `getUnfixedDataTagWithFallback`: level.dat_old stands in for a level.dat that does not read.
@@ -1792,6 +1971,17 @@ impl Title {
             || crate::save::level_data_needs_recovery(&dir).is_some()
         {
             eprintln!("Failed to load datapacks, can't optimize world");
+            self.set_mode(Mode::Main);
+            return;
+        }
+        if let Err(why) = crate::save::optimize_datapack_load(&dir, &self.resources) {
+            eprintln!("Failed to load datapacks, can't optimize world: {why}");
+            self.set_mode(Mode::Main);
+            return;
+        }
+        // `saveDataTags`: level.dat at the current version before the run starts.
+        if let Err(e) = horizon_world::datafix::files::fix_world_files(&dir) {
+            eprintln!("Failed to load datapacks, can't optimize world: {e}");
             self.set_mode(Mode::Main);
             return;
         }
@@ -1812,21 +2002,13 @@ impl Title {
     }
     /// The callback of `OptimizeWorldScreen`, then `removed()` (cancel and close the upgrader):
     /// back to the refreshed world list.
-    fn end_optimize(&mut self, success: bool) {
+    fn end_optimize(&mut self, _success: bool) {
         let Mode::Optimize { world } = &self.mode else {
             return;
         };
         let folder = world.folder.clone();
         if let Some(mut upgrader) = self.optimize.take() {
             upgrader.cancel();
-            if success && upgrader.status_key() != "optimizeWorld.stage.failed" {
-                // The level data at the current version, which vanilla saved in `create`.
-                if let Err(e) =
-                    horizon_world::datafix::files::fix_world_files(&self.saves.join(&folder))
-                {
-                    eprintln!("level.dat: {e}");
-                }
-            }
         }
         self.return_to_list(Some(&folder));
     }
@@ -2343,7 +2525,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
         };
         let narratable = match b.id {
-            9 => icon("horizon.mods.screen.narration"),
             5 => icon("gui.friends.open.narration"),
             6 => icon("options.language.narration"),
             7 => icon("accessibility.onboarding.accessibility.button.narration"),
@@ -2357,7 +2538,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         // TitleScreen.init adds the icon row after Minecraft Realms and before
         // Options... and Quit Game, which Horizon draws first.
         narratable.order(match b.id {
-            5..=7 | 9 => 1,
+            5..=7 => 1,
             2 | 3 => 2,
             _ => 0,
         })
@@ -2372,7 +2553,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     fn button_tooltip(&self, id: u8) -> Option<&'static str> {
         match (&self.mode, id) {
             (Mode::Main, 4 | 8) if !self.allows_multiplayer => Some(self.multiplayer_disabled),
-            (Mode::Main, 9) => Some("horizon.pages.mods.tooltip"),
             (Mode::Main, 5) => Some("gui.friends.open.tooltip"),
             (Mode::Main, 6) | (Mode::Onboarding(_), onboarding::LANGUAGE) => {
                 Some("options.language.tooltip")
@@ -2406,6 +2586,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Vec::new()
             } else if world.locked {
                 atlas.font.split(&red("selectWorld.locked"), 175.0)
+            } else if world.manual_conversion {
+                atlas
+                    .font
+                    .split(&red("selectWorld.conversion.tooltip"), 175.0)
             } else if world.incompatible.is_some() {
                 atlas
                     .font
@@ -2732,8 +2916,17 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Main, Some(3)) => Action::Options,
             (Mode::Main, Some(7)) => Action::Accessibility,
-            (Mode::Main, Some(9)) => Action::Mods,
             (Mode::Main, Some(6)) => Action::Language,
+            (Mode::Main, Some(id)) if id >= ADDED_BUTTON_BASE => {
+                let state = horizon_hooks::title::Title::new(self.mods);
+                self.registered_title_buttons()
+                    .get(usize::from(id - ADDED_BUTTON_BASE))
+                    .filter(|button| button.shown(&state))
+                    .map_or(Action::None, |button| match button.opens() {
+                        horizon_hooks::title::Opens::Mods => Action::Mods,
+                        _ => Action::None,
+                    })
+            }
             (Mode::Select { worlds, selected }, Some(10)) => {
                 match selected.and_then(|i| worlds.get(i)).cloned() {
                     Some(world) => self.play(world),
@@ -3668,7 +3861,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
     }
     /// The server auto-reconnect retries now, once its countdown is over.
-    pub fn due_retry(&mut self) -> Option<crate::reconnect::Retry> {
+    pub fn due_retry(&mut self) -> Option<horizon_hooks::Reconnect> {
         match &mut self.mode {
             Mode::Multiplayer(screen) => screen.due_retry(),
             _ => None,
@@ -4380,7 +4573,7 @@ mod classic_tests {
     }
 
     #[test]
-    fn classic_main_menu_icons_route_mods_language_and_accessibility() {
+    fn classic_main_menu_icons_route_friends_language_and_accessibility() {
         crate::net::JOINS_FRIENDS_IN_TEST.set(true);
         let mut title = Title::new(
             PathBuf::new(),
@@ -4392,10 +4585,9 @@ mod classic_tests {
             let cx = (w / 2.0).floor();
             let y = (h / 4.0).floor() + 48.0;
             for (id, x, enabled, icon) in [
-                (9, cx - 46.0, true, "icon/mods"),
-                (5, cx - 22.0, true, "friends/friends"),
-                (6, cx + 2.0, true, "icon/language"),
-                (7, cx + 26.0, true, "icon/accessibility"),
+                (5, cx - 34.0, true, "friends/friends"),
+                (6, cx - 10.0, true, "icon/language"),
+                (7, cx + 14.0, true, "icon/accessibility"),
             ] {
                 let b = buttons.iter().find(|b| b.id == id).unwrap();
                 assert_eq!(
@@ -4405,7 +4597,6 @@ mod classic_tests {
                 assert_eq!(
                     title.click(x + 10.0, y + 82.0, (w, h)),
                     match id {
-                        9 => (Action::Mods, true),
                         6 => (Action::Language, true),
                         7 => (Action::Accessibility, true),
                         _ => (Action::None, true),
@@ -4424,14 +4615,77 @@ mod classic_tests {
             }
             // The four-pixel gaps around icons must not activate a button.
             assert_eq!(
-                title.click(cx + 24.0, y + 82.0, (w, h)),
+                title.click(cx + 12.0, y + 82.0, (w, h)),
                 (Action::None, false)
             );
             assert_eq!(
-                title.click(cx + 36.0, y + 92.0, (w, h)),
+                title.click(cx + 24.0, y + 92.0, (w, h)),
                 (Action::None, false)
             );
         }
+    }
+
+    #[test]
+    fn an_added_button_takes_a_full_row_below_realms_only_while_it_shows() {
+        struct WhenMods;
+        impl horizon_hooks::title::Button for WhenMods {
+            fn label(&self) -> &'static str {
+                "horizon.mods.screen.title"
+            }
+            fn shown(&self, title: &horizon_hooks::title::Title) -> bool {
+                title.mods > 0
+            }
+            fn opens(&self) -> horizon_hooks::title::Opens {
+                horizon_hooks::title::Opens::Mods
+            }
+        }
+        static BUTTON: WhenMods = WhenMods;
+        static REGISTERED: [&dyn horizon_hooks::title::Button; 1] = [&BUTTON];
+
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        title.added_buttons_override = Some(&REGISTERED);
+
+        // With 0 mods, the button is hidden and vanilla's exact layout is preserved.
+        let (w, h): (f32, f32) = (427.0, 240.0);
+        let cx = (w / 2.0).floor();
+        let vanilla_y = (h / 4.0).floor() + 48.0;
+        let buttons = title.buttons(w, h);
+        assert!(buttons.iter().all(|b| b.id < ADDED_BUTTON_BASE));
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 8).unwrap().y,
+            vanilla_y + 48.0
+        );
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 6).unwrap().y,
+            vanilla_y + 72.0
+        );
+        assert_eq!(
+            buttons.iter().find(|b| b.id == 3).unwrap().y,
+            vanilla_y + 96.0
+        );
+
+        // With 1 mod installed, the added button takes a full-width row below Realms,
+        // lifting on the short 427x240 screen so Options/Quit stay clear of the copyright line.
+        title.mods = 1;
+        let buttons = title.buttons(w, h);
+        let realms = buttons.iter().find(|b| b.id == 8).unwrap();
+        let added = buttons.iter().find(|b| b.id == ADDED_BUTTON_BASE).unwrap();
+        let icon = buttons.iter().find(|b| b.id == 6).unwrap();
+        let options = buttons.iter().find(|b| b.id == 3).unwrap();
+        assert_eq!((added.x, added.w, added.enabled), (cx - 100.0, 200.0, true));
+        assert_eq!(added.y, realms.y + 24.0);
+        assert_eq!(added.y, 160.0);
+        assert_eq!(icon.y, added.y + 24.0);
+        assert_eq!(options.y, added.y + 48.0);
+        assert!(options.y + 20.0 <= h - 10.0);
+        assert_eq!(
+            title.click(added.x + 100.0, added.y + 10.0, (w, h)),
+            (Action::Mods, true)
+        );
     }
 
     #[test]
@@ -4487,14 +4741,9 @@ mod classic_tests {
             "gui/title/edition".into(),
             crate::hud::Rect { w: 128, h: 16, ..r },
         );
-        for (i, icon) in [
-            "icon/mods",
-            "friends/friends",
-            "icon/language",
-            "icon/accessibility",
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, icon) in ["friends/friends", "icon/language", "icon/accessibility"]
+            .into_iter()
+            .enumerate()
         {
             atlas.sprites.insert(
                 format!("gui/sprites/{icon}"),
@@ -4517,7 +4766,7 @@ mod classic_tests {
         assert_eq!(batch.vertices[6].pos, [cx - 64.0, 67.0]);
         assert_eq!(batch.vertices[8].pos, [cx + 64.0, 81.0]);
         assert_eq!(batch.vertices[8].uv, [1.0, 14.0 / 16.0]);
-        for i in 0..4 {
+        for i in 0..3 {
             let quad = batch
                 .vertices
                 .as_chunks::<6>()
@@ -4525,7 +4774,7 @@ mod classic_tests {
                 .iter()
                 .find(|quad| quad[0].uv == [0.25 + i as f32 * 0.125, 0.0])
                 .unwrap();
-            let x = cx - 46.0 + i as f32 * 24.0 + 3.0;
+            let x = cx - 34.0 + i as f32 * 24.0 + 3.0;
             let y = (batch.height / 4.0).floor() + 48.0 + 72.0 + 3.0;
             assert_eq!(quad[0].pos, [x, y]);
             assert_eq!(quad[2].pos, [x + 15.0, y + 15.0]);
@@ -4554,5 +4803,123 @@ mod classic_tests {
                     .any(|v| v.color == rgba(255, 255, 0, 255))
             );
         }
+    }
+
+    #[test]
+    fn edition_banner_idle_parallax_respects_extras_toggle() {
+        let root = Path::new("/nonexistent/horizon-test-resources");
+        let mut atlas = HudAtlas::build(
+            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
+        )
+        .unwrap();
+        let r = crate::hud::Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w: 1024,
+            h: 256,
+        };
+        atlas.sprites.insert("gui/title/minecraft".into(), r);
+        atlas.sprites.insert(
+            crate::title_edition::SPRITE.into(),
+            crate::hud::Rect { w: 128, h: 16, ..r },
+        );
+        atlas.sprites.insert(
+            crate::title_edition::LIVE_SPRITE.into(),
+            crate::hud::Rect {
+                u0: 0.25,
+                v0: 0.5,
+                u1: 0.75,
+                v1: 0.75,
+                w: crate::title_edition::LIVE_WIDTH as u32,
+                h: crate::title_edition::LIVE_HEIGHT as u32,
+            },
+        );
+        atlas.edition_palette = Some(crate::title_edition::Palette::sample(&[]));
+
+        // Off by default: stays static even past the idle threshold.
+        let title = Title::new(PathBuf::new(), root, "");
+        title.edition_3d.borrow_mut().main_secs = 240.0;
+        let mut default_off = HudBatch::scratch([1920, 1080]);
+        title.draw(
+            &atlas,
+            &mut default_off,
+            (1920.0, 200.0),
+            true,
+            &mut |_, _| {},
+        );
+        assert!(default_off.patches.is_empty());
+        assert_eq!(default_off.vertices[6].uv, [0.0, 0.0]);
+
+        // Enabled via Extra, but idle < 60s and long away-gaps stay static.
+        title.edition_3d.borrow_mut().main_secs = 0.0;
+        title.set_title_banner_parallax(true);
+        let mut resting = HudBatch::scratch([1920, 1080]);
+        let size = (resting.width, resting.height);
+        title.draw(&atlas, &mut resting, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(resting.patches.is_empty());
+        assert_eq!(resting.vertices[6].uv, [0.0, 0.0]);
+
+        // Time spent away on another screen (e.g., Options) must not advance the idle ramp.
+        title.edition_3d.borrow_mut().last_frame =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(300));
+        let mut returned = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut returned, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(returned.patches.is_empty());
+        assert!(title.edition_3d.borrow().main_secs < 1.0);
+
+        // Reaching full idle on the main screen wakes 3D cursor parallax without a click.
+        let cx = (size.0 / 2.0).floor();
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 240.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        }
+
+        let mut tilted = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut tilted, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(tilted.patches.len(), 1);
+        let patch = &tilted.patches[0];
+        assert_eq!(
+            (patch.x, patch.y, patch.width, patch.height),
+            (
+                (0.25 * atlas.width as f32).round() as u32,
+                (0.5 * atlas.height as f32).round() as u32,
+                crate::title_edition::LIVE_WIDTH as u32,
+                crate::title_edition::LIVE_HEIGHT as u32,
+            )
+        );
+        assert_eq!(
+            patch.rgba.len(),
+            crate::title_edition::LIVE_WIDTH * crate::title_edition::LIVE_HEIGHT * 4
+        );
+        assert_eq!(tilted.vertices[6].pos, [cx - 68.0, 63.0]);
+        assert_eq!(tilted.vertices[8].pos, [cx + 68.0, 87.0]);
+        assert_eq!(tilted.vertices[6].uv, [0.25, 0.5]);
+
+        // Forgetting atlas slots (device rebuild) forces a re-upload even while stationary.
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(5));
+            st.last_upload = Some(std::time::Instant::now());
+        }
+        crate::title_edition::reset_live_uploads();
+        let mut rebuilt = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut rebuilt, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(rebuilt.patches.len(), 1);
+
+        // Custom packs (`edition_palette == None`) stay static even when Extra is enabled.
+        atlas.edition_palette = None;
+        let custom = Title::new(PathBuf::new(), root, "");
+        custom.set_title_banner_parallax(true);
+        {
+            let mut st = custom.edition_3d.borrow_mut();
+            st.main_secs = 240.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        }
+        let mut after = HudBatch::scratch([1920, 1080]);
+        custom.draw(&atlas, &mut after, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(after.patches.is_empty());
     }
 }

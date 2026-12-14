@@ -150,8 +150,8 @@ pub enum Screen {
         title: DisconnectTitle,
         /// The server's or a mod's reason, rendered in the player's language when drawn.
         reason: Text,
-        /// Auto-reconnect's next attempt, until it is cancelled.
-        retry: Option<crate::reconnect::Retry>,
+        /// The next attempt a hook planned (`last_server`), until it is cancelled.
+        retry: Option<horizon_hooks::Reconnect>,
         /// Wrapped reason lines, set by the last draw; the buttons sit below them.
         lines: std::cell::Cell<usize>,
         /// Where Back leads and what it reads (`DisconnectedScreen.parent` and `buttonText`).
@@ -1053,6 +1053,7 @@ impl Screen {
         batch: &mut HudBatch,
         caret: &mut crate::ui::Caret,
         focused_at: Instant,
+        cursor: (f32, f32),
         label: &str,
         value: &str,
         id: crate::clipboard::FieldId,
@@ -1069,13 +1070,15 @@ impl Screen {
             rgba(160, 160, 160, 255),
             true,
         );
-        caret.draw(
+        let hovered = crate::ui::hovered(cursor, x, box_y, 200.0, 20.0);
+        caret.draw_hovered(
             batch,
             atlas,
             (id, value, max),
             [x, box_y, 200.0, 20.0],
             focused,
             focused_at,
+            hovered,
         );
         // The box's message is its label.
         crate::widgets::name_last_edit_box(|| label.to_owned());
@@ -1548,6 +1551,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterName", "Server Name"),
                     name,
                     SERVER_NAME,
@@ -1560,6 +1564,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterIp", "Server Address"),
                     address,
                     SERVER_ADDRESS,
@@ -1582,6 +1587,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("manageServer.enterIp", "Server Address"),
                     address,
                     SERVER_DIRECT,
@@ -1616,7 +1622,7 @@ impl Screen {
                     centered(batch, &line.plain(), top + 17.0 + i as f32 * 9.0, u32::MAX);
                 }
             }
-            Self::Page(form) => form.draw(atlas, batch, caret, focused_at),
+            Self::Page(form) => form.draw(atlas, batch, caret, focused_at, cursor),
             Self::Friend {
                 code, relay, focus, ..
             } => {
@@ -1631,6 +1637,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("horizon.multiplayer.invite_code", "Invite Code"),
                     code,
                     FRIEND_CODE,
@@ -1643,6 +1650,7 @@ impl Screen {
                     batch,
                     caret,
                     focused_at,
+                    cursor,
                     &crate::lang::get_or("horizon.multiplayer.relay", "Relay (optional)"),
                     relay,
                     FRIEND_RELAY,
@@ -1676,7 +1684,11 @@ impl Screen {
                     centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
                 }
                 if let Some(r) = retry {
-                    let text = r.text(std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    let text = crate::lang::tr(
+                        horizon_hooks::Reconnect::TEXT_KEY,
+                        &[&r.seconds_left(now), &r.attempt, &r.attempts],
+                    );
                     centered(batch, &text, l.retry, rgba(170, 170, 170, 255));
                 }
             }
@@ -2226,7 +2238,7 @@ impl Screen {
         }
     }
     /// Auto-reconnect's attempt, once its countdown is over.
-    pub fn due_retry(&mut self) -> Option<crate::reconnect::Retry> {
+    pub fn due_retry(&mut self) -> Option<horizon_hooks::Reconnect> {
         let Self::Disconnected { retry, .. } = self else {
             return None;
         };

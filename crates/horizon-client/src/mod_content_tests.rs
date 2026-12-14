@@ -12,6 +12,8 @@ mod block_entity_tests;
 mod block_state_properties_tests;
 #[path = "mod_content_block_state_tables_tests.rs"]
 mod block_state_tables_tests;
+#[path = "mod_content_break_experience_tests.rs"]
+mod break_experience_tests;
 #[path = "mod_content_exploration_maps_tests.rs"]
 mod exploration_maps_tests;
 #[path = "mod_content_farmland_tests.rs"]
@@ -55,10 +57,13 @@ fn a_mods_jars_layer_under_its_files_in_mod_order() {
     fs::create_dir_all(base.join("assets/minecraft/atlases")).unwrap();
     fs::write(
         base.join("assets/minecraft/atlases/blocks.json"),
-        r#"{"sources": [{"type": "directory", "source": "block"}]}"#,
+        r#"{"sources": [{"type": "directory", "source": "block", "prefix": "block/"}]}"#,
     )
     .unwrap();
-    let atlas = |source: &str| format!("{{\"sources\": [{{\"source\": \"{source}\"}}]}}");
+    // Sources the codec reads: a pack's atlas file it refuses is skipped.
+    let atlas = |source: &str| {
+        format!(r#"{{"sources": [{{"type": "directory", "source": "{source}", "prefix": ""}}]}}"#)
+    };
     // A jar in the store as the launcher names it: `<sha512>.jar`, with
     // entries in any namespace (a jar is not fenced as a mod's files are).
     let jar = |name: &str, entries: &[(&str, String)]| {
@@ -741,6 +746,24 @@ fn item_components_patch_the_template_entry() {
     }
 }
 
+/// A vanilla type no vanilla item carries by default (a mod's unbreakable tool, its item
+/// with a base colour) is still a known type.
+#[test]
+fn item_components_accept_decoded_types_no_vanilla_item_has() {
+    let J::Obj(patch) = serde_json::from_str(
+        r#"{"minecraft:unbreakable": {}, "minecraft:base_color": "red", "minecraft:dyed_color": 255}"#,
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let mut entry = J::Obj(Vec::new());
+    patch_components(&mut entry, &patch, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&entry).unwrap(),
+        r#"{"minecraft:unbreakable":{},"minecraft:base_color":"red","minecraft:dyed_color":255}"#
+    );
+}
+
 #[test]
 fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let tab = horizon_mod_package::content::CreativeTab {
@@ -852,6 +875,91 @@ fn block_items_patch_their_template_item() {
     assert_eq!(
         e.to_string(),
         "ruby:ruby_block: minecraft:fod is not a known component type"
+    );
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn a_block_item_takes_its_own_name_key_when_the_block_says_so() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-block-item-name-key-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states": [["minecraft:iron_block"]], "defaults": {"minecraft:iron_block": 0}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states": [{"item": "minecraft:iron_block"}]}"#,
+    )
+    .unwrap();
+    let items = r#"{"minecraft:iron_block": {"minecraft:max_stack_size": 64,
+        "minecraft:item_name": {"translate": "block.minecraft.iron_block"}}}"#;
+    let lang = r#"{"item.bridges.oak.log_bridge": "Oak Log Bridge",
+        "block.bridges.spruce.log_bridge": "Spruce Log Bridge"}"#;
+    let mods = [folder_mod(
+        &scratch.join("bridges"),
+        &[
+            ("horizon-mod.toml", &manifest("bridges", "")),
+            ("assets/bridges/lang/en_us.json", lang),
+            (
+                "data/bridges/horizon/block/spruce/log_bridge.json",
+                r#"{"template": "minecraft:iron_block"}"#,
+            ),
+            (
+                "data/bridges/horizon/block/birch/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": true}"#,
+            ),
+            (
+                "data/bridges/horizon/block/oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false}"#,
+            ),
+            (
+                "data/bridges/horizon/block/dark_oak/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"minecraft:item_name": {"translate": "custom.bridge"}}}"#,
+            ),
+            (
+                "data/bridges/horizon/block/jungle/log_bridge.json",
+                r#"{"template": "minecraft:iron_block", "use_block_description_prefix": false, "components": {"!minecraft:item_name": {}}}"#,
+            ),
+        ],
+    )];
+    let mut doc: J = serde_json::from_str(items).unwrap();
+    let plan = Plan::new(&base, &mods).unwrap();
+    plan.json("items.json", &mut doc).unwrap();
+    let doc: serde_json::Value = serde_json::to_value(&doc).unwrap();
+    let key = |id: &str| {
+        doc[id]["minecraft:item_name"]["translate"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let spruce_key = key("bridges:spruce/log_bridge");
+    assert_eq!(spruce_key, "block.bridges.spruce.log_bridge");
+    assert_eq!(
+        plan.names.get(&spruce_key).map(String::as_str),
+        Some("Spruce Log Bridge")
+    );
+    assert_eq!(
+        key("bridges:birch/log_bridge"),
+        "block.bridges.birch.log_bridge"
+    );
+    let oak_key = key("bridges:oak/log_bridge");
+    assert_eq!(oak_key, "item.bridges.oak.log_bridge");
+    assert_eq!(
+        plan.names.get(&oak_key).map(String::as_str),
+        Some("Oak Log Bridge")
+    );
+    assert_eq!(key("bridges:dark_oak/log_bridge"), "custom.bridge");
+    assert!(
+        doc["bridges:jungle/log_bridge"]
+            .get("minecraft:item_name")
+            .is_none()
     );
     fs::remove_dir_all(scratch).unwrap();
 }

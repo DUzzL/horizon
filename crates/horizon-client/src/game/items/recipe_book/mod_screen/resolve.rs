@@ -69,21 +69,11 @@ impl<'a, 'w> Resolver<'a, 'w> {
                 self.resolve(dye)
                     .iter()
                     .map(|stack| {
-                        let name = stack
-                            .data()
-                            .and_then(|data| data.other("minecraft:dye"))
-                            .and_then(|tag| match tag {
-                                horizon_core::nbt::Tag::String(value) => {
-                                    Some(value.to_string_lossy())
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| items.get(&stack.item).and_then(|info| info.dye.clone()))
-                            .unwrap_or_else(|| "white".into());
-                        horizon_client::block_entity_render::DYES
-                            .iter()
-                            .position(|(id, _)| *id == name)
-                            .unwrap_or(0)
+                        horizon_client::mobs::sheep_dye::dye_color(
+                            stack,
+                            items.get(&stack.item).and_then(|info| info.dye.as_deref()),
+                        )
+                        .unwrap_or(0) as usize
                     })
                     .flat_map(|dye| targets.iter().map(move |stack| dye_stack(stack, dye)))
                     // SlotDisplay.applyDemoTransformation cycles targets fastest,
@@ -137,7 +127,7 @@ impl<'a, 'w> Resolver<'a, 'w> {
     pub(super) fn search_text(&self, stacks: &[ItemStack]) -> String {
         stacks
             .iter()
-            .map(|stack| horizon_client::stations::hover_name(&self.game.pack.names, stack))
+            .map(|stack| self.game.stack_hover_name(stack))
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()

@@ -177,22 +177,31 @@ impl ServerVersion {
             ..ids::Quirks::NONE
         };
         // Before 26.1 registry entries in components were EitherHolders, damage resistance a tag,
-        // and components held ItemStacks rather than templates.
+        // and components held ItemStacks rather than templates. Every nested stack (bundle_contents,
+        // charged_projectiles, container) is ItemStack.STREAM_CODEC: the count before the item.
         const BEFORE_26_1: ids::Quirks = ids::Quirks {
             either_holders_and_tag_resistance: true,
             stacks_in_components: true,
+            count_first_templates: true,
             ..BEFORE_26_3
         };
         static V26_2: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_3,
+            quirks: ids::Quirks {
+                block_components_renumbered: true,
+                ..BEFORE_26_3
+            },
             ..v26_2_ids::IDS
         };
         static V26_1: ids::Ids = ids::Ids {
-            quirks: BEFORE_26_3,
+            quirks: ids::Quirks {
+                block_components_renumbered: true,
+                ..BEFORE_26_3
+            },
             ..v26_1_2_ids::IDS
         };
         static V1_21_11: ids::Ids = ids::Ids {
             quirks: ids::Quirks {
+                block_components_renumbered: true,
                 blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },
@@ -217,6 +226,7 @@ impl ServerVersion {
         };
         static V1_21_10: ids::Ids = ids::Ids {
             quirks: ids::Quirks {
+                block_components_renumbered: true,
                 blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },
@@ -245,6 +255,7 @@ impl ServerVersion {
                 count_first_templates: true,
                 optional_profile_fields: true,
                 simple_spell_particles: true,
+                block_components_renumbered: true,
                 blocks_attacks_bypass_is_tag: true,
                 ..BEFORE_26_1
             },
@@ -291,6 +302,9 @@ impl ServerVersion {
             quirks: ids::Quirks {
                 wolf_variant_holder: true,
                 components_before_1_21_5: true,
+                // Stops the flag of 1.21.5 and newer (this spreads from V1_21_5) reaching 1.21.4 and older,
+                // whose block ids and component layouts are not covered by it.
+                block_components_renumbered: false,
                 ..V1_21_5.quirks
             },
             // Vanilla EntityDataSerializers' registration order (not their declaration order).

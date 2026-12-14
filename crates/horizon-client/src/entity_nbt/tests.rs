@@ -618,6 +618,88 @@ fn a_wolfs_save_keeps_its_armour_and_a_helmet_apart() {
     assert_eq!(m.extra.head_id(), Some("minecraft:iron_helmet"));
 }
 
+/// `TamableAnimal.readAdditionalSaveData` on a legacy save whose `Owner` is
+/// a player name: the name converts to that player's UUID (here, with no
+/// dedicated server's cache, the offline player of the name as written), a
+/// UUID spelling reads as itself, and a name past 16 units or empty is
+/// nobody — the mob comes up untamed.
+#[test]
+fn a_legacy_owner_name_converts_to_its_player() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = crate::mobs::Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    let load = |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    };
+    let alex = horizon_protocol::crypto::offline_uuid("Alex");
+    let wolf = load("Alex");
+    assert_eq!(
+        wolf.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(alex))
+    );
+    assert!(wolf.extra.tame);
+    let named = load("069a79f4-44e9-4726-a5be-fca90e38aaf5");
+    assert_eq!(
+        named.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(
+            0x069a79f444e94726a5befca90e38aaf5
+        ))
+    );
+    assert!(named.extra.tame);
+    for owner in ["AlexandriaTheGreat", ""] {
+        let wolf = load(owner);
+        assert_eq!(wolf.extra.owner, None, "{owner:?}");
+        assert!(!wolf.extra.tame, "{owner:?}");
+    }
+}
+
+/// `convertMobOwnerIfNecessary` checks the name-to-id cache before its
+/// singleplayer branch, and `PlayerList.placeNewPlayer` caches every joiner:
+/// a name a player joined under converts to that player's UUID (here a
+/// non-offline one), in any case, while a name nobody joined under takes the
+/// offline player.
+#[test]
+fn a_cached_owner_name_converts_to_the_cached_uuid_before_offline() {
+    let mut kind = crate::mobs::sensor_scan_tests::kind();
+    let ty = Arc::make_mut(&mut kind);
+    ty.id = "minecraft:wolf".into();
+    ty.species = crate::mobs::Species::Wolf;
+    let types = [("minecraft:wolf".into(), kind)].into();
+    let load = |owner: &str| {
+        let raw = Tag::compound([
+            ("id", string("minecraft:wolf")),
+            ("Pos", doubles(&[4.5, 220.0, 4.5])),
+            ("Owner", string(owner)),
+        ]);
+        mob_from_nbt(&raw, &types, 1, None).unwrap()
+    };
+    let cached = 0x069a79f444e94726a5befca90e38aaf5u128;
+    crate::save::note_known_player("CachedOwnerMike", cached);
+    for owner in ["CachedOwnerMike", "cachedownermike"] {
+        let wolf = load(owner);
+        assert_eq!(
+            wolf.extra.owner,
+            Some(crate::lan::playerdata::uuid_ints(cached)),
+            "{owner}"
+        );
+        assert!(wolf.extra.tame, "{owner}");
+    }
+    let uncached = horizon_protocol::crypto::offline_uuid("UncachedMike");
+    let wolf = load("UncachedMike");
+    assert_eq!(
+        wolf.extra.owner,
+        Some(crate::lan::playerdata::uuid_ints(uncached))
+    );
+    assert!(wolf.extra.tame);
+}
+
 /// `Wolf` and `Cat` read `CollarColor` with `DyeColor.LEGACY_ID_CODEC`: a
 /// byte through `DyeColor.byId`, whose out-of-range answer is the first
 /// colour, white (`OutOfBoundsStrategy.ZERO`). Nothing wraps.
@@ -996,6 +1078,8 @@ fn rocket_and_trident_round_trip() {
             left_owner: false,
             on_ground: true,
             has_been_shot: false,
+            // `putShort` wraps: 70_000 fire ticks save as the short 4464.
+            fire_ticks: 70_000,
             fall_distance: 2.5,
         },
         [1, 2, 3, 4],
@@ -1010,6 +1094,7 @@ fn rocket_and_trident_round_trip() {
     assert_eq!(r.rotation, [90.0, 10.0]);
     // Entity.saveWithoutId/load keep the fall.
     assert_eq!(r.fall_distance, 2.5);
+    assert_eq!(r.fire_ticks, 4464, "the saved Fire short wrapped");
     let trident = ItemStack::new("minecraft:trident", 1);
     let tag = trident_to_nbt(
         &TridentSave {
@@ -1148,6 +1233,107 @@ fn armor_stand_keeps_no_gravity_through_a_save() {
     assert!(!armor_stand_from_nbt(&cleared, 7).unwrap().no_gravity);
 }
 
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData`: the short
+/// `DeathTime` loads and saves live (a zero-health stand's death count
+/// survives a save), and `setHealth` clamps a negative health to 0.
+#[test]
+fn armor_stand_death_time_and_zero_health_round_trip() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float(0.0f32.to_bits())),
+        ("DeathTime", Tag::Short(7)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!((a.health, a.death_time), (0.0, 7));
+    a.death_time = 19;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("DeathTime"), Some(&Tag::Short(19)));
+    assert_eq!(saved.get("Health"), Some(&Tag::Float(0.0f32.to_bits())));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!((restored.health, restored.death_time), (0.0, 19));
+    // A negative saved health loads as 0, and DeathTime narrows to a short.
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("Health", Tag::Float((-3.0f32).to_bits())),
+        ("DeathTime", Tag::Int(70000)),
+    ]);
+    let a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.health, 0.0);
+    assert_eq!(a.death_time, 4464, "70000 narrowed to a short");
+}
+
+/// `LivingEntity.readAdditionalSaveData`/`addAdditionalSaveData` and
+/// `Entity.load`/`saveWithoutId`: `HurtTime` narrows to a short,
+/// `AbsorptionAmount` loads unclamped and saves live, `Air` defaults
+/// to the max supply, and `FallFlying` carries the stand's live counter
+/// over whatever the loaded tag held. (`PortalCooldown` is the game
+/// layer's portal state, not this writer's.)
+#[test]
+fn armor_stand_living_counters_round_trip_live() {
+    let doubles = |v: [f64; 3]| Tag::List(v.map(|d| Tag::Double(d.to_bits())).to_vec());
+    let tag = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+        ("HurtTime", Tag::Int(70000)),
+        ("AbsorptionAmount", Tag::Float(6.5f32.to_bits())),
+        ("Air", Tag::Short(100)),
+        ("FallFlying", Tag::Byte(1)),
+    ]);
+    let mut a = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(a.hurt_time, 4464, "70000 narrowed to a short");
+    assert_eq!(
+        a.absorption_amount, 6.5,
+        "loaded unclamped, above the 0 max"
+    );
+    assert_eq!(a.air_supply, 100);
+    assert!(a.fall_flying);
+    assert_eq!(a.fall_fly_ticks, 0, "the glide count is not saved");
+    a.hurt_time = 3;
+    a.absorption_amount = 2.5;
+    a.air_supply = 288;
+    a.fall_flying = false;
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&tag));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(3)));
+    assert_eq!(
+        saved.get("AbsorptionAmount"),
+        Some(&Tag::Float(2.5f32.to_bits()))
+    );
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(288)));
+    assert_eq!(saved.get("FallFlying"), Some(&Tag::Byte(0)));
+    let restored = armor_stand_from_nbt(&saved, 7).unwrap();
+    assert_eq!(
+        (
+            restored.hurt_time,
+            restored.absorption_amount,
+            restored.air_supply,
+            restored.fall_flying
+        ),
+        (3, 2.5, 288, false)
+    );
+    // A stand saved without the counters loads the defaults and saves them.
+    let bare = Tag::compound([
+        ("id", string("minecraft:armor_stand")),
+        ("Pos", doubles([0.0, 64.0, 0.0])),
+    ]);
+    let a = armor_stand_from_nbt(&bare, 7).unwrap();
+    assert_eq!(
+        (
+            a.hurt_time,
+            a.absorption_amount,
+            a.air_supply,
+            a.fall_flying
+        ),
+        (0, 0.0, 300, false)
+    );
+    let saved = armor_stand_to_nbt(&a, [0; 4], Some(&bare));
+    assert_eq!(saved.get("Air"), Some(&Tag::Short(300)));
+    assert_eq!(saved.get("PortalCooldown"), Some(&Tag::Int(0)));
+    assert_eq!(saved.get("HurtTime"), Some(&Tag::Short(0)));
+}
+
 /// `Entity.load`: a Motion component past 10 blocks a tick loads as 0,
 /// the others as saved.
 #[test]
@@ -1170,23 +1356,37 @@ fn armor_stand_drops_a_motion_component_past_ten() {
 }
 
 fn falling_decode_registry() -> BlockRegistry {
+    let door = |facing: &str, open: &str| {
+        Tag::compound([
+            ("id", string("test:door")),
+            (
+                "properties",
+                Tag::compound([("facing", string(facing)), ("open", string(open))]),
+            ),
+        ])
+    };
+    let mut states: Vec<Tag> = ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
+        .into_iter()
+        .map(string)
+        .collect();
+    // Door states 3..=6: the default is north/false (3); east/false is 4,
+    // north/true is 5 and east/true is 6.
+    states.extend([
+        door("north", "false"),
+        door("east", "false"),
+        door("north", "true"),
+        door("east", "true"),
+    ]);
     BlockRegistry::from_nbt(&Tag::compound([
         ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        (
-            "states",
-            Tag::List(
-                ["minecraft:air", "minecraft:sand", "minecraft:gravel"]
-                    .into_iter()
-                    .map(string)
-                    .collect(),
-            ),
-        ),
+        ("states", Tag::List(states)),
         (
             "defaults",
             Tag::compound([
                 ("minecraft:air", Tag::Int(0)),
                 ("minecraft:sand", Tag::Int(1)),
                 ("minecraft:gravel", Tag::Int(2)),
+                ("test:door", Tag::Int(3)),
             ]),
         ),
     ]))
@@ -1256,6 +1456,62 @@ fn falling_decode_modern_boundary_keeps_shared_legacy_reader() {
         let saved = falling_decode_save(&registry, &input);
         assert_eq!(saved.get("BlockState"), Some(&string(expected)));
     }
+}
+
+#[test]
+fn block_state_readers_keep_valid_properties_beside_invalid_ones() {
+    let registry = falling_decode_registry();
+    let modern =
+        |properties: Tag| Tag::compound([("id", string("test:door")), ("properties", properties)]);
+    // East/false (4): `facing` is valid and applies, `open` is invalid and
+    // keeps its default `false`, and the unknown key is ignored.
+    let invalid_beside_valid = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", string("bogus")),
+        ("bogus", string("x")),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    assert_eq!(
+        falling_state_from_nbt(&registry, &invalid_beside_valid).map(|id| id.0),
+        Some(4)
+    );
+    // A non-string value is an invalid value for its property only.
+    let non_string = modern(Tag::compound([
+        ("facing", string("east")),
+        ("open", Tag::Int(1)),
+    ]));
+    assert_eq!(
+        state_from_nbt(&registry, &non_string).map(|id| id.0),
+        Some(4)
+    );
+    // The legacy form resolves the same way.
+    let legacy = Tag::compound([
+        ("Name", string("test:door")),
+        (
+            "Properties",
+            Tag::compound([("facing", string("east")), ("open", string("bogus"))]),
+        ),
+    ]);
+    assert_eq!(state_from_nbt(&registry, &legacy).map(|id| id.0), Some(4));
+    // A missing property keeps its default while a valid sibling applies:
+    // north/true (5).
+    let missing = modern(Tag::compound([("open", string("true"))]));
+    assert_eq!(state_from_nbt(&registry, &missing).map(|id| id.0), Some(5));
+    assert_eq!(
+        falling_state_from_nbt(&registry, &missing).map(|id| id.0),
+        Some(5)
+    );
+    // An unknown block name reads as no state, and a falling block falls
+    // back to sand (1).
+    let unknown = Tag::compound([("id", string("minecraft:nope"))]);
+    assert_eq!(state_from_nbt(&registry, &unknown), None);
+    assert_eq!(
+        falling_state_from_nbt(&registry, &unknown).map(|id| id.0),
+        Some(1)
+    );
 }
 
 #[test]

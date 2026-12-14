@@ -603,8 +603,9 @@ impl Game<'_> {
     /// `ItemStack.isItemEnabled(level.enabledFeatures())`: the item's
     /// required features (vanilla's default set when it declares none) are
     /// a subset of the level's enabled features, whose own empty list is
-    /// that same default set.
-    fn item_enabled(&self, stack: &ItemStack) -> bool {
+    /// that same default set. Shared by this dispenser's gate and the
+    /// campfire's `cookTick`.
+    pub(super) fn item_enabled(&self, stack: &ItemStack) -> bool {
         let enabled = mod_api::FeatureFlags::new(self.enabled_feature_ids().clone());
         let required: &[String] = match self.items().items.get(&stack.item) {
             Some(info) => &info.required_features,
@@ -1458,7 +1459,7 @@ impl Game<'_> {
         self.persist.uuids.insert(self.next_entity, uuid);
         let stand =
             horizon_client::entities::ArmorStand::new(self.next_entity, foot, y_rot(facing));
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.armor_stands.push(stand);
         // EntityType.appendDefaultStackConfig: the dispenser's yaw first, then
         // the item's createDefaultStackConfig with no user.
@@ -1531,7 +1532,7 @@ impl Game<'_> {
         if chest {
             boat = boat.with_chest();
         }
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
         self.boats.push(boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
@@ -1582,7 +1583,7 @@ impl Game<'_> {
             kind,
             Vec3::new(x, base_y + y_offset, z),
         );
-        self.world.modified.insert((front.0 >> 4, front.2 >> 4));
+        self.world.mark_dirty((front.0 >> 4, front.2 >> 4));
         self.carts.push(cart);
         // AbstractMinecart.createMinecart: createDefaultStackConfig with no user.
         let id = self.next_entity;
@@ -1662,13 +1663,11 @@ impl Game<'_> {
                 .bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES)
                 && sulfur_cube::prime(&mut self.mobs[i], false)
             {
-                let m = &mut self.mobs[i];
-                let (at, id) = (m.position, m.id);
-                let mut events = Vec::new();
-                m.voice("entity.tnt.primed", &mut events);
+                // `primeTime` queued its primed sound and `PRIME_FUSE` in
+                // the cube's outbox; run them now, as the dispense lights
+                // the fuse. No second emission of either here.
+                let events = std::mem::take(&mut self.mobs[i].outbox);
                 self.handle_mob_events(events)?;
-                let ctx = self.who_context(Some(horizon_client::mobs::Who::Mob(id)), None);
-                self.post_game_event("minecraft:prime_fuse", [at.x, at.y, at.z], ctx);
             }
             return Ok((self.hurt_and_break(stack, 1), CLICK));
         }
@@ -2499,7 +2498,7 @@ impl Game<'_> {
             }
             let at = self.mobs[i].position;
             let (id, kind) = (self.mobs[i].id, self.mobs[i].kind.id.clone());
-            let target = horizon_client::mobs::drops::loot_entity(&self.mobs[i], None);
+            let target = self.mob_loot_entity(&self.mobs[i]);
             let mut drops = self.sequence_loot_entity_interact(
                 "minecraft:brush/armadillo",
                 Some(&stack),
@@ -2912,13 +2911,17 @@ mod tests {
         fn asked(&self) -> Vec<(String, u32, String, Option<[f64; 3]>)> {
             std::mem::take(&mut *self.asked.lock().unwrap())
         }
-        /// Runs `test` with a mod whose part of the iron helmet is this one installed.
+        /// Runs `test` with a mod whose part of the iron helmet is this one installed. The parts
+        /// are installed inside the `with_mods` scope, which restores this thread's Parts snapshot
+        /// on exit, so the part does not outlive `test`.
         fn installed(&self, test: impl FnOnce()) {
             let tailor = mod_api::ModEntry::new("tailor", Box::new(Tailor(self.clone())));
             let mods: mod_api::Mods = vec![tailor].into();
             crate::entry::install_client_hooks();
-            super::super::api_values::install_parts(&mods).unwrap();
-            mod_platform::testing::with_mods(mods, test);
+            mod_platform::testing::with_mods(mods.clone(), || {
+                super::super::api_values::install_parts(&mods).unwrap();
+                test()
+            });
         }
     }
 
@@ -3258,6 +3261,62 @@ mod tests {
             assert_eq!(
                 game.mobs[0].equipment_stacks()[6],
                 Some(ItemStack::new("minecraft:dirt", 1))
+            );
+        });
+    }
+
+    /// `tryIgniteExplosiveEntities`: a flint-and-steel dispenser lights the
+    /// cube in front of it, and the primed sound plays exactly once — the
+    /// shared `primeTime` emission, with nothing left queued to sound again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispenser_primes_a_sulfur_cube_once() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            let mut mob = Mob::new(
+                12,
+                kind,
+                horizon_core::geometry::Vec3::new(1.5, 0.0, 0.5),
+                0.0,
+            );
+            mob.extra.set_body(Some("minecraft:tnt".into()));
+            mob.extra.armor_attributes = game.motion.attributes.create(&mob.kind.id).map(Box::new);
+            sulfur_cube::adopt_body(&mut mob);
+            game.mobs.push(mob);
+            game.audio.capture = Some(Vec::new());
+            let (left, event) = game
+                .dispense_flint_and_steel(
+                    (0, 0, 0),
+                    Direction::East,
+                    ItemStack::new("minecraft:flint_and_steel", 1),
+                )
+                .unwrap();
+            assert_eq!(event, CLICK);
+            assert_eq!(left.map(|s| s.damage), Some(1), "the steel took the wear");
+            let cube = &game.mobs[0];
+            assert!(sulfur_cube::primed(cube), "the fuse is lit");
+            let heard = game.audio.capture.take().unwrap_or_default();
+            assert_eq!(
+                heard
+                    .iter()
+                    .filter(|s| s.event == "minecraft:entity.tnt.primed")
+                    .count(),
+                1,
+                "one primed sound at the dispense: {heard:?}"
+            );
+            assert!(
+                cube.outbox.is_empty(),
+                "nothing queued to sound a second time: {:?}",
+                cube.outbox
             );
         });
     }

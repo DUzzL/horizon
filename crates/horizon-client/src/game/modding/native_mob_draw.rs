@@ -5,16 +5,16 @@
 //! the helpers block entities draw with; then its model and vanilla layers, or in their place the
 //! renderer a mod registered for its type (`register_entity_renderers`); after them, the layers mods added
 //! to its type or player model (`register_entity_layers`, `EntityRenderersEvent.AddLayers`), then
-//! `render_living_post` and `render_player_post`. A canceled pre hook skips all of the entity's
-//! drawing this frame, the later passes' name tag, shadow, flames and leash included: they ask
-//! [`Game::render_canceled`], which the frame's entity pass starts afresh.
+//! `render_living_post` and `render_player_post`. A canceled pre hook skips the entity's model,
+//! name tag, and leash this frame (they ask [`Game::render_canceled`], which the frame's entity
+//! pass starts afresh), while flames and entity shadows are still submitted.
 pub use mod_api::game::{MobRender, PlayerRender};
 
 use super::{Game, native_block_entity_draw::BlockEntityDraw};
 use glam::{DVec3, Mat4};
 use horizon_client::{
     block_entity_render::diffuse_lights,
-    fast_hash::FxHashSet,
+    fast_hash::{FxHashMap, FxHashSet},
     mesher::Vertex,
     mobs::{Mob, Species, anim, render, villager},
 };
@@ -55,6 +55,7 @@ struct EntityFrame {
     listened: MobRenderHooks,
     equipment: bool,
     canceled: FxHashSet<u32>,
+    mob_states: FxHashMap<(usize, usize, u32, u32), EntityRenderState>,
 }
 
 thread_local! {
@@ -76,6 +77,7 @@ pub(in crate::game) fn begin_entity_frame() {
         frame.listened = hooks;
         frame.equipment = equipment;
         frame.canceled.clear();
+        frame.mob_states.clear();
     });
 }
 
@@ -154,6 +156,7 @@ pub(super) fn entity_render_state(m: &Mob, id: u32, partial: f32) -> EntityRende
         yaw: m.previous_yaw + horizon_client::mobs::living::wrap(m.yaw - m.previous_yaw) * partial,
         pitch: pose.x_rot,
         living: Some(living.into()),
+        values: Default::default(),
     }
     .into()
 }
@@ -166,6 +169,53 @@ pub(super) fn mob_pose(at: DVec3, body_yaw: f32) -> Mat4 {
 }
 
 impl Game<'_> {
+    pub(super) fn modified_entity_render_state(
+        &self,
+        mob: &Mob,
+        id: u32,
+        partial: f32,
+    ) -> EntityRenderState {
+        if !super::native_entity_render_state_modifiers::enabled() {
+            return entity_render_state(mob, id, partial);
+        }
+        let key = (
+            self as *const _ as usize,
+            mob as *const Mob as usize,
+            id,
+            partial.to_bits(),
+        );
+        if let Some(state) = FRAME.with_borrow(|frame| frame.mob_states.get(&key).cloned()) {
+            return state;
+        }
+        let state = self.modified_entity_render_state_uncached(mob, id, partial);
+        FRAME.with_borrow_mut(|frame| {
+            frame.mob_states.insert(key, state.clone());
+        });
+        state
+    }
+
+    pub(super) fn modified_entity_render_state_uncached(
+        &self,
+        mob: &Mob,
+        id: u32,
+        partial: f32,
+    ) -> EntityRenderState {
+        let mut state = entity_render_state(mob, id, partial);
+        if let Some(entity) = self.entity(id) {
+            super::native_entity_render_state_modifiers::apply(
+                self,
+                entity,
+                mob.kind.id.as_str(),
+                &mut state,
+            );
+        }
+        state
+    }
+
+    pub(in crate::game) fn clear_entity_render_state_cache() {
+        FRAME.with_borrow_mut(|frame| frame.mob_states.clear());
+    }
+
     /// Ask before the local player's span is classified as world-visible or shadow-only.
     pub(super) fn first_person_body(&self, partial: f32) -> Option<FirstPersonBody> {
         if self.own_body_in_view()
@@ -179,8 +229,11 @@ impl Game<'_> {
             return None;
         }
         let mob = self.player_model.as_ref()?;
-        let player =
-            entity_render_state(mob, render_id(mob.id, true, self.own_entity_id()), partial);
+        let player = self.modified_entity_render_state(
+            mob,
+            render_id(mob.id, true, self.own_entity_id()),
+            partial,
+        );
         let mut body = FirstPersonBody::default();
         self.native_render_first_person_body(&player, self.riding.is_some(), &mut body);
         if !body.offset.into_iter().all(f32::is_finite) {
@@ -194,8 +247,10 @@ impl Game<'_> {
     pub(super) fn mob_render_listened(&self) -> MobRenderHooks {
         FRAME.with_borrow(|frame| frame.listened)
     }
-    /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the later passes
-    /// (flames, name tags, shadows, leashes) leave it out too.
+    /// Whether a mod's pre hook canceled the drawing of entity `id` this frame: the model, name
+    /// tag, and leash passes leave it out too, while flames and entity shadows are still submitted
+    /// (matching vanilla/NeoForge where `EntityRenderDispatcher` submits them outside
+    /// `RenderLivingEvent.Pre`).
     pub(in crate::game) fn render_canceled(&self, id: u32) -> bool {
         FRAME.with_borrow(|frame| !frame.canceled.is_empty() && frame.canceled.contains(&id))
     }
@@ -292,7 +347,7 @@ impl Game<'_> {
         let Some(resolved) = super::native_entity_renderers::living_renderer(mob) else {
             return false;
         };
-        let entity = entity_render_state(mob, mob.id, partial);
+        let entity = self.modified_entity_render_state(mob, mob.id, partial);
         let feet = mob.previous.lerp(mob.position, f64::from(partial));
         let feet = DVec3::new(feet.x, feet.y, feet.z);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);

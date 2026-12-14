@@ -370,6 +370,7 @@ impl Opt {
                 "options.modelPart.hat",
             ][i],
             Opt::SkinLayers3d => "horizon.options.three_d_skin_layers",
+            Opt::MacosShiftHotbarScrollFix => "horizon.options.macos_shift_hotbar_scroll_fix",
             Opt::MainHand => "options.mainHand",
             Opt::AllowServerListing => "options.allowServerListing",
             Opt::RealmsNotifications => "options.realmsNotifications.button",
@@ -600,14 +601,14 @@ impl Opt {
             | Opt::DamageTilt
             | Opt::GlintSpeed
             | Opt::GlintStrength => {
-                let value = s.file.double(self.file_key().unwrap()) as f32;
+                let value = s.file.double(self.file_key().unwrap());
                 if value == 0.0 {
                     generic(c, tr("options.off"))
                 } else {
                     percent(c, value)
                 }
             }
-            Opt::PanoramaSpeed => percent(c, s.file.double("panoramaScrollSpeed") as f32),
+            Opt::PanoramaSpeed => percent(c, s.file.double("panoramaScrollSpeed")),
             Opt::SprintWindow => {
                 let value = if s.sprint_window == 0 {
                     tr("options.off")
@@ -631,7 +632,7 @@ impl Opt {
                 } else if s.sensitivity == 1.0 {
                     generic(c, tr("options.sensitivity.max"))
                 } else {
-                    percent(c, 2.0 * s.sensitivity)
+                    percent(c, f64::from(2.0 * s.sensitivity))
                 }
             }
             Opt::WheelSensitivity => generic(
@@ -648,7 +649,7 @@ impl Opt {
                 if v == 0.0 {
                     generic(&caption, tr("options.off"))
                 } else {
-                    percent(&caption, v)
+                    percent(&caption, f64::from(v))
                 }
             }
             Opt::GuiScale => {
@@ -673,7 +674,7 @@ impl Opt {
                 }
             }
             Opt::CloudRange => generic(c, Text::tr("options.chunks", &[&s.cloud_range])),
-            Opt::EntityDistance => percent(c, s.entity_distance),
+            Opt::EntityDistance => percent(c, f64::from(s.entity_distance)),
             Opt::BiomeBlend => generic(
                 c,
                 tr(&format!(
@@ -727,13 +728,13 @@ impl Opt {
                     generic(c, Text::literal(s.menu_blur.to_string()))
                 }
             }
-            Opt::ChatOpacity => percent(c, s.chat_opacity * 0.9 + 0.1),
-            Opt::TextBackgroundOpacity => percent(c, s.text_background_opacity),
+            Opt::ChatOpacity => percent(c, f64::from(s.chat_opacity * 0.9 + 0.1)),
+            Opt::TextBackgroundOpacity => percent(c, f64::from(s.text_background_opacity)),
             Opt::ChatScale => {
                 if s.chat_scale == 0.0 {
                     generic(c, tr("options.off"))
                 } else {
-                    percent(c, s.chat_scale)
+                    percent(c, f64::from(s.chat_scale))
                 }
             }
             Opt::ChatWidth => chat_px(c, (s.chat_width * 280.0 + 40.0).floor()),
@@ -741,7 +742,7 @@ impl Opt {
             Opt::ChatHeightUnfocused => {
                 chat_px(c, (s.chat_height_unfocused * 160.0 + 20.0).floor())
             }
-            Opt::ChatLineSpacing => percent(c, s.chat_line_spacing),
+            Opt::ChatLineSpacing => percent(c, f64::from(s.chat_line_spacing)),
             Opt::NotificationDisplayTime => generic(
                 c,
                 Text::tr(
@@ -749,9 +750,9 @@ impl Opt {
                     &[&format!("{:.1}", s.notification_display_time)],
                 ),
             ),
-            Opt::PadLookSensitivity => percent(c, 2.0 * s.controller.look_sensitivity),
-            Opt::PadPointerSpeed => percent(c, s.controller.pointer_speed),
-            Opt::PadScrollSpeed => percent(c, s.controller.scroll_speed / 12.0),
+            Opt::PadLookSensitivity => percent(c, f64::from(2.0 * s.controller.look_sensitivity)),
+            Opt::PadPointerSpeed => percent(c, f64::from(s.controller.pointer_speed)),
+            Opt::PadScrollSpeed => percent(c, f64::from(s.controller.scroll_speed / 12.0)),
             Opt::PadRepeatDelay | Opt::PadRepeatInterval => generic(
                 c,
                 Text::tr(
@@ -904,6 +905,7 @@ impl Opt {
             } else {
                 "options.off"
             }),
+            Opt::MacosShiftHotbarScrollFix => on_off(s.extras.macos_shift_hotbar_scroll_fix),
             Opt::ToggleAttack => tr(if s.toggle_attack {
                 "options.key.toggle"
             } else {
@@ -1235,6 +1237,9 @@ impl Opt {
             Opt::ToggleCrouch => s.toggle_crouch = !s.toggle_crouch,
             Opt::ToggleSprint => s.toggle_sprint = !s.toggle_sprint,
             Opt::SkinLayers3d => s.extras.three_d_skin_layers = !s.extras.three_d_skin_layers,
+            Opt::MacosShiftHotbarScrollFix => {
+                s.extras.macos_shift_hotbar_scroll_fix = !s.extras.macos_shift_hotbar_scroll_fix
+            }
             Opt::ToggleAttack => s.toggle_attack = !s.toggle_attack,
             Opt::ToggleUse => s.toggle_use = !s.toggle_use,
             Opt::AutoJump => s.auto_jump = !s.auto_jump,
@@ -1926,7 +1931,7 @@ pub struct OptionsUi {
     /// Controller Settings, on the settings shell.
     controller: shell::Shell<crate::controller_ui::ControllerScreen>,
     /// Horizon Extras, on the settings shell.
-    extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
+    pub(crate) extras: shell::Shell<crate::extras_ui::ExtrasScreen>,
     /// The radial menu's pages, on the settings shell.
     radial: shell::Shell<crate::radial_editor::RadialScreen>,
     /// The list of actions for one of the radial menu's slots.
@@ -2802,12 +2807,16 @@ impl OptionsUi {
         let Some(page) = &m.native else {
             return rows;
         };
+        let visible = page.visible_settings();
         // Settings sharing a category draw under one heading, even when registrations
         // interleave categories: groups in first-appearance order, registration order
         // within each, uncategorized settings headingless where they first appear. `j`
         // stays the setting's index in the page, whatever order its row draws in.
         let mut categories: Vec<Option<&str>> = Vec::new();
-        for setting in &page.settings {
+        for (setting, &shown) in page.settings.iter().zip(&visible) {
+            if !shown {
+                continue;
+            }
             let category = setting.category.as_deref();
             if !categories.contains(&category) {
                 categories.push(category);
@@ -2817,8 +2826,8 @@ impl OptionsUi {
             if let Some(category) = group {
                 rows.push(Row::Heading(category.to_owned()));
             }
-            for (j, setting) in page.settings.iter().enumerate() {
-                if setting.category.as_deref() != group {
+            for ((j, setting), &shown) in page.settings.iter().enumerate().zip(&visible) {
+                if !shown || setting.category.as_deref() != group {
                     continue;
                 }
                 let widget = match (&setting.value, u16::try_from(i), u16::try_from(j)) {
@@ -3091,6 +3100,12 @@ impl OptionsUi {
                 )];
                 let controls = vanilla_control_options();
                 rows.extend(pairs(&controls));
+                // Horizon's macOS-only Shift-scroll fix (MC-266429), after
+                // vanilla's rows and off by default. A whole row: the caption
+                // is long in every language.
+                if cfg!(target_os = "macos") {
+                    rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
+                }
                 // Horizon's controller page, after vanilla's rows.
                 rows.push(Row::Buttons(
                     button(
@@ -4094,7 +4109,9 @@ impl OptionsUi {
                         // `PackSelectionModel.commit` already drops `server/…`
                         // ids; keep the same filter if the screen is rebuilt.
                         let ids = crate::packs::player_pack_ids(ids);
-                        s.resource_packs = ids.clone();
+                        // The High Contrast option follows this list: a pack
+                        // removed here must not leave the option reading on.
+                        s.set_resource_packs(ids.clone());
                         self.pack_selection = ids.clone();
                         events.push(Event::Packs(ids));
                     }
@@ -5218,7 +5235,13 @@ mod tests {
                     }
                     options
                 });
-        assert_eq!(options, vanilla_control_options());
+        let mut expected = vanilla_control_options();
+        // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
+        // rows on macOS, off by default.
+        if cfg!(target_os = "macos") {
+            expected.push(Opt::MacosShiftHotbarScrollFix);
+        }
+        assert_eq!(options, expected);
     }
 
     #[test]
@@ -5274,6 +5297,21 @@ mod tests {
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
         }
+    }
+
+    #[test]
+    fn macos_shift_hotbar_scroll_fix_option_can_be_switched() {
+        // MC-266429: the hotbar wheel in play reads it, so it stays clickable.
+        assert!(Opt::MacosShiftHotbarScrollFix.available());
+        assert_eq!(
+            Opt::MacosShiftHotbarScrollFix.caption(),
+            "horizon.options.macos_shift_hotbar_scroll_fix"
+        );
+        let mut s = Settings::default();
+        assert!(!s.extras.macos_shift_hotbar_scroll_fix);
+        Opt::MacosShiftHotbarScrollFix.cycle(&mut s, false, [854, 480]);
+        assert!(s.extras.macos_shift_hotbar_scroll_fix);
+        assert!(crate::extras::Extras::parse(&s.extras.serialize()).macos_shift_hotbar_scroll_fix);
     }
 
     #[test]
@@ -5531,6 +5569,7 @@ mod tests {
                     tooltip: None,
                     value: crate::mod_list::NativeSettingValue::Toggle(true),
                     category: None,
+                    show_when: None,
                 }],
                 ..Default::default()
             }),
@@ -5572,6 +5611,7 @@ mod tests {
             tooltip: None,
             category: category.map(str::to_owned),
             value,
+            show_when: None,
         };
         s.mods.installed.push(crate::mod_list::Installed {
             id: "native".into(),
@@ -5709,6 +5749,7 @@ mod tests {
             tooltip: None,
             category: None,
             value,
+            show_when: None,
         };
         s.mods.installed.push(crate::mod_list::Installed {
             id: "native".into(),
@@ -5743,6 +5784,246 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_page_shows_only_matching_conditional_settings() {
+        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
+        use mod_api::SettingValue;
+        let atlas = atlas();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        let size = (480.0, 240.0);
+        let setting =
+            |key: &str,
+             category: Option<&str>,
+             value: V,
+             show_when: Option<(&str, SettingValue)>| NativeSetting {
+                key: key.into(),
+                label: key.into(),
+                tooltip: None,
+                category: category.map(str::to_owned),
+                value,
+                show_when: show_when.map(|(k, v)| NativeSettingVisibility {
+                    key: k.into(),
+                    value: v,
+                }),
+            };
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "native".into(),
+            title: "Native 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                settings: vec![
+                    setting(
+                        "mode",
+                        None,
+                        V::Choice {
+                            options: vec!["a".into(), "b".into()],
+                            index: 0,
+                        },
+                        None,
+                    ),
+                    // Non-default saved value (3.0) hidden while `mode` is 0; must stay 3.0
+                    // across hide and reopen.
+                    setting(
+                        "strength",
+                        Some("test.advanced"),
+                        V::Range {
+                            min: 0.0,
+                            max: 4.0,
+                            step: 1.0,
+                            value: 3.0,
+                        },
+                        Some(("mode", SettingValue::Choice(1))),
+                    ),
+                    setting(
+                        "boost",
+                        Some("test.advanced"),
+                        V::Toggle(true),
+                        Some(("strength", SettingValue::Range(3.0))),
+                    ),
+                ],
+                ..Default::default()
+            }),
+        });
+        ui.show(Page::NativeMod(0));
+        let row_summary = |ui: &OptionsUi, s: &Settings| -> Vec<String> {
+            ui.native_rows(s, 0)
+                .iter()
+                .map(|row| match row {
+                    Row::Note(_) => "note".to_string(),
+                    Row::Heading(key) => format!("heading:{key}"),
+                    Row::Buttons(widget, _) => match &widget.kind {
+                        WKind::Button {
+                            act: Act::NativeSetting(_, j),
+                            ..
+                        } => format!("button:{j}"),
+                        WKind::Slider {
+                            opt: Opt::ModSetting(_, j),
+                            ..
+                        } => format!("slider:{j}"),
+                        _ => "other".to_string(),
+                    },
+                    _ => "other".to_string(),
+                })
+                .collect()
+        };
+        // Initially `mode` is 0, so `strength`, `boost`, and their heading are all omitted.
+        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
+
+        // Clicking `mode` switches it to 1, revealing the heading, `strength` (still 3.0),
+        // and `boost` (since `strength` == 3.0).
+        let (widgets, ..) = ui.layout(&s, size.0, size.1);
+        let mode_btn = widgets
+            .iter()
+            .find(|w| {
+                matches!(
+                    w.kind,
+                    WKind::Button {
+                        act: Act::NativeSetting(0, 0),
+                        ..
+                    }
+                )
+            })
+            .expect("mode button");
+        let (mx, my) = (mode_btn.x + 1.0, mode_btn.y + 1.0);
+        let events = ui.click(&mut s, &atlas, mx, my, size, [480, 240], false, false);
+        assert!(events.contains(&Event::NativeSetting(0, 0)), "{events:?}");
+        assert_eq!(
+            row_summary(&ui, &s),
+            [
+                "note",
+                "button:0",
+                "heading:test.advanced",
+                "slider:1",
+                "button:2"
+            ]
+        );
+
+        // Clicking `mode` again hides them, while preserving `strength`'s saved 3.0 value.
+        ui.click(&mut s, &atlas, mx, my, size, [480, 240], false, false);
+        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
+        assert_eq!(
+            s.mods.installed[0].native.as_ref().unwrap().settings[1].value,
+            V::Range {
+                min: 0.0,
+                max: 4.0,
+                step: 1.0,
+                value: 3.0,
+            }
+        );
+
+        // Reopening the page still keeps the hidden setting hidden and its value untouched.
+        ui.show(Page::NativeMod(0));
+        assert_eq!(row_summary(&ui, &s), ["note", "button:0"]);
+        assert_eq!(
+            s.mods.installed[0].native.as_ref().unwrap().settings[1].value,
+            V::Range {
+                min: 0.0,
+                max: 4.0,
+                step: 1.0,
+                value: 3.0,
+            }
+        );
+    }
+
+    #[test]
+    fn hiding_a_mod_setting_drops_its_keyboard_focus_and_slider_drag() {
+        use crate::mod_list::{NativeSetting, NativeSettingValue as V, NativeSettingVisibility};
+        use mod_api::SettingValue;
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        s.mods.installed.push(crate::mod_list::Installed {
+            id: "native".into(),
+            title: "Native 1.0".into(),
+            description: String::new(),
+            problem: None,
+            dev: false,
+            native: Some(crate::mod_list::NativePage {
+                settings: vec![
+                    NativeSetting {
+                        key: "enabled".into(),
+                        label: "enabled".into(),
+                        tooltip: None,
+                        value: V::Toggle(true),
+                        category: None,
+                        show_when: None,
+                    },
+                    NativeSetting {
+                        key: "extra".into(),
+                        label: "extra".into(),
+                        tooltip: None,
+                        value: V::Toggle(false),
+                        category: None,
+                        show_when: Some(NativeSettingVisibility {
+                            key: "enabled".into(),
+                            value: SettingValue::Toggle(true),
+                        }),
+                    },
+                    NativeSetting {
+                        key: "scale".into(),
+                        label: "scale".into(),
+                        tooltip: None,
+                        value: V::Range {
+                            min: 0.0,
+                            max: 2.0,
+                            step: 0.5,
+                            value: 1.0,
+                        },
+                        category: None,
+                        show_when: Some(NativeSettingVisibility {
+                            key: "enabled".into(),
+                            value: SettingValue::Toggle(true),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            }),
+        });
+        ui.show(Page::NativeMod(0));
+        ui.focus = Some(FocusId::Act(Act::NativeSetting(0, 1)));
+        ui.focus_from_keyboard = true;
+        ui.dragging = Some(Opt::ModSetting(0, 2));
+        ui.slider_value = Some((Opt::ModSetting(0, 2), 0.5, Instant::now()));
+        // While visible, layout keeps focus and drag.
+        let _ = ui.layout(&s, 480.0, 240.0);
+        assert_eq!(ui.focus, Some(FocusId::Act(Act::NativeSetting(0, 1))));
+        assert_eq!(ui.dragging, Some(Opt::ModSetting(0, 2)));
+
+        // Hiding the dependent settings drops their stale focus and drag on relayout.
+        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(false);
+        let _ = ui.layout(&s, 480.0, 240.0);
+        assert_eq!(ui.focus, None);
+        assert!(!ui.focus_from_keyboard);
+        assert_eq!(ui.dragging, None);
+        assert!(ui.slider_value.is_none());
+
+        // Slider focus is dropped too when the slider becomes hidden.
+        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(true);
+        ui.focus = Some(FocusId::Slider(Opt::ModSetting(0, 2)));
+        ui.focus_from_keyboard = true;
+        ui.can_change_value = true;
+        let _ = ui.layout(&s, 480.0, 240.0);
+        assert_eq!(ui.focus, Some(FocusId::Slider(Opt::ModSetting(0, 2))));
+        s.mods.installed[0].native.as_mut().unwrap().settings[0].value = V::Toggle(false);
+        let _ = ui.layout(&s, 480.0, 240.0);
+        assert_eq!(ui.focus, None);
+        assert!(!ui.can_change_value);
+    }
+
+    #[test]
+    fn rebuilding_video_layout_keeps_separately_drawn_search_focus() {
+        let s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.show(Page::Video);
+        ui.focus = Some(FocusId::Search);
+        ui.focus_from_keyboard = true;
+        let _ = ui.layout(&s, 480.0, 240.0);
+        assert_eq!(ui.focus, Some(FocusId::Search));
+        assert!(ui.focus_from_keyboard);
+    }
+
+    #[test]
     fn toggle_choice_and_colour_buttons_carry_their_settings_tooltips() {
         use crate::mod_list::{NativeSetting, NativeSettingValue as V};
         // Real bundled tooltip keys stand in for the ones a mod registers.
@@ -5757,6 +6038,7 @@ mod tests {
             tooltip: tooltip.map(str::to_owned),
             category: None,
             value,
+            show_when: None,
         };
         let mut s = Settings::default();
         s.mods.installed.push(crate::mod_list::Installed {
@@ -6596,6 +6878,7 @@ mod tests {
                     tooltip: None,
                     value: crate::mod_list::NativeSettingValue::Toggle(true),
                     category: None,
+                    show_when: None,
                 }],
             }),
         });
@@ -6691,6 +6974,30 @@ mod tests {
         s.file
             .set("textureFiltering", crate::options_file::V::Int(2));
         assert!(!grey(&s));
+    }
+
+    /// `Options.percentValueLabel` widens the stored double: 0.7 and 0.9 are
+    /// whole percents in `f64` but truncate to 69/89 through an `f32`.
+    #[test]
+    fn percent_labels_widen_the_stored_double() {
+        let mut s = Settings::default();
+        for (key, stored, shown) in [
+            ("panoramaScrollSpeed", 0.7, ": 70%"),
+            ("glintSpeed", 0.9, ": 90%"),
+            ("damageTiltStrength", 0.29, ": 28%"),
+        ] {
+            s.file.set(key, crate::options_file::V::Double(stored));
+            let opt = match key {
+                "panoramaScrollSpeed" => Opt::PanoramaSpeed,
+                "glintSpeed" => Opt::GlintSpeed,
+                _ => Opt::DamageTilt,
+            };
+            assert!(
+                opt.label(&s).plain().ends_with(shown),
+                "{key}={stored}: {}",
+                opt.label(&s).plain()
+            );
+        }
     }
 
     #[test]
@@ -9214,4 +9521,4 @@ fn preset_from_slider(v: f32) -> usize {
 #[path = "options_ui_graphics_tests.rs"]
 mod graphics_tests;
 #[path = "options_ui_pages.rs"]
-mod pages;
+pub(crate) mod pages;

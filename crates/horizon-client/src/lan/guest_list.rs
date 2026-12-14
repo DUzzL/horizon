@@ -448,6 +448,11 @@ impl GuestList {
         Some(&mut self.rows.get_mut(index)?.ender_items)
     }
 
+    /// Borrow only the player's warden spawn tracker at this collection index.
+    pub fn warden_mut(&mut self, index: usize) -> Option<&mut crate::sculk::WardenSpawnTracker> {
+        Some(&mut self.rows.get_mut(index)?.warden)
+    }
+
     /// Borrow only the stored menu items at this collection index.
     pub fn craft_grid_mut(
         &mut self,
@@ -698,6 +703,17 @@ impl GuestList {
         self.name_keys.clear();
         self.reset_written();
     }
+    pub(super) fn take_rows(&mut self) -> Vec<Guest> {
+        let rows = std::mem::take(&mut self.rows);
+        self.reindex();
+        rows
+    }
+
+    pub(super) fn sort_by_connection(&mut self) {
+        self.rows.sort_by_key(|guest| guest.conn);
+        self.reindex();
+    }
+
     pub fn reverse(&mut self) {
         self.rows.reverse();
         self.reindex();

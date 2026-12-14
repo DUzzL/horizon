@@ -27,8 +27,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 5;
-const FILE_NAME: &str = "behaviours-v5.bin";
+const VERSION: u32 = 6;
+const FILE_NAME: &str = "behaviours-v6.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 2;
 const REGISTRY_FILE_NAME: &str = "registry-v2.bin";
@@ -130,13 +130,11 @@ struct Block {
     feature: Option<String>,
     grow_probability: f64,
     growth_direction: u8,
-    #[serde(default)]
     growing_plant_head: Option<u16>,
-    #[serde(default)]
     growing_plant_body: Option<u16>,
-    #[serde(default)]
     growing_plant_kelp: bool,
     schedule_fluid_ticks: bool,
+    declared_waterlogged: bool,
     weather: u8,
     ignite_odds: i32,
     burn_odds: i32,
@@ -216,7 +214,7 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
 
 /// The files [`sources_digest`] hashes: the block-table sources under `root`
 /// and every fluid tag beside them.
-fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = [
         "facts.json",
         "block-behaviours.json",
@@ -227,11 +225,7 @@ fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     .iter()
     .map(|relative| root.join(relative))
     .collect();
-    let mut fluids: Vec<PathBuf> = fs::read_dir(root.join("data/minecraft/tags/fluid"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
-    fluids.sort();
-    paths.extend(fluids);
+    paths.extend(crate::tag_layers::paths(root, "fluid")?);
     // The item tags the loader resolves (nested tag files included), like
     // the fluid ones. A root without them resolves none, so a missing
     // folder contributes no files instead of failing the digest.
@@ -607,6 +601,7 @@ impl Snapshot {
                 growing_plant_body: block.growing_plant_body.map(|v| v.0),
                 growing_plant_kelp: block.growing_plant_kelp,
                 schedule_fluid_ticks: block.schedule_fluid_ticks,
+                declared_waterlogged: block.declared_waterlogged,
                 weather: block.weather,
                 ignite_odds: block.ignite_odds,
                 burn_odds: block.burn_odds,
@@ -772,6 +767,7 @@ impl Snapshot {
                     growing_plant_body: wire.growing_plant_body.map(BlockId),
                     growing_plant_kelp: wire.growing_plant_kelp,
                     schedule_fluid_ticks: wire.schedule_fluid_ticks,
+                    declared_waterlogged: wire.declared_waterlogged,
                     weather: wire.weather,
                     ignite_odds: wire.ignite_odds,
                     burn_odds: wire.burn_odds,

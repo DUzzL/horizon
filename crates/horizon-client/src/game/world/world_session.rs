@@ -1,9 +1,26 @@
 //! Opening and closing a local world from the client: the title screen's actions, entering a
-//! world on the server thread, and saving and leaving it on exit.
+//! world on the server thread, and saving and leaving it on exit. Also connecting again to a
+//! server when an attempt a hook planned is due (`last_server.rs`).
 use super::*;
 use horizon_client::save::level_mods;
 
 impl Game<'_> {
+    /// Connects again once a planned attempt's countdown is over. An online-mode server gets the
+    /// signed-in account again: `connect_server` takes it from `auth::current()`, held in memory
+    /// for the whole run (the launcher's session file is gone after the first read).
+    pub(in crate::game) fn reconnect_when_due(&mut self) -> Result<()> {
+        if let Some(retry) = self.title.as_mut().and_then(|t| t.due_retry()) {
+            self.connect_server_with_options(
+                &retry.address,
+                &retry.name,
+                None,
+                retry.lan,
+                self.last_server.realm,
+                None,
+            )?;
+        }
+        Ok(())
+    }
     /// `onAbort`: the confirm screen's Back or Escape reopens the Data
     /// Packs screen with the selection it had.
     pub(super) fn reopen_data_packs(&mut self, event_loop: &dyn EventLoopCtl) -> Result<()> {
@@ -230,6 +247,7 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
+        self.land_residents();
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.pending_save.is_some() {
@@ -276,6 +294,7 @@ impl Game<'_> {
     }
 
     pub(super) fn close_world(&mut self) -> Result<()> {
+        self.land_residents();
         self.interrupt_export_for_world_exit("export interrupted because the world closed");
         self.destroying.clear();
         // Pause-menu and death-screen exits use the normal world-close action.
@@ -292,6 +311,7 @@ impl Game<'_> {
         self.post_effects.clear();
         self.spectated_post_effect = None;
         self.spectated_effect_active = false;
+        self.spectated_camera_last.set(None);
         // Mod screens' living scenes go with the world their entities were copied from.
         self.live_scenes.get_mut().clear();
         if self.external_server() {

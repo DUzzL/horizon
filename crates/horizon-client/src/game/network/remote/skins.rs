@@ -326,8 +326,10 @@ impl Game<'_> {
             }
         }
         // An offline name's skin from the launcher, where neither the server
-        // nor an account gives the local player one.
+        // nor an account gives the local player one. Under the debug default
+        // skin override the whole default skin shows instead (see `lookup`).
         if !replay
+            && !horizon_client::skins::debug_default_skin_override()
             && !resolved.iter().any(|(u, _)| *u == local)
             && let Some((rgba, is_slim)) = horizon_client::skins::offline_skin()
         {
@@ -340,8 +342,10 @@ impl Game<'_> {
             }
             resolved.push((local, OFFLINE.into()));
         }
-        // An offline name's cape from the launcher, where the profile has none.
+        // An offline name's cape from the launcher, where the profile has none
+        // (never under the debug default skin override: the default shows whole).
         if !replay
+            && !horizon_client::skins::debug_default_skin_override()
             && !capes.contains_key(&local)
             && let Some(rgba) = horizon_client::skins::offline_cape()
         {
@@ -472,8 +476,8 @@ impl Game<'_> {
                     (None, Some(id)) => Some(horizon_client::skins::NameOrId::Id(id)),
                     _ => None,
                 };
-                key.and_then(|key| {
-                    match self.skin_profiles.borrow_mut().state_for_game(&key) {
+                key.and_then(
+                    |key| match self.skin_profiles.borrow_mut().state_for_game(&key) {
                         horizon_client::skins::Resolve::Done(Some(resolved_profile)) => {
                             resolved_profile
                                 .textures(&property_keys)
@@ -482,8 +486,8 @@ impl Game<'_> {
                                 })
                         }
                         _ => None,
-                    }
-                })
+                    },
+                )
                 .unwrap_or_default()
             };
             let skin = {
@@ -495,9 +499,7 @@ impl Game<'_> {
                 })
                 .flatten()
             };
-            let slim = profile
-                .slim
-                .unwrap_or(skin.is_some() && textures.slim);
+            let slim = profile.slim.unwrap_or(skin.is_some() && textures.slim);
             resolved.push((i, skin, slim));
         }
         for (i, skin, slim) in resolved {

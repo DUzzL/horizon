@@ -208,6 +208,7 @@ impl Game<'_> {
                 .darken_amount(self.clock.fraction() as f32),
             boss_world_fog: self.boss_overlay.should_create_world_fog(),
             spectator: self.spectator(),
+            camera_is_local_player: self.camera_is_local_player(),
             fire_resistance: self.potions.effects.get("fire_resistance").is_some()
                 || self.pvp_clear_fluids().0,
             full_water_vision: self.pvp_clear_fluids().1,
@@ -316,6 +317,34 @@ impl Game<'_> {
             && camera.y < horizon
             && self.camera_submersion([camera.x, camera.y, camera.z]) != FogType::Water
     }
+    /// `Hud.extractCameraOverlays`: the `Equippable.cameraOverlay` textures
+    /// of the worn items in `EquipmentSlot.values()` order (MAINHAND,
+    /// OFFHAND, FEET, LEGS, CHEST, HEAD), each only from the slot its
+    /// `equippable` names.
+    fn equipment_overlays(&self) -> Vec<String> {
+        [
+            (self.inventory[self.selected].as_ref(), "mainhand"),
+            (self.offhand.as_ref(), "offhand"),
+            (self.armor[3].as_ref(), "feet"),
+            (self.armor[2].as_ref(), "legs"),
+            (self.armor[1].as_ref(), "chest"),
+            (self.armor[0].as_ref(), "head"),
+        ]
+        .into_iter()
+        .filter_map(|(stack, slot)| {
+            let e = horizon_client::item_sync::equippable(stack?, self.res.items())?;
+            if e.slot != slot {
+                return None;
+            }
+            let overlay = e.camera_overlay?;
+            Some(
+                overlay
+                    .strip_prefix("minecraft:")
+                    .map_or_else(|| overlay.clone(), str::to_owned),
+            )
+        })
+        .collect()
+    }
     /// `ScreenEffectRenderer` + `Hud` camera overlays for this frame.
     /// `scale` is the player's `LivingEntity.getScale`.
     /// `hand_projection` is the frame's `camera::hand_projection`, which mods draw under.
@@ -353,29 +382,9 @@ impl Game<'_> {
             )),
             first_person: self.camera_type.is_first_person(),
             scoping: self.scoping(),
-            game_time_delta: 0.0,
-            equipment: [
-                (self.inventory[self.selected].as_ref(), "mainhand"),
-                (self.armor[3].as_ref(), "feet"),
-                (self.armor[2].as_ref(), "legs"),
-                (self.armor[1].as_ref(), "chest"),
-                (self.armor[0].as_ref(), "head"),
-                (self.offhand.as_ref(), "offhand"),
-            ]
-            .into_iter()
-            .filter_map(|(stack, slot)| {
-                let e = horizon_client::item_sync::equippable(stack?, self.res.items())?;
-                if e.slot != slot {
-                    return None;
-                }
-                let overlay = e.camera_overlay?;
-                Some(
-                    overlay
-                        .strip_prefix("minecraft:")
-                        .map_or_else(|| overlay.clone(), str::to_owned),
-                )
-            })
-            .collect(),
+            game_time_delta: self.clock.game_time_delta_ticks(),
+            portal_sprite: self.portal_particle_sprite(),
+            equipment: self.equipment_overlays(),
             ticks_frozen: p.ticks_frozen,
             percent_frozen: p.percent_frozen(),
             partial,
@@ -600,8 +609,10 @@ impl Game<'_> {
         self.hold_fullbright();
         if running || !self.clock.still() {
             self.fog.tick_flicker();
-            if let Some(e) = self.eye_position() {
-                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze.
+            if let Some(e) = self.camera_eye_position() {
+                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze,
+                // from the camera entity's eye (Hud.updateVignetteBrightness reads
+                // `getCameraEntity()`'s `getEyeY`), so spectating eases from the viewed entity.
                 // HORIZON_STILL holds it with the frozen world, like the fog flicker.
                 let brightness = self.eye_brightness(e);
                 self.screen_fx.tick_vignette(brightness);
@@ -696,6 +707,23 @@ impl Game<'_> {
             self.particles.camera = e;
         }
         let (rain, _) = self.weather_levels(1.0);
+        // `tick_weather_effects`: asked once per client tick before vanilla's
+        // rain splashes and ambient rain sound, even when dry or Horizon Weather
+        // is off, so a mod can drive its own weather effects.
+        let mut weather_effects_canceled = false;
+        if let Some(e) = eye
+            && mod_api::__private::listened(mod_api::HookId::TickWeatherEffects)
+        {
+            let dimension = self.remote.as_ref().and_then(|r| r.heard_level.clone());
+            let dimension = dimension.as_deref().unwrap_or_else(|| self.dim.id());
+            self.native_tick_weather_effects(
+                dimension,
+                self.world.game_time,
+                e,
+                rain,
+                &mut weather_effects_canceled,
+            );
+        }
         let marker = marker_particle_target(self.mode, self.stack_in(self.selected));
         let marker_options = |state| {
             // BlockMarker: the particle sprite, untinted.
@@ -773,7 +801,7 @@ impl Game<'_> {
             );
             laps.lap("tp_animate");
             // The Horizon Weather option off means no rain visuals or sounds at all.
-            if rain > 0.0 && self.settings.horizon.weather {
+            if !weather_effects_canceled && rain > 0.0 && self.settings.horizon.weather {
                 // ClientLevel.tickWeatherEffects: rain splashes within the weather
                 // radius, and the rain sound.
                 let mut random = LegacyRandom::new(self.world.game_time.wrapping_mul(312_987_231));
@@ -1037,6 +1065,37 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    /// `Hud.extractCameraOverlays` walks `EquipmentSlot.values()`:
+    /// MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD. With an overlay worn in
+    /// the off hand and one on the head, the off hand's draws first, and an
+    /// item naming another slot draws nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn equipment_overlays_follow_equipment_slot_values_order() {
+        use horizon_client::items::ItemStack;
+        use horizon_core::nbt::Tag;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let overlay = |slot: &str, texture: &str| {
+                let mut stack = ItemStack::new("minecraft:stick", 1);
+                stack.data_mut().set_other(
+                    "minecraft:equippable",
+                    Some(Tag::compound([
+                        ("slot", Tag::String(slot.into())),
+                        ("camera_overlay", Tag::String(texture.into())),
+                    ])),
+                );
+                stack
+            };
+            game.inventory[game.selected] = Some(overlay("head", "minecraft:misc/wrongblur"));
+            game.offhand = Some(overlay("offhand", "minecraft:misc/handblur"));
+            game.armor[0] = Some(overlay("head", "minecraft:misc/pumpkinblur"));
+            assert_eq!(
+                game.equipment_overlays(),
+                ["misc/handblur", "misc/pumpkinblur"]
+            );
+        });
+    }
 
     /// arismoko/horizon#3810: under a stone roof more than 64 blocks above the camera, as in a
     /// deep excavation, MOTION_BLOCKING is the roof, so no rain splash lands on

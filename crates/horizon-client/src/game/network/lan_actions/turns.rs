@@ -42,6 +42,21 @@ impl Game<'_> {
         self.as_guest_at(gi, conn, f).ok()
     }
 
+    /// Run `f` as the guest `conn`, running in place when `conn`'s turn is already
+    /// active (`self.lan_acting == Some(conn)`), and otherwise swapping them in
+    /// through `as_guest`.
+    pub(in crate::game) fn as_guest_here<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if self.lan_acting == Some(conn) {
+            Some(f(self))
+        } else {
+            self.as_guest(conn, f)
+        }
+    }
+
     /// `as_guest` for the guest at `gi` in the hub's list, which a caller that already found it
     /// passes with its `conn`: the turn starts without another scan, and is refused when the
     /// guest there isn't `conn`.
@@ -430,8 +445,12 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            // `ServerPlayer.wardenSpawnTracker`: the guest's own for the turn.
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
         });
+        // Loaded already: `load_warden_tracker` would read `saved` over it.
+        let warden_loaded = std::mem::replace(&mut self.sculk.tracker_loaded, true);
         let player_save_projection = (
             self.level.player_impulse.take(),
             self.level.player_fall_particles.take(),
@@ -519,6 +538,7 @@ impl Game<'_> {
             play,
             player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -678,6 +698,7 @@ impl Game<'_> {
             mut play,
             mut player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -980,6 +1001,8 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
+            self.sculk.tracker_loaded = warden_loaded;
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
             self.level.player_impulse = player_save_projection.0;
             self.level.player_fall_particles = player_save_projection.1;
