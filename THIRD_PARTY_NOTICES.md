@@ -107,6 +107,9 @@ are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
 variable's array specifier does not change later variables.
+
+The HLSL backend also avoids emitting a duplicate `SV_GroupIndex` parameter and call argument in
+nested mesh/task shader wrappers when the entry point already declares `@builtin(local_invocation_index)`.
 It also reads a struct member outside a constant expression through a pointer to the member,
 not out of a loaded copy of the whole struct, so a member an atomic function uses can be read.
 It limits recursive parsing and lowering of GLSL after preprocessing and reports a source diagnostic
@@ -162,6 +165,16 @@ x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264
 `crates/horizon-theme/fonts/PixelifySans-*.ttf` is [Pixelify Sans](https://github.com/eifetx/Pixelify-Sans)
 by The Pixelify Sans Project Authors, licensed under the SIL Open Font License 1.1
 (`crates/horizon-theme/fonts/OFL-PixelifySans.txt`).
+
+## GreatDocBrown controller glyphs
+
+`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx}_*.png` adapt
+[GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui),
+released by its author under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Atreus171 directed and
+curated the Horizon variants, including the platform-specific D-pads, shared stick-click glyphs,
+sizing and placement. The controller and platform names identify layouts only; their owners do
+not endorse Horizon. See `CREDITS-GreatDocBrown.txt` beside the textures.
 
 ## Pixelarticons
 

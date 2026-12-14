@@ -104,9 +104,9 @@ impl Game<'_> {
         self.reset_book_view();
         const KEY: &str = "disconnect.packetError";
         let reason = Text::translate(KEY, &[]);
-        let retry = self.reconnect_after(&reason.plain(), Some(KEY), false);
+        let plan = self.last_server.ended(&reason.plain(), Some(KEY), false);
         self.leave_server(Some(reason))?;
-        self.offer_reconnect(retry);
+        horizon_client::last_server::offer(self.title.as_mut(), plan);
         Ok(())
     }
     pub(super) fn poll_remote_events(&mut self) -> Result<()> {
@@ -245,7 +245,7 @@ impl Game<'_> {
                     uuid,
                 } => {
                     self.set_registries(registries);
-                    self.extras_joined();
+                    self.last_server.joined();
                     self.close_dialogs();
                     if let Some(r) = self.remote.as_mut() {
                         r.joined = true;
@@ -334,6 +334,11 @@ impl Game<'_> {
                     // no waypoints (its own ClientWaypointManager: a proxy's next
                     // server never untracks the last one's), and its new
                     // ClientSuggestionProvider with no custom chat completions.
+                    // Its nextChatIndex starts at 0 (a proxy's next server, or the
+                    // same one restarted, counts its chat from 0 again), and its
+                    // new PlayerInfos have new message validators and no chat
+                    // session from the last server (a later INITIALIZE_CHAT
+                    // installs the new server's).
                     // clearClientLevel clears the narrator.
                     self.clear_narrator();
                     self.hud_disconnected();
@@ -345,6 +350,9 @@ impl Game<'_> {
                         r.tab_players.clear();
                         r.listed.clear();
                         r.signatures = Default::default();
+                        r.next_chat_index = 0;
+                        r.chat_validators.clear();
+                        r.chat_sessions.clear();
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();
@@ -410,9 +418,9 @@ impl Game<'_> {
                     if let Some(exception) = &exception {
                         self.store_disconnection_report(exception);
                     }
-                    let retry = self.reconnect_after(&reason, key.as_deref(), from_server);
+                    let plan = self.last_server.ended(&reason, key.as_deref(), from_server);
                     self.leave_server(Some(Text::literal(reason)))?;
-                    self.offer_reconnect(retry);
+                    horizon_client::last_server::offer(self.title.as_mut(), plan);
                     return Ok(());
                 }
                 Event::RawPayload(mut incoming) => {

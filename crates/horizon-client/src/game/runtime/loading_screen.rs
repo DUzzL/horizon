@@ -28,7 +28,8 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         game.run_headless();
         // narrator::start ran for it too (options.txt's narrator setting).
         narrator::stop();
-        let result = write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), Err));
+        let result =
+            write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
         if game.options.is_client_start() {
             game.native_client_stopped();
             game.native_game_shutting_down();
@@ -43,7 +44,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
     let result = result
         .map_err(Into::into)
         .and_then(|()| write_report(&game))
-        .and_then(|()| game.error.take().map_or(Ok(()), Err));
+        .and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
     if game.options.is_client_start() {
         game.native_client_stopped();
         game.native_game_shutting_down();
@@ -92,6 +93,18 @@ impl Loading {
         self.title_drawn
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
+    }
+    /// `start_game` joins the world resources before the mods hear `client_setup`, and that join
+    /// blocks the event loop. The game takes over only once their worker is done, so the title
+    /// keeps answering meanwhile (#21696). A failed worker is done as well: the join reports it.
+    fn world_resources_done(&self) -> bool {
+        match &self.loaded {
+            Some(Ok(loaded)) => loaded
+                .rest_loader
+                .as_ref()
+                .is_none_or(|loader| loader.handle.is_finished()),
+            _ => true,
+        }
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -218,6 +231,7 @@ impl Loading {
             .options
             .as_ref()
             .map_or_else(Vec::new, |options| pack_finders::data_packs(&options.mods));
+        super::startup_menu::list_menu_mods(&mut self.settings.mods);
         self.menu
             .set_root(root, &self.settings, additional.into(), &gui.splashes);
         self.gui = Some(gui);
@@ -493,7 +507,10 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                     return;
                 }
-                match if loading.menu.reload_packs || !loading.ready_for_handoff() {
+                match if loading.menu.reload_packs
+                    || !loading.ready_for_handoff()
+                    || !loading.world_resources_done()
+                {
                     None
                 } else {
                     loading.loaded.take()

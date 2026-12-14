@@ -149,7 +149,7 @@ fn light_update(payload: &[u8]) -> Result<Vec<u8>> {
 /// A particle in 26.2's numbering, its block state too, or its stand-in; `None` when 26.2 has neither (a
 /// native mod's particle). The options stay: the stand-ins in the 26.2 tables (pinned 43..=45 as 41)
 /// carry none, as the particles they stand for; a stand-in with other options would need them rebuilt.
-fn particle_down(ids: &Ids, p: &Particle) -> Option<Particle> {
+pub(super) fn particle_down(ids: &Ids, p: &Particle) -> Option<Particle> {
     let mut p = p.clone();
     if ids.quirks.simple_spell_particles {
         p.without_plain_options();
@@ -195,7 +195,14 @@ fn particles(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
 /// 26.2 has nothing for is left out.
 fn explode(ids: &'static Ids, payload: &[u8]) -> Result<Sent> {
     let mut e = play::Explode::read(&mut Reader::new(payload))?;
-    let Some(particle) = particle_down(ids, &e.particle) else {
+    // A blast whose own particle 26.2 lacks (a native mod's) still pushes the player and plays its
+    // sound: shown with vanilla's explosion particle rather than dropped whole.
+    let explosion = Particle {
+        id: crate::adapter::pinned_ids::particle_type::EXPLOSION,
+        data: None,
+    };
+    let Some(particle) = particle_down(ids, &e.particle).or_else(|| particle_down(ids, &explosion))
+    else {
         return Ok(Sent::Dropped);
     };
     e.particle = particle;

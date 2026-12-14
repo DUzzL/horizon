@@ -316,7 +316,7 @@ impl Game<'_> {
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", at, ctx);
         self.paintings.push(candidate);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         if !self.creative {
             self.consume_held_for_transfer();
         }
@@ -378,7 +378,7 @@ impl Game<'_> {
         };
         // BlockAttachedEntity.kill, before dropItem.
         self.entity_killed_event_by(at, source);
-        self.drop_painting(p, at, by_player);
+        self.drop_painting_from(p, at, source);
         true
     }
     /// `BlockAttachedEntity.tick`: a painting whose `survives()` failed is
@@ -406,13 +406,24 @@ impl Game<'_> {
             (lo[1] + hi[1]) / 2.0,
             (lo[2] + hi[2]) / 2.0,
         ];
-        self.world.modified.insert((p.pos[0] >> 4, p.pos[2] >> 4));
+        self.world.mark_dirty((p.pos[0] >> 4, p.pos[2] >> 4));
         Some((p, at))
     }
     /// `Painting.dropItem`: the break sound, then the item unless drops are off
     /// or the player who broke it has infinite materials. The item carries the
     /// painting's `getCustomName` as `DataComponents.CUSTOM_NAME`.
     fn drop_painting(&mut self, p: Painting, at: [f64; 3], by_player: bool) {
+        let source = by_player.then_some(super::commands::Target::Player);
+        self.drop_painting_from(p, at, source);
+    }
+    /// `drop_painting` with the damage source's entity: a blast's cause can be
+    /// the player whose infinite materials suppress the drop.
+    fn drop_painting_from(
+        &mut self,
+        p: Painting,
+        at: [f64; 3],
+        source: Option<super::commands::Target>,
+    ) {
         if !self
             .ui
             .rules
@@ -422,7 +433,9 @@ impl Game<'_> {
         }
         self.audio
             .play("minecraft:entity.painting.break", Some(at), 1.0, 1.0);
-        if by_player && self.creative {
+        // Painting.dropItem: a causing player with infinite materials drops
+        // nothing, and neither does a blast they set off.
+        if self.causing_abilities(source).0 {
             return;
         }
         let mut stack = ItemStack::new("minecraft:painting", 1);

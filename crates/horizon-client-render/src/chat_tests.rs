@@ -1593,6 +1593,7 @@ fn stored(chat: &Chat) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     let font = font();
     let mut chat = Chat::default();
@@ -1615,4 +1616,36 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     }
     assert!(over_100, "one message must wrap into more than 100 lines");
     assert!((2..100).contains(&few_lines), "got {few_lines}");
+}
+
+/// `ComponentRenderUtils.clipText`: a prompt wider than the chat width is cut
+/// at the width left after the ellipsis and ends in "..."; one that fits is
+/// drawn whole.
+#[test]
+fn an_overlong_prompt_is_clipped_with_an_ellipsis_at_the_chat_width() {
+    let font = font();
+    let chat = Chat::default();
+    let plain = Style::default();
+    let a = font.advance('a', &plain);
+    let dot = font.advance('.', &plain);
+    assert!(a > 0.0 && dot > 0.0, "the test font measures its glyphs");
+    let max_width = chat.options.width_px() as f32;
+    let kept = ((max_width - 3.0 * dot) / a).floor() as usize;
+    let drawn = |prompt: Text| {
+        chat.prompt_above(&font, 200, prompt, 1)
+            .into_iter()
+            .find_map(|d| match d {
+                GuiDraw::Text { text, .. } => Some(text.plain()),
+                _ => None,
+            })
+            .expect("the prompt row draws its text")
+    };
+    assert_eq!(
+        drawn(Text::literal("Chat is restricted")),
+        "Chat is restricted"
+    );
+    let text = drawn(Text::literal("a".repeat(kept + 5)));
+    assert_eq!(text, format!("{}...", "a".repeat(kept)));
+    let width: f32 = text.chars().map(|c| font.advance(c, &plain)).sum();
+    assert!(width <= max_width, "{width} within {max_width}");
 }

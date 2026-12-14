@@ -34,7 +34,8 @@ pub fn build() -> Dispatcher {
     build_with(true)
 }
 /// The tree Commands registers; `dev` adds the commands vanilla only
-/// registers in development builds (raid, warden_spawn_tracker, serverpack).
+/// registers in development builds (raid, warden_spawn_tracker,
+/// spawn_armor_trims, serverpack).
 pub fn build_with(dev: bool) -> Dispatcher {
     build_for(dev, false)
 }
@@ -402,6 +403,14 @@ fn registered_with_features(
         let level = d.argument(set, "warning_level", ArgType::Integer { min: 0, max: 4 });
         d.executes(level, "warden_spawn_tracker.set");
 
+        // spawn_armor_trims *_lag_my_game | <pattern>
+        let trims = d.literal(root, "spawn_armor_trims");
+        d.requires(trims, GAMEMASTERS);
+        let lag = d.literal(trims, "*_lag_my_game");
+        d.executes(lag, "spawn_armor_trims.all");
+        let pattern = d.argument(trims, "pattern", ArgType::ResKey("minecraft:trim_pattern"));
+        d.executes(pattern, "spawn_armor_trims.pattern");
+
         // serverpack push <url> [<uuid> [<hash>]] | pop <uuid>
         let pack = d.literal(root, "serverpack");
         d.requires(pack, GAMEMASTERS);
@@ -638,6 +647,9 @@ pub(crate) fn session_tree(
         features.iter().any(|f| f == MINECART_IMPROVEMENTS),
         registry,
     );
+    if dedicated {
+        super::tree_extra::register_horizon_dedicated(&mut tree, 0);
+    }
     if horizon {
         horizon_commands(&mut tree, 0);
     }
@@ -709,6 +721,10 @@ pub(crate) fn game_tree_with(
         (false, false, false) => release_dispatcher(),
         _ => TREES[tree_slot(dev, horizon, dedicated, supervised)].get_or_init(|| {
             let mut d = build_for(dev, dedicated);
+            // The health commands are on for every dedicated server; `/pregen` waits for its flag.
+            if dedicated {
+                super::tree_extra::register_horizon_dedicated(&mut d, 0);
+            }
             if horizon {
                 horizon_commands(&mut d, 0);
             }

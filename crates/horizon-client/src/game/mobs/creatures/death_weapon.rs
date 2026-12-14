@@ -6,7 +6,7 @@ impl Game<'_> {
     pub(in crate::game) fn projectile_damage_kind(&self, shot: &Projectile) -> DamageKind {
         match shot.kind {
             ProjectileKind::Arrow { .. } => DamageKind::Arrow,
-            ProjectileKind::Trident => DamageKind::Trident,
+            ProjectileKind::Trident { .. } => DamageKind::Trident,
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
                 DamageKind::Fireball
             }
@@ -29,10 +29,10 @@ impl Game<'_> {
         attack.projectile = Some(shot.id as i32);
         attack.projectile_is_arrow = matches!(
             shot.kind,
-            ProjectileKind::Arrow { .. } | ProjectileKind::Trident
+            ProjectileKind::Arrow { .. } | ProjectileKind::Trident { .. }
         );
         let weapon = shot.arrow.as_ref().and_then(|arrow| {
-            if matches!(shot.kind, ProjectileKind::Trident) {
+            if matches!(shot.kind, ProjectileKind::Trident { .. }) {
                 Some(&arrow.pickup_item)
             } else {
                 arrow.fired_from_weapon.as_ref()
@@ -64,7 +64,8 @@ impl Game<'_> {
                 game.damage_projectile_with_weapon(projectile, id, amount, source, aim)
             });
         }
-        self.mobs
+        let hurt = self
+            .mobs
             .iter_mut()
             .find(|mob| mob.id == id)
             .is_some_and(|mob| {
@@ -74,8 +75,22 @@ impl Game<'_> {
                     source,
                     aim,
                     [projectile.velocity.x, projectile.velocity.z],
+                    matches!(projectile.kind, ProjectileKind::LargeFireball { .. }),
                 )
-            })
+            });
+        // The hurt's own sounds and events (a primed sulfur cube's
+        // `entity.tnt.primed` and `PRIME_FUSE`) go out now, inside the
+        // hurt, before the caller's post-hurt effects and the projectile's
+        // hit sound — not at the mob tick's deferred outbox drain. This is
+        // unconditional on `hurt`: a cube with a block primes and is only
+        // knocked about, so its hurt answers false with the priming queued.
+        if let Some(index) = self.mobs.iter().position(|mob| mob.id == id)
+            && !self.mobs[index].outbox.is_empty()
+        {
+            let events = std::mem::take(&mut self.mobs[index].outbox);
+            let _ = self.handle_mob_events(events);
+        }
+        hurt
     }
     /// What an arrow or a thrown trident hits an entity of type `victim`
     /// for (`AbstractArrow.onHitEntity`, `ThrownTrident.onHitEntity`): a
@@ -87,7 +102,7 @@ impl Game<'_> {
         victim: Option<&str>,
         who: Who,
     ) -> f32 {
-        let trident = matches!(shot.kind, ProjectileKind::Trident);
+        let trident = matches!(shot.kind, ProjectileKind::Trident { .. });
         let base = match shot.kind {
             ProjectileKind::Arrow { base_damage, .. } => base_damage as f32,
             _ => 8.0,
@@ -245,11 +260,7 @@ impl Game<'_> {
                 direct,
             }
         });
-        let vehicle = m
-            .extra
-            .mount
-            .and_then(|id| self.mobs.iter().find(|o| o.id == id))
-            .map(|o| LootEntity::new(&o.kind.id));
+        let vehicle = self.vehicle_loot_entity(m.extra.mount);
         let kind = crate::game::native_hooks::mob_kind(m);
         let death = drops::Death {
             loot: &loot,
@@ -395,7 +406,8 @@ impl Game<'_> {
                     // on the enderman's own random, as vanilla enchants it.
                     use horizon_client::mobs::enderman;
                     let at_pos = [m.position.x, m.position.y, m.position.z];
-                    let mut tool = horizon_client::items::ItemStack::new("minecraft:diamond_axe", 1);
+                    let mut tool =
+                        horizon_client::items::ItemStack::new("minecraft:diamond_axe", 1);
                     let special = self.local_difficulty(at_pos).special();
                     let picked = world_stations!(self).enchantments.enchant_from_provider(
                         world_items!(self),

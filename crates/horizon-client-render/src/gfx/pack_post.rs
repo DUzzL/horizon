@@ -2094,6 +2094,20 @@ fn build_pass(
                 .flags
                 .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
                 && !pack.unblendable.contains(&format);
+            let wants = own.map_or(p.blend, |(_, b)| *b).is_some()
+                || (extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts);
+            if wants && pack.unblendable.contains(&format) {
+                let name = if p.group.shadow() {
+                    "shadowcolor"
+                } else {
+                    "colortex"
+                };
+                let note =
+                    format!("{name}{buffer} ({format:?}) can't blend on this GPU; drawn unblended");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             if let (Some(t), Some(b)) = (&mut state, own.map_or(p.blend, |(_, b)| *b))
                 && blendable
             {
@@ -2257,9 +2271,15 @@ fn build_pass(
             )
         });
         // The beam glow's pipeline: the same program, without depth writes. Banner patterns'
-        // also blends translucently, a buffer's own `blend.<program>.<buffer>` kept.
+        // too (`RenderPipelines.BANNER_PATTERN`), blending translucently where the program has
+        // no `blend.*` of its own, a buffer's own `blend.<program>.<buffer>` kept; with one, Iris
+        // overrides only the blend.
         let translucent = extra == ExtraPipeline::TranslucentPart && p.vanilla_translucent_parts;
-        let no_depth_write = (extra == ExtraPipeline::NoDepthWrite || translucent).then(|| {
+        let no_depth_write = matches!(
+            extra,
+            ExtraPipeline::NoDepthWrite | ExtraPipeline::TranslucentPart
+        )
+        .then(|| {
             let blend = blend_state(horizon_shaders::TRANSLUCENT_BLEND);
             let targets = (job.targets.iter().enumerate())
                 .map(|(l, t)| {
@@ -2396,20 +2416,11 @@ fn build_compute(
     custom: &[(String, String)],
     pack: &Resources<'_>,
 ) -> Option<Pass> {
-    if let Some(request) = c.indirect {
-        if !pack.gpu.indirect {
-            notes.push(format!(
-                "{name}: skipped: this GPU cannot dispatch indirect compute"
-            ));
-            return None;
-        }
-        if !pack.buffers.has(request.buffer) {
-            notes.push(format!(
-                "{name}: skipped: indirect buffer {} has no `bufferObject.{}`",
-                request.buffer, request.buffer
-            ));
-            return None;
-        }
+    if let Some(reason) =
+        indirect::compute_skip_reason(device, &c, pack.gpu.indirect, |id| pack.buffers.has(id))
+    {
+        notes.push(format!("{name}: skipped: {reason}"));
+        return None;
     }
     let index = |name: &str, ty: &str| {
         pack_uniforms::index(name).or_else(|| custom_index(custom, name, ty))
@@ -4751,6 +4762,17 @@ impl PackPost {
     /// The pack's `sunPathRotation` in degrees: how far it turns the sky's bodies' path.
     pub fn sun_path_rotation(&self) -> f32 {
         self.uniforms.shadow.sun_path_rotation
+    }
+
+    /// `depthtex0` as the last frame left it: GL's rows and depth (`pack_primitives`).
+    pub fn depth_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.depth_texture)
+    }
+
+    /// Whether `depthtex0` holds the scene's depth. A pack that draws no geometry and reads
+    /// no depth never writes it.
+    pub fn writes_depth(&self) -> bool {
+        self.blit_depth
     }
 
     /// Whether the pack draws the first-person hand itself.

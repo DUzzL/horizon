@@ -46,8 +46,8 @@ pub(super) struct GuestCrafting {
 /// The most containers `native_recipe_sources` adds to one placement.
 const MAX_RECIPE_SOURCES: usize = 64;
 /// `GuestPlay::recipe_checks`: what one viewer check adds, and from what the
-/// next goes unanswered: ten at once, then one a second.
-const RECIPE_CHECK_COST: u32 = 20;
+/// next goes unanswered: 40 at once, then four a second.
+const RECIPE_CHECK_COST: u32 = 5;
 const RECIPE_CHECK_LIMIT: u32 = 200;
 /// The most containers `native_menu_links` links one menu's slots to.
 const MAX_MENU_LINKS: usize = 64;
@@ -190,6 +190,7 @@ impl Game<'_> {
             can_equip: None,
             known_recipes: Some(&self.level.recipe_book),
             slot_rules: Some(self),
+            item_names: Some(self),
         }
     }
 
@@ -407,6 +408,11 @@ impl Game<'_> {
     pub(super) fn lan_inventory_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
         if p.container != 0 {
             return false;
+        }
+        // handleContainerClick: window 0 is the current menu only while no other
+        // window is open; a click on it behind a chest or a trade changes nothing.
+        if self.guest_window_open(conn) {
+            return true;
         }
         let Some(host) = self.lan.as_mut() else {
             return true;
@@ -750,7 +756,7 @@ impl Game<'_> {
             usize::try_from(slot),
         ) {
             c.set_slot_state(slot, enabled);
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         }
     }
 
@@ -869,7 +875,10 @@ impl Game<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        if g.spectator() {
+        // handlePlaceRecipe acts on the current menu only: the 2x2 grid of window 0
+        // is not it while another window is open, and any other id that is not the
+        // open window's is ignored too, before the mods hear of the click.
+        if g.spectator() || !self.guest_window_is_current(conn, p.container) {
             return;
         }
         // The server menu uses the world's active data-pack tables, the same
@@ -1038,7 +1047,26 @@ impl Game<'_> {
         if self.quarantine_recipe_inputs(g, &id) || self.quarantine_recipe_grid(g, container) {
             return;
         }
-        let blocked = container == 0 && (g.menu.is_some() || g.creative());
+        // A transfer moves items in a menu, so it asks `stillValid` first, as
+        // Horizon's handling of the vanilla menu packets does (`guest_validate_menu`):
+        // a table walked away from or broken closes on the spot, and the transfer
+        // finds no window to fill. Vanilla's handlers only ignore such a packet and
+        // leave the close to `ServerPlayer.tick`, which Horizon runs for `Guest::menu`
+        // only, not for a crafting table. What the client sees is vanilla's: the
+        // window's close (sent by the validation, before the reply) and nothing
+        // placed; the `NotIntoMenu` reply names a window the client has closed by
+        // then, and its viewer drops it. Vanilla compares the window id with the
+        // current menu before `stillValid`, so a request for the 2x2 grid made while
+        // another window was open is refused even when that window is the one
+        // validation closes.
+        let window_open = self.guest_window_open(conn);
+        self.guest_validate_menu(conn);
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let g = &host.hub.guests[gi];
+        // The 2x2 grid is the current menu only while no other window is open.
+        let blocked = container == 0 && (window_open || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
         let answered = self.guest_menu_transfer(gi, container, &id, all, false);
         let result = if let Some(answer) = answered {
@@ -1070,10 +1098,15 @@ impl Game<'_> {
     /// and placement `guest_recipe_transfer` makes, the mods' recipe sources
     /// counted, on a copy of the guest's menu (`lan_check_recipe`). Nothing is
     /// written back: no slot, block entity or `container_changed`, and no
-    /// packet but the reply. Ten at once, then one a second
+    /// packet but the reply. 40 at once, then four a second
     /// (`GuestPlay::recipe_checks`); more go unanswered.
     pub(super) fn guest_recipe_check(&mut self, conn: u32, data: &[u8]) {
         use horizon_protocol::buf::{Reader, Writer};
+        // Unlike a transfer, a check doesn't ask `stillValid`: it is a dry run that
+        // writes nothing, a menu's close included. A stale table closes on the
+        // guest's next menu packet or transfer, and that transfer's answer is the
+        // one that moves items.
+        let window_open = self.guest_window_open(conn);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -1084,7 +1117,7 @@ impl Game<'_> {
         if g.brand != "horizon" || g.spectator() {
             return;
         }
-        let unavailable = g.menu.is_some() || g.creative();
+        let unavailable = g.creative() || window_open;
         let mut reader = Reader::new(data);
         let (Ok(container), Ok(tag), Ok(id)) =
             (reader.varint(), reader.varint(), reader.string(512))
@@ -1932,9 +1965,20 @@ impl Game<'_> {
             .update(gi, |guest| return_retained_inputs(guest, items));
     }
 
-    /// `Inventory.placeItemBackInInventory` of `stacks` for guest `gi`, what
-    /// doesn't fit dropped (`clearContainer`).
+    /// `AbstractContainerMenu.dropOrPlaceInInventory` of `stacks` for guest `gi`:
+    /// `Inventory.placeItemBackInInventory`, what doesn't fit dropped (`clearContainer`).
+    /// A dead guest's menus close as its body is removed (`Player.remove`), and a removed
+    /// player's stacks drop where it is: its inventory was dropped or kept at its death,
+    /// and nothing comes back into it through a menu.
     pub(super) fn lan_place_back(&mut self, gi: usize, stacks: Vec<ItemStack>) {
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.guests[gi].dead)
+        {
+            self.drop_guest_items(gi, stacks);
+            return;
+        }
         let mut menu = Menu::new(Kind::Inventory);
         self.guest_menu_op(gi, &mut menu, |menu, env| place_back(menu, env, stacks));
     }
@@ -2494,7 +2538,7 @@ mod recipe_check_tests {
         });
     }
 
-    /// Ten checks at once are answered, the next is dropped, and one more
+    /// A burst up to the limit is answered, the next is dropped, and one more
     /// goes through once the throttle has drained.
     #[test]
     #[ignore = "daily"]
@@ -2507,17 +2551,19 @@ mod recipe_check_tests {
                 g.sender = PlayerSender::new(tx, Arc::default());
             });
             let conn = host.hub.guests[0].conn;
-            for tag in 0..11 {
+            let burst = (RECIPE_CHECK_LIMIT / RECIPE_CHECK_COST) as i32;
+            for tag in 0..=burst {
                 game.guest_recipe_check(conn, &request(0, tag, "minecraft:stick"));
             }
             let replies = sent(&rx);
-            assert_eq!(replies.len(), 10);
+            assert_eq!(replies.len(), burst as usize);
             for _ in 0..RECIPE_CHECK_COST {
                 let play = game.lan.as_mut().unwrap().play.entry(conn).or_default();
                 play.recipe_checks = play.recipe_checks.saturating_sub(1);
             }
-            game.guest_recipe_check(conn, &request(0, 11, "minecraft:stick"));
-            assert_eq!(reply(&sent(&rx)).1, 11);
+            let next_tag = burst + 1;
+            game.guest_recipe_check(conn, &request(0, next_tag, "minecraft:stick"));
+            assert_eq!(reply(&sent(&rx)).1, next_tag);
         });
     }
 }

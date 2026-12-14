@@ -14,6 +14,7 @@ impl Crystal {
             time,
             beam: None,
             invulnerable: false,
+            fire_ticks: 0,
             fall: (false, 0.0),
             motion: Vec3::ZERO,
             rotation: [0.0, 0.0],
@@ -38,6 +39,10 @@ impl Crystal {
                 "Invulnerable".into(),
                 Tag::Byte(i8::from(self.invulnerable)),
             );
+            let clamped = self
+                .fire_ticks
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            map.insert("Fire".into(), Tag::Short(clamped));
         }
         tag
     }
@@ -63,10 +68,18 @@ impl Crystal {
                 _ => None,
             },
             invulnerable: horizon_client::entity_nbt::flag(tag, "Invulnerable"),
+            fire_ticks: horizon_client::save::number(tag.get("Fire")).unwrap_or(0) as i16 as i32,
             fall: horizon_client::entity_nbt::ground_from_nbt(tag),
             motion,
             rotation,
         })
+    }
+    /// `EndCrystal(EntityType, Level)`: draws `time` from the crystal's own
+    /// random (`this.random.nextInt(100000)`), or under `HORIZON_STILL` from
+    /// its position alone. Never draws from the level's random.
+    pub(in crate::game) fn initial_time(position: Vec3, still: bool) -> i32 {
+        let drawn = random_source::entity().next_int_bound(100_000).unwrap_or(0);
+        Self::start_time(position, drawn, still)
     }
     /// The start of `time` (the spin and bob) for a crystal at `position`: the random draw
     /// vanilla makes, or under `HORIZON_STILL` one seeded from the position alone. Which crystal
@@ -109,5 +122,28 @@ impl Game<'_> {
         if stuck {
             self.crystals[i].fall.1 = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `EndCrystal(EntityType, Level)` draws `time` in `0..100_000` from the
+    /// crystal's own random (`this.random`), never from `level.getRandom()`.
+    #[test]
+    fn initial_time_uses_entity_random_in_vanilla_range() {
+        let pos = Vec3::new(42.5, 77.0, 0.5);
+        let samples: Vec<i32> = (0..16).map(|_| Crystal::initial_time(pos, false)).collect();
+        assert!(samples.iter().all(|&t| (0..100_000).contains(&t)));
+        assert!(
+            samples.windows(2).any(|w| w[0] != w[1]),
+            "fresh entity randoms should not all produce the same start time"
+        );
+        assert_eq!(
+            Crystal::initial_time(pos, true),
+            Crystal::start_time(pos, 0, true),
+            "HORIZON_STILL remains deterministic from position alone"
+        );
     }
 }

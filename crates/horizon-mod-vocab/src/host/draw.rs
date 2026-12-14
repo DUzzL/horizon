@@ -81,6 +81,15 @@ pub trait DrawContext {
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
         unimplemented!("DrawContext::text")
     }
+    /// [`text`](Self::text) scaled by `scale` about `at`, so a text-size setting
+    /// scales the glyphs (and the shadow) as vanilla's pose scale does: `scale`
+    /// 2.0 draws them twice as wide and tall, with `at` still the line's top
+    /// left. A scale of 1.0 draws exactly as `text` does. A scale that is not
+    /// finite, zero or negative draws nothing. The drawn width is
+    /// `text_width(text) * scale`.
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        unimplemented!("DrawContext::text_scaled")
+    }
     /// Stack drawing does not enforce resident count or damage maxima. Unknown
     /// item identities or unrepresentable component payloads still refuse drawing.
     /// Draw a stack and its slot decorations, except the count, at `at`,
@@ -93,6 +102,14 @@ pub trait DrawContext {
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::gui_paint")
+    }
+    /// [`gui_paint`](Self::gui_paint) with the refusal spelled out: a texture draw with zero
+    /// texture size or a non-finite UV refuses the whole buffer
+    /// ([`GuiPaintError::TextureSize`](crate::GuiPaintError::TextureSize)) before applying any
+    /// changes, instead of folding into a [`TextFormError`]. The default keeps
+    /// [`gui_paint`](Self::gui_paint)'s refusal as [`GuiPaintError::Text`].
+    fn gui_paint_checked(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
+        self.gui_paint(draws).map_err(GuiPaintError::from)
     }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     fn gui_nine_slice(&mut self, sprite: &str, rect: [f32; 4], color: u32) {
@@ -254,7 +271,9 @@ pub trait DrawContext {
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
     /// grey when not `active`), scrolling when it doesn't fit, and recorded for the narrator and
     /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels. What
-    /// [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// [`crate::client::widgets::Widgets`] draws its buttons with when they carry no custom
+    /// sprites ([`widget_button_with_sprites`](Self::widget_button_with_sprites) is that same
+    /// draw with sprites).
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn widget_button(
         &mut self,
@@ -264,6 +283,22 @@ pub trait DrawContext {
         highlighted: bool,
     ) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::widget_button")
+    }
+    /// [`widget_button`](Self::widget_button) with custom per-state GUI atlas sprites: when
+    /// `sprites` is `Some`, draws the sprite for the button's state (falling back to `normal`,
+    /// then to the vanilla nine-slice sprite if absent or unknown) stretched across `rect`, and
+    /// shifts only the label by `sprites.label_offset` when finite; pass `None` for vanilla art.
+    /// What [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn widget_button_with_sprites(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        active: bool,
+        highlighted: bool,
+        sprites: Option<&ButtonSprites>,
+    ) -> Result<(), TextFormError> {
+        unimplemented!("DrawContext::widget_button_with_sprites")
     }
     /// A text field as the game's screens draw one (`EditBox`): its text from the first
     /// character `field.scroll` shows, scrolled on to keep the cursor in view, the selection
@@ -373,11 +408,14 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_scale")
     }
     /// Keeps what this call drew, with neither `block_entity_submit` nor
-    /// `block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
-    /// animation clock (`animation_time`); other geometry stays as submitted. Do not bake frame-dependent
-    /// values into kept vertices: item glint and time-dependent item models stop
-    /// where they were, and neighboring blocks do not invalidate the cache.
+    /// `block_entity_render_bounding_box` called until its dimension, state,
+    /// block entity, light, font glyph cache, or resource packs/renderer atlas
+    /// change, the world is left, or the block entity goes undrawn for 100 game
+    /// ticks (or game time jumps backwards) and is swept. Parts marked with
+    /// `spin` keep turning on the animation clock (`animation_time`); other
+    /// geometry stays as submitted. Do not bake frame-dependent values into kept
+    /// vertices: item glint and time-dependent item models stop where they were,
+    /// and neighboring blocks do not invalidate the cache.
     fn keep(&mut self) {
         unimplemented!("BlockEntityDrawContext::draw_keep")
     }
@@ -459,8 +497,11 @@ pub trait BlockEntityDrawContext {
     /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
     /// the state with `properties` (`[("axis", "x")]`, the rest default)
     /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
+    /// an entity's place: a block's baked model, with its default tints, plus
+    /// its default special-renderer geometry (chests, shulker boxes, banners,
+    /// heads, bells, conduits, decorated pots, enchanting table books, copper
+    /// golem statues, end portals, and end gateways) with no block entity
+    /// data. A moving part that is no block is a standalone model
     /// (`native_draw_model`). False for an unknown block or property.
     fn block(&mut self, block: BlockKey, properties: &[(&str, &str)]) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_block")
@@ -513,11 +554,11 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_model")
     }
     /// Draws the resolved standalone model under `draw`'s pose, as [`Self::model`] places it,
-    /// with the terrain's own materials: the block sprites (animated, mipmapped as the options
-    /// set), back faces culled, colour and depth written as opaque terrain, lit by
-    /// `draw.light` raised by each quad's own emission. `options` picks the material
+    /// with the terrain's own materials: the block sprites (animated, mipmapped with vanilla's
+    /// moving-block sampler), back faces culled, colour and depth written as opaque terrain, lit
+    /// by `draw.light` raised by each quad's own emission. `options` picks the material
     /// (each quad's `solid`, `cutout` or `cutout_mipped`, or one for all: cutout discards
-    /// under alpha 0.1 without mipmaps, cutout-mipped under 0.5 with them), the directional
+    /// under alpha 0.1, cutout-mipped under 0.5), the directional
     /// shading (independent of light), one sprite drawn as another with moved UVs, a UV
     /// shrink, and a `0xRRGGBB` tint on quads with a tint index. What a machine's belts,
     /// shafts and casings draw with. A refusal draws nothing.

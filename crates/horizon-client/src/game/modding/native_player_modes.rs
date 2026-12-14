@@ -8,18 +8,60 @@ use super::native_entity_refs::block_face_direction;
 use super::native_server::PlayerRead;
 use horizon_client::items::ItemStack;
 use horizon_core::position::BlockPos;
-use mod_api::{BlockFace, GameMode, PlayerRef};
+use mod_api::{BlockFace, GameMode, GameProfile, PlayerRef, ProfileProperty};
 
 impl Game<'_> {
+    /// `IntegratedServer.getSingleplayerProfile`: the profile the integrated
+    /// server launched with (name, UUID, and account properties once fetched).
+    /// Available before the owner joins and after they leave; `None` on a
+    /// dedicated server or a client.
+    pub(super) fn native_singleplayer_profile(&self) -> Option<GameProfile> {
+        let config = &self.lan.as_ref()?.hub.lan.shared.config;
+        let (name, uuid) = config.singleplayer_profile.as_ref()?;
+        let properties = config
+            .owner_profile
+            .as_deref()
+            .map(|owner| {
+                owner
+                    .properties()
+                    .iter()
+                    .map(|p| {
+                        ProfileProperty::new(p.name.clone(), p.value.clone(), p.signature.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(GameProfile::new(*uuid, name.clone(), properties))
+    }
+    /// `MinecraftServer.isSingleplayerOwner`: whether `player` is the integrated
+    /// server's owner (their connected name matches the launch profile's name,
+    /// ignoring case). `false` on a dedicated server, on a client, or for a
+    /// stale or unavailable handle.
+    pub(super) fn player_is_singleplayer_owner(&self, player: PlayerRef) -> bool {
+        let Some((owner, _)) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.lan.shared.config.singleplayer_profile.as_ref())
+        else {
+            return false;
+        };
+        let Some(guest) = self.online_player_record(player) else {
+            return false;
+        };
+        guest.name.eq_ignore_ascii_case(owner)
+    }
     /// The player's permission level, 0 to 4 (`Player.permissions()`,
     /// `PlayerList.getProfilePermissions`): an op's level, the
     /// single-player owner's 4 with commands allowed. A displaced connected
     /// player keeps their permission level even while their body is unavailable.
     /// None for a stale or unavailable player.
     pub(super) fn player_permission_level(&self, player: PlayerRef) -> Option<u8> {
-        let read = self
+        let Some(read) = self
             .player_handle_read(player)
-            .or_else(|| self.online_player_record(player).map(PlayerRead::Guest))?;
+            .or_else(|| self.online_player_record(player).map(PlayerRead::Guest))
+        else {
+            return Some(self.far_of(player)?.permission);
+        };
         Some(match read {
             PlayerRead::Guest(g) => g.permission,
             PlayerRead::Acting { .. } if self.lan_acting.is_some() => self.ui.registries.permission,
@@ -98,6 +140,29 @@ impl Game<'_> {
         let attacker = self.native_target_team(self.native_entity_target(player.entity())?)?;
         let victim = self.native_target_team(self.native_entity_target(other.entity())?)?;
         Some(self.player_may_harm(victim, attacker))
+    }
+
+    /// `BlockState.getCloneItemStack(level, pos, include_data)` for `player`:
+    /// the block's own clone item unless a block part's `clone_item_stack`
+    /// answers in its place, run with `player` as the acting player. Does not
+    /// copy block-entity data, check reach or game mode, or give anything to
+    /// the player.
+    pub(super) fn player_clone_item_stack(
+        &mut self,
+        player: PlayerRef,
+        level: mod_api::LevelRef,
+        pos: [i32; 3],
+        include_data: bool,
+    ) -> Option<ItemStack> {
+        if !self.level_in_place(level) || !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let mut stack = None;
+        self.native_as_player_handle(player, |game| {
+            stack = game.acting_clone_stack(pos, include_data);
+        })
+        .then_some(stack)
+        .flatten()
     }
 }
 

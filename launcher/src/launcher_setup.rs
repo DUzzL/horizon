@@ -26,26 +26,29 @@ impl Launcher {
         })
         .detach();
         // Counts the time a partner banner is on screen, until it may be hidden.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(10))
-                .await;
-            let counting = this.update(cx, |this, cx| {
-                let s = &mut this.settings;
-                if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
-                    return false;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
+                let counting = this.update(cx, |this, cx| {
+                    let s = &mut this.settings;
+                    if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
+                        return false;
+                    }
+                    // On screen on every page: the card in the sidebar, the banner on Servers.
+                    s.partner_seen_secs += 10;
+                    if s.partner_seen_secs % 60 == 0
+                        || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
+                    {
+                        this.save_settings();
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(counting, Ok(true)) {
+                    break;
                 }
-                // On screen on every page: the card in the sidebar, the banner on Servers.
-                s.partner_seen_secs += 10;
-                if s.partner_seen_secs % 60 == 0 || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
-                {
-                    this.save_settings();
-                    cx.notify();
-                }
-                true
-            });
-            if !matches!(counting, Ok(true)) {
-                break;
             }
         })
         .detach();
@@ -138,6 +141,14 @@ impl Launcher {
             install_error: None,
             importing_build: false,
             import_error: None,
+            pending_build_import: None,
+            deferred_play_after_build: None,
+            active_build_import_route: None,
+            build_import_origin: None,
+            build_import_dropped: false,
+            build_import_focus: cx.focus_handle(),
+            build_import_cancel_focus: cx.focus_handle().tab_stop(true),
+            build_import_trust_focus: cx.focus_handle().tab_stop(true),
             native_step: None,
             native_stopping: false,
             native_prepare_first: None,
@@ -209,6 +220,7 @@ impl Launcher {
             client_build: None,
             api_notice: Default::default(),
             crash: None,
+            client_stop_pressed: false,
             servers: servers_page::Servers::new(),
             internet: internet::Internet::new(),
             root_focus: cx.focus_handle(),
@@ -248,7 +260,7 @@ impl Launcher {
             tx,
             rx,
             _appearance: appearance,
-            _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            _activation: observe_window_focus(window, cx, Launcher::reload_instances),
             perf: perf::Perf::new("session"),
             install_started: None,
             prepare_started: None,
@@ -374,35 +386,6 @@ impl Launcher {
             telemetry::watch_playing(this.tx.clone());
             telemetry::watch_official(this.tx.clone());
         }
-        // `HORIZON_LAUNCHER_PAGE=new-instance`: the dialog open on Modded, for screenshots
-        // (`new-instance-horizon`, `new-instance-vanilla`: on those).
-        let kind = match std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() {
-            Ok("new-instance") => Some(new_instance::NewKind::Modded),
-            Ok("new-instance-horizon") => Some(new_instance::NewKind::Horizon),
-            Ok("new-instance-vanilla") => Some(new_instance::NewKind::Vanilla),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            this.open_instance_dialog(None);
-            this.pick_kind(kind, cx);
-        }
-        if std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("edit-instance") {
-            this.sheet_tab = glass_sheet::SheetTab::from_env().unwrap_or_default();
-            this.open_instance_dialog(this.selected_instance().cloned());
-        }
-        if cfg!(debug_assertions)
-            && matches!(
-                std::env::var("HORIZON_LAUNCHER_PAGE").as_deref(),
-                Ok("wardrobe" | "shop")
-            )
-        {
-            this.wardrobe_preview();
-        }
-        // What the game and the launcher kept, if the player allows it and there is a server.
-        this.mod_preview_from_env();
-        telemetry::send_in_background();
-        telemetry::watch_playing(this.tx.clone());
-        telemetry::watch_official(this.tx.clone());
         Self::read_controllers(window, cx);
         this
     }
@@ -694,5 +677,86 @@ impl Launcher {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Links(backend::links()));
         });
+    }
+}
+
+/// Observes window activation changes: runs `on_active` whenever the window becomes active
+/// (used to reload the profile list after external edits) and notifies the view on every
+/// transition so inactive chrome repaints.
+fn observe_window_focus<T: 'static>(
+    window: &mut Window,
+    cx: &mut Context<T>,
+    mut on_active: impl FnMut(&mut T) + 'static,
+) -> gpui::Subscription {
+    cx.observe_window_activation(window, move |this, window, cx| {
+        if window.is_window_active() {
+            on_active(this);
+        }
+        cx.notify();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn window_regaining_focus_reloads_and_notifies(cx: &mut gpui::TestAppContext) {
+        struct FocusProbe {
+            reloads: usize,
+            _activation: gpui::Subscription,
+        }
+
+        impl Render for FocusProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let (view, window) = cx.add_window_view(|window, cx| FocusProbe {
+            reloads: 0,
+            _activation: observe_window_focus(window, cx, |probe: &mut FocusProbe| {
+                probe.reloads += 1;
+            }),
+        });
+        let notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let notifications_seen = notifications.clone();
+        let _observe = window.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                notifications_seen.set(notifications_seen.get() + 1);
+            })
+        });
+
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        let reloads_before = view.read_with(window, |probe, _| probe.reloads);
+        let notifications_before = notifications.get();
+
+        // Losing focus repaints the window without reloading profiles.
+        window.deactivate_window();
+        assert_eq!(
+            view.read_with(window, |probe, _| probe.reloads),
+            reloads_before,
+            "deactivating the window should not reload profiles"
+        );
+        assert!(
+            notifications.get() > notifications_before,
+            "deactivating the window should still notify to repaint"
+        );
+
+        let notifications_after_blur = notifications.get();
+
+        // Regaining focus reloads profiles and notifies to repaint.
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        assert_eq!(
+            view.read_with(window, |probe, _| probe.reloads),
+            reloads_before + 1,
+            "reactivating the window should reload profiles"
+        );
+        assert!(
+            notifications.get() > notifications_after_blur,
+            "reactivating the window should notify to repaint"
+        );
     }
 }

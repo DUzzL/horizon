@@ -130,6 +130,8 @@ pub(super) use entity_count_view;
 /// in it, before it is saved and closed (vanilla unloads a level's chunks
 /// once no ticket holds them; the Overworld stays loaded).
 const IDLE_TICKS: u32 = 300;
+/// Ticks between an autosave that failed and its next try.
+pub(in crate::game) const AUTOSAVE_RETRY_TICKS: u32 = 20;
 
 /// A level that is not in place: every per-level field of `Game`.
 pub(super) struct Parked {
@@ -573,6 +575,14 @@ impl Levels {
             .map(|(_, level)| &level.world)
     }
 
+    /// The mobs of the level not in place whose dimension is `dimension`.
+    pub(in crate::game) fn parked_mobs_of(&self, dimension: &str) -> Option<&[Mob]> {
+        self.parked
+            .iter()
+            .find(|(dim, _)| dim.id() == dimension)
+            .map(|(_, level)| &level.mobs[..])
+    }
+
     /// The world of the level not in place whose dimension is `dimension`, to
     /// change. A change reaching a level whose close is queued cancels that close: otherwise it
     /// would be dropped with the level (`close_idle_levels`).
@@ -815,7 +825,7 @@ impl Game<'_> {
             Some((generate, seed)) => (Some(generate), seed),
             None => (None, self.level.seed),
         };
-        let (streaming, save, locator) = super::world_loading::make_streaming(
+        let (streaming, save, locator, generator_type) = super::world_loading::make_streaming(
             &self.res,
             &self.pack,
             &self.options,
@@ -840,8 +850,10 @@ impl Game<'_> {
         let mut world = Game::world_for_mods(self.res.facts().air, seed);
         world.attachments = save.load_attachments();
         world.shape = self.level_shapes.get(dim.id());
+        world.generator_type = Some(generator_type);
         world.fast_lava = self.dimension_type_of(dim).fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(self.dimension_type_of(dim)));
+        world.golem_heads = Some(self.resolve_golem_heads());
         let tickets = ChunkTickets::with_saved_portal(save.load_portal_tickets());
         Ok(Parked {
             world,
@@ -1080,6 +1092,7 @@ impl Game<'_> {
         swap(&mut self.sleep_seen, &mut p.sleep_seen);
         // What only the client draws starts over.
         self.clear_client_particles();
+        self.native_camera_frame = None;
     }
 
     /// Put `target`'s level in place, opening it first if it is not loaded.
@@ -1281,12 +1294,25 @@ impl Game<'_> {
         Some(parked.streaming.lod_source())
     }
 
+    /// The save of `dim`'s level, open in place or parked.
+    pub(super) fn save_in(&self, dim: Dim) -> Option<Arc<SaveDir>> {
+        if dim == self.dim {
+            return Some(self.save.clone());
+        }
+        Some(self.levels.parked.get(&dim)?.save.clone())
+    }
+
     /// Put `dim`'s level in place for a command whose source is there
     /// (`execute in`, `execute at` a player in another level), opening it if
     /// nobody is in it; returns the level to put back afterwards. Only a
     /// server holds other levels.
     pub(super) fn enter_command_level(&mut self, dim: Dim) -> Option<Dim> {
         if self.options.execution_role.is_client() || dim == self.dim {
+            return None;
+        }
+        // A region's game holds its part of one level: a command that names another level (`execute in`) runs
+        // here and sends its players there as a hand-off (`teleport_across`).
+        if self.regions.link.is_some() || self.regions.worker {
             return None;
         }
         let back = self.dim;
@@ -1332,8 +1358,16 @@ impl Game<'_> {
             None
         };
         let server = self.is_logical_server();
+        if server && running.is_some() {
+            self.regions.prof.begin();
+        }
         if server {
             self.run_requested_saves();
+        }
+        // What the regions asked of the server thread's own game, and the players they handed off for it.
+        if server && running.is_some() {
+            self.run_server_tasks();
+            self.deliver_server_handoffs();
         }
         // A config edited while the server is paused (empty) still reloads.
         // The parts outside every level get spans of their own, so that a slow
@@ -1368,6 +1402,7 @@ impl Game<'_> {
                 Dim::End => "level_the_end",
                 Dim::Extra(_) => "level_extra",
             });
+            let entering = Instant::now();
             if let Err(e) = self.enter_level(dim) {
                 result = Err(e);
                 break;
@@ -1378,6 +1413,10 @@ impl Game<'_> {
                 running,
                 packets_drained: false,
             };
+            if observe_level {
+                // The native mods' tasks for the entities and chunks of this level that the server's game holds.
+                self.run_native_placed_tasks();
+            }
             if observe_level && let Some(level) = self.level(dim.id()) {
                 self.native_level_tick_pre(level);
             }
@@ -1385,6 +1424,9 @@ impl Game<'_> {
                 self.update_dedicated_streaming();
             });
             horizon_client::spans::time("update_world", || self.update_world());
+            self.regions
+                .prof
+                .add(super::region_profile::Step::Stream, entering);
             if dim == Dim::Overworld
                 && self.world_spawn_pending
                 && let Err(e) = self.find_pending_world_spawn()
@@ -1471,6 +1513,7 @@ impl Game<'_> {
             let _span = horizon_client::spans::guard("mods_server_tick_end");
             self.native_lifecycle_server_tick_end(paused);
         }
+        self.regions.prof.end();
         Ok(())
     }
 
@@ -1543,6 +1586,7 @@ impl Game<'_> {
     /// connected client's copies of these shared parts (the clock's client
     /// face, the weather levels, its time) move on the remote path instead.
     pub(super) fn tick_first_level(&mut self) -> Result<()> {
+        let began = Instant::now();
         self.ticks += 1;
         self.repro_tick();
         // `/tick freeze` stops the world but not the player.
@@ -1558,6 +1602,9 @@ impl Game<'_> {
             // long before this point; the lazy scoreboard/storage read has to
             // be done by then too, or a load tag writes over what it restores.
             self.load_scoreboard();
+            // Tick, load and scheduled functions run here, on the server thread's game, with no region
+            // brought home: a line that works on the targets its selectors find is also sent to the regions
+            // that hold them (docs/hosting.md, "Commands across regions").
             span("tick_functions", || self.tick_functions());
             self.world.game_time += 1;
             // `ClientLevel.tickTime` then `removeBlockBreakingProgress`, same tick.
@@ -1587,8 +1634,29 @@ impl Game<'_> {
             serving.set_saving(self.autosaving);
         }
         if self.autosaving {
-            span("autosave", || self.save_game_with(false))?;
-            self.ticks_until_autosave = self.next_autosave_interval();
+            // `MinecraftServer.tickServer` runs `autoSave` without letting what it throws end the server: a save
+            // that fails is logged and tried again shortly, so a world never goes unsaved for good.
+            match span("autosave", || self.save_game_with(false)) {
+                Ok(()) => {
+                    self.ticks_until_autosave = self.next_autosave_interval();
+                    self.autosave_failures = 0;
+                }
+                Err(e) => {
+                    self.autosave_failures += 1;
+                    // The first failure and then one a minute: a cause that lasts doesn't fill the log.
+                    if self.autosave_failures == 1
+                        || self
+                            .autosave_failures
+                            .is_multiple_of(60 * 20 / AUTOSAVE_RETRY_TICKS)
+                    {
+                        log::error!(
+                            "the autosave failed ({} in a row), tried again in {AUTOSAVE_RETRY_TICKS} ticks: {e}",
+                            self.autosave_failures
+                        );
+                    }
+                    self.ticks_until_autosave = AUTOSAVE_RETRY_TICKS as i64;
+                }
+            }
             if let Some(serving) = &self.serving {
                 serving.set_saving(false);
             }
@@ -1601,6 +1669,9 @@ impl Game<'_> {
         self.tick_totem();
         self.update_totem_ready();
         span("tick_command_extras", || self.tick_command_extras());
+        self.regions
+            .prof
+            .add(super::region_profile::Step::Prelude, began);
         self.tick_world(running)
     }
 
@@ -1658,6 +1729,7 @@ impl Game<'_> {
                         .is_some_and(|p| held(&p.streaming))
                 };
                 guests.iter().any(|g| g.dimension == d.id() && g.participates_in_player_simulation())
+                    || self.level_has_residents(*d)
                     // A viewer count not yet told to 0 (`tick_mod_container_viewers`).
                     || self.mod_container_viewers.keys().any(|(k, _)| *k == d.id())
                     || self.player_bed_levels().any(|b| b == *d)
@@ -1893,6 +1965,11 @@ impl Game<'_> {
             self.entity_attachments.remove(id);
         }
         self.enter_level(back)?;
+        // The level leaves memory after its save: its failed entity reads are
+        // forgotten with it, not carried into a later open of the level.
+        if let Some(parked) = self.levels.parked.get(&dim) {
+            parked.save.clear_failed_entity_reads();
+        }
         self.levels.parked.remove(&dim);
         if let Some(census) = census {
             self.publish_provenance_census(horizon_core::provenance::Pass::Unload, &census);
@@ -1969,6 +2046,18 @@ impl Game<'_> {
     pub(super) fn native_levels_closing(&mut self) {
         for dim in Dim::all() {
             self.native_level_closed(dim);
+        }
+    }
+
+    /// Forget every level's failed entity reads. Only once no save can
+    /// follow: a closing that precedes the final save (a failed or crashing
+    /// stop saves afterwards, in `finish_server_save`) must keep its marks
+    /// until that save has skipped the unread records, so this is not part
+    /// of `native_levels_closing`.
+    pub(in crate::game) fn clear_failed_entity_reads(&mut self) {
+        self.save.clear_failed_entity_reads();
+        for parked in self.levels.parked.values() {
+            parked.save.clear_failed_entity_reads();
         }
     }
 
@@ -2159,40 +2248,15 @@ mod tests {
 
     /// A game on the prepared resources in `HORIZON_TEST_RESOURCES`, with no
     /// world opened and commands allowed.
-    fn prepared_game() -> Game<'static> {
-        use crate::game::{Audio, Options, Progress, Settings, load_resources};
+    fn prepared_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+    ) -> Game<'a> {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        // The game keeps its resources for the whole test.
-        let resources: &'static _ = Box::leak(Box::new(loaded.resources));
-        let mut game = Game::new(
+        let mut game = crate::game::game_tests::tests::loaded_game(
             resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+            root.clone(),
+            crate::game::execution_role::ExecutionRole::IntegratedServer,
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game
@@ -2225,7 +2289,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn worldborder_add_extends_a_change_in_flight() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         assert!(game.run_command("worldborder set 100 1000"));
         assert_eq!(game.border.remaining_ticks(), 1000);
         // Part way through the change, where the size is between its ends.
@@ -2335,7 +2400,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn each_level_keeps_its_own_world_border() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         assert!(game.run_command("worldborder set 1000"));
         assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100"));
         assert_eq!(game.dim, Dim::Overworld);
@@ -2386,7 +2452,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_level_keeps_its_portal_palettes_while_another_ticks() {
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         let columns = |game: &mut Game| {
             for x in 0..4 {
                 for z in 0..4 {
@@ -2423,7 +2490,8 @@ mod tests {
     #[ignore = "daily"]
     fn a_reload_clears_the_rest_keys_of_stands_in_a_parked_level() {
         use horizon_client::entities::{ArmorStand, StandRestKey};
-        let mut game = prepared_game();
+        let mut resources = None;
+        let mut game = prepared_game(&mut resources);
         game.enter_level(Dim::Nether).unwrap();
         let mut stand = ArmorStand::new(1, horizon_core::geometry::Vec3::ZERO, 0.0);
         stand.rest = Some(StandRestKey {
@@ -2489,7 +2557,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         // Nobody is in it, and its idle count is one pass short of the limit.
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
@@ -2566,7 +2634,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
         game.close_idle_levels().unwrap();
@@ -2583,7 +2651,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, layout);
         chunk.set(1, 70, 2, gold.0);
         changed.chunks.insert((0, 0), Arc::new(chunk));
-        changed.modified.insert((0, 0));
+        changed.mark_dirty((0, 0));
         assert!(
             !game.levels.parked.get(&Dim::Nether).unwrap().closing,
             "a write did not cancel the queued close"
@@ -2653,7 +2721,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, game.world.shape.column());
         chunk.set(1, 70, 2, stone.0);
         game.world.chunks.insert((0, 0), Arc::new(chunk));
-        game.world.modified.insert((0, 0));
+        game.world.mark_dirty((0, 0));
         game.enter_level(Dim::Overworld).unwrap();
         game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
         game.close_idle_levels().unwrap();
@@ -2678,7 +2746,7 @@ mod tests {
         let mut chunk = Chunk::with_layout(0, 0, layout);
         chunk.set(1, 70, 2, gold.0);
         changed.chunks.insert((0, 0), Arc::new(chunk));
-        changed.modified.insert((0, 0));
+        changed.mark_dirty((0, 0));
         assert!(
             !game.levels.parked.get(&Dim::Nether).unwrap().closing,
             "a write did not cancel the queued close"

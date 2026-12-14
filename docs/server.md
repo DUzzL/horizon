@@ -84,7 +84,8 @@ The supervisor/engine split stays even after the engine becomes headless, for th
 **The engine today** is `horizon-client --dedicated`. It needs one small, additive change: a status endpoint.
 With `--control-socket <dir>/.horizon/engine.json` (the existing control protocol: TCP on 127.0.0.1 plus a token, on
 every OS), the dedicated loop answers `server-status` with TPS, MSPT (average, P50/P95/P99 from the tick
-clock `/tick query` uses), players (name, UUID, address, ping, position), loaded chunks and uptime. It answers
+clock `/tick query` uses), the parallel tick (its setting, whether the next tick shares its work, and where Auto
+is), players (name, UUID, address, ping, position), loaded chunks and uptime. It answers
 `console <line>` with the command's output. `server-mods` reads the canonical `LoadedMods` package
 inventory on this same server thread and answers `{"mods":[{"id":"example","version":"1"}]}`.
 It includes native, wasm and content packages installed in that inventory, in inventory order; an empty
@@ -883,7 +884,8 @@ runtime or new dependency. Server-sent events can replace the polling later if a
     `game/interface/dedicated/management.rs`), so the source, expiry, log lines and kicks are vanilla's;
   - notifications: the supervisor pushes them to every connected client as vanilla's `JsonRpcNotificationService`
     does (a JSON-RPC request without an `id`, its one parameter in an array), through a queue and a thread so a slow
-    client never holds the game's output. Built: `server/started` (the game's `Done`) and `server/stopping`
+    client never holds the game's output. Built: `server/started` (once the game answers after its
+    post-`Done` initial save, as vanilla sends it after `saveEverything`) and `server/stopping`
     (when the supervisor or the game's own `stop` begins the shutdown, once per run; with `[transfer]` on and
     players placed, at the start of the wait, `Stopping in N s`, so a proxy has that long to move them),
     `server/saving` and `server/saved` (around every world save of the running game: `save-all`, the autosave, the
@@ -966,6 +968,14 @@ reproducible by anyone, and show the same gameplay on both sides.
   machine, commit, Java version, settings and every run) and prints a comparison table. Results are
   published like the client benchmark, with the machine, the versions and the exact commands. TPS is derived
   from `/tick query`'s average (20 while it fits in 50 ms), since the command reports times, not the rate.
+- **A copy of a real world.** `tools/server_bench.py --world DIR --clone-players --regions alternate --repeat 2`
+  gives every run a fresh copy of the world folder `DIR` (never written), gives the bots the saved data of the
+  world's most recently active players (`tools/world_players.py`: player data is private, so the tool refuses a
+  folder inside the repository), starts the warm-up once every bot holds its chunks, and reports that load time,
+  the ticks that split or merged regions and any landings. Regions off and on alternate, in the opposite
+  order every second round. `--behaviour roam` walks the bots on foot in survival; a dead bot respawns
+  (`--no-respawn` of `horizon-bots` keeps one dead). `tools/regions_world_check.py` is the scripted real-world check
+  (teleports typed by players, a long run, a save and a restart).
 - **Published results.** The comparison against vanilla, Paper, Fabric + Lithium and Pumpkin is
   [performance/server-benchmarks.md](performance/server-benchmarks.md). `tools/server_bench.py` reruns it.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Horizon ticks in

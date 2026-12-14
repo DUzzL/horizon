@@ -33,7 +33,7 @@ impl Game<'_> {
             return;
         };
         let tick = host.hub.ticks;
-        let Some(observer) = host.hub.provenance_host_mut() else {
+        let Some(mut observer) = host.hub.provenance_host_mut() else {
             return;
         };
         let key = (pos[0], pos[1], pos[2]);
@@ -58,7 +58,7 @@ impl Game<'_> {
             );
         }
         if view.changed_ids() {
-            self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+            self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         }
         let mut after = view.finish();
         if id.is_tracked() {

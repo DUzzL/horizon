@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 mod loot_conditions;
@@ -222,6 +222,8 @@ pub struct ItemInfo {
     /// `use_cooldown`: the cooldown a use starts (`UseCooldown`).
     pub use_cooldown: Option<crate::cooldowns::UseCooldown>,
     pub model: String,
+    /// `tooltip_style`: the default tooltip background and frame style identifier.
+    pub tooltip_style: Option<String>,
     /// Main-hand `attack_damage` / `attack_speed` modifier amounts.
     pub attack_damage: f32,
     pub attack_speed: f32,
@@ -600,13 +602,15 @@ pub struct Items {
     pub enchantments: Arc<crate::enchant::Enchantments>,
 }
 impl Items {
-    /// This table with a server's block and item tags in place of its own
-    /// (`ClientboundUpdateTagsPacket`): each tag's members in the order sent,
-    /// which is `TagLoader`'s. `None` keeps this table's tags of that kind.
+    /// This table with a server's block, item and entity type tags in place
+    /// of its own (`ClientboundUpdateTagsPacket`): each tag's members in the
+    /// order sent, which is `TagLoader`'s. `None` keeps this table's tags of
+    /// that kind.
     pub fn with_tags(
         &self,
         block_tags: Option<HashMap<String, Vec<String>>>,
         item_tags: Option<HashMap<String, Vec<String>>>,
+        entity_type_tags: Option<HashMap<String, Vec<String>>>,
     ) -> Self {
         let mut items = self.clone();
         if let Some(tags) = block_tags {
@@ -622,6 +626,13 @@ impl Items {
                 .map(|(name, members)| (name.clone(), members.iter().cloned().collect()))
                 .collect();
             items.item_tag_order = tags;
+        }
+        if let Some(tags) = entity_type_tags {
+            items.entity_type_tags = Arc::new(
+                tags.into_iter()
+                    .map(|(name, members)| (name, members.into_iter().collect()))
+                    .collect(),
+            );
         }
         items
     }
@@ -695,7 +706,7 @@ pub fn inline_instrument(stack: &ItemStack) -> Option<&horizon_core::nbt::Tag> {
 /// `use_duration`, `range` and `durability_damage`, clamped to 0 when negative
 /// and 0 when the instrument leaves it out, as the built-in goat horn
 /// instruments do.
-fn parse_instrument(v: &Value) -> Instrument {
+pub fn parse_instrument(v: &Value) -> Instrument {
     let sound = match &v["sound_event"] {
         Value::String(s) => s.clone(),
         other => other["sound_id"].as_str().unwrap_or("").to_owned(),
@@ -750,6 +761,16 @@ pub fn load_tags(
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect())
 }
+/// The vanilla-backed `c:` item conventions NeoForge supplies to recipe
+/// ingredients. These are seeded below content mods, which can extend or
+/// replace them with their own `data/c/tags/item` files.
+const VANILLA_CONVENTION_ITEM_TAGS: &[(&str, &[&str])] = &[
+    ("c:ingots/iron", &["minecraft:iron_ingot"]),
+    ("c:ingots/copper", &["minecraft:copper_ingot"]),
+    ("c:nuggets/iron", &["minecraft:iron_nugget"]),
+    ("c:dusts/redstone", &["minecraft:redstone"]),
+    ("c:glass_blocks/colorless", &["minecraft:glass"]),
+];
 /// The fluid tags of `root` and `overlay` (`data/<ns>/tags/fluid`): each tag
 /// id to the fluids it names, in the sources' order. What a recipe load puts
 /// into its context, for the fluid ingredients' `#tags`.
@@ -785,16 +806,53 @@ pub(crate) fn load_tag_lists(
             if overlay.hides(namespace, &format!("tags/{kind}/{}.json", file.name)) {
                 continue;
             }
-            let v: Value = serde_json::from_slice(file.bytes()?)?;
-            raw.insert(
-                format!("{namespace}:{}", file.name),
-                TagLayers::from_file(&v),
-            );
+            // One malformed prepared file is skipped with a warning naming
+            // its tag, as in vanilla's `TagLoader.load`; the remaining
+            // files still load.
+            let tag = format!("{namespace}:{}", file.name);
+            let bytes = match file.bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    log::warn!(
+                        "Horizon: tag {tag} from {} skipped: {e}",
+                        file.path.display()
+                    );
+                    continue;
+                }
+            };
+            let v: Value = match serde_json::from_slice(bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!(
+                        "Horizon: tag {tag} from {} skipped: {e}",
+                        file.path.display()
+                    );
+                    continue;
+                }
+            };
+            if namespace == "c" && kind == "item" {
+                raw.entry(tag).or_default().push(&v);
+            } else {
+                raw.insert(tag, TagLayers::from_file(&v));
+            }
         }
         Ok(())
     }
     // Vanilla's tags; with content mods also the convention (`c`) tags and the mods' own.
-    for namespace in crate::content_namespaces::tag_namespaces(root) {
+    let namespaces = crate::content_namespaces::tag_namespaces(root);
+    if kind == "item" && namespaces.iter().any(|namespace| namespace == "c") {
+        for (id, values) in VANILLA_CONVENTION_ITEM_TAGS {
+            let Some((namespace, path)) = id.split_once(':') else {
+                continue;
+            };
+            if overlay.hides(namespace, &format!("tags/{kind}/{path}.json")) {
+                continue;
+            }
+            let file = serde_json::json!({"values": values});
+            raw.insert((*id).to_owned(), TagLayers::from_file(&file));
+        }
+    }
+    for namespace in namespaces {
         let dir = root.join(format!("data/{namespace}/tags/{kind}"));
         if dir.exists() {
             walk(&dir, &namespace, kind, overlay, &mut raw)?;
@@ -808,10 +866,16 @@ pub(crate) fn load_tag_lists(
     // map is keyed by.
     for (id, files) in overlay.tag_kind(kind) {
         for bytes in files {
-            let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                continue;
-            };
-            raw.entry(id.to_owned()).or_default().push(&v);
+            // A malformed pack file is skipped with a warning naming its
+            // tag, as in vanilla's `TagLoader.load`.
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(v) => {
+                    raw.entry(id.to_owned()).or_default().push(&v);
+                }
+                Err(e) => {
+                    log::warn!("Horizon: tag {id} from a data pack skipped: {e}");
+                }
+            }
         }
     }
     let known = frozen_registry_ids(root, kind);
@@ -819,6 +883,24 @@ pub(crate) fn load_tag_lists(
         known.as_ref().is_none_or(|ids| ids.contains(id))
     }))
 }
+/// The fluids the loaded mods declared with `declare_fluid`, plugged in by
+/// the game layer at startup (an engine crate cannot depend on the mod
+/// vocabulary): a tank-only fluid is in no registry export, but vanilla
+/// registers every declared fluid, so a fluid tag may name it.
+static DECLARED_FLUIDS: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+/// Install the declared-fluids source once; a second installation keeps
+/// the first.
+pub fn install_declared_fluids(source: fn() -> Vec<String>) {
+    let _ = DECLARED_FLUIDS.set(source);
+}
+
+fn declared_fluid_ids() -> Vec<String> {
+    DECLARED_FLUIDS
+        .get()
+        .map_or_else(Vec::new, |source| source())
+}
+
 /// The ids of the built-in registry `kind`'s tags name, which a tag's
 /// elements are checked against (`ElementLookup.fromFrozenRegistry`): the
 /// blocks, items and fluids of `command-registries.json`, which content mods'
@@ -859,7 +941,14 @@ fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
         .ok()?;
     let ids: Ids =
         serde_json::from_str(export.by_registry.get(&format!("minecraft:{kind}"))?.get()).ok()?;
-    Some(ids.ids.iter().map(|id| qualify(id)).collect())
+    let mut known: HashSet<String> = ids.ids.iter().map(|id| qualify(id)).collect();
+    if kind == "fluid" {
+        // A tank-only fluid a mod declared with `declare_fluid` is in no
+        // export, but vanilla registers every declared fluid, so a tag may
+        // name it (`c:steam` and its kin).
+        known.extend(declared_fluid_ids());
+    }
+    Some(known)
 }
 /// An entity type id or `#tag` as the set of entity type ids it names.
 fn entity_spec(tags: &HashMap<String, HashSet<String>>, spec: &str) -> HashSet<String> {
@@ -1138,6 +1227,7 @@ impl Items {
                         .as_str()
                         .unwrap_or(name)
                         .to_owned(),
+                    tooltip_style: c["minecraft:tooltip_style"].as_str().map(str::to_owned),
                     glider: c["minecraft:glider"].is_object(),
                     swappable: c["minecraft:equippable"]["swappable"]
                         .as_bool()
@@ -1694,11 +1784,14 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
             block_levels: None,
             target: None,
+            interact_target: None,
+            interact_actor: None,
             location: None,
             keep_empty,
         };
@@ -1861,11 +1954,14 @@ impl Items {
             properties,
             held: roll.held,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: roll.explosion,
             this_entity: roll.breaker,
             entity_levels: None,
             block_levels: roll.levels.map(|_| &ask as &LootLevels<'_, R>),
             target: None,
+            interact_target: None,
+            interact_actor: None,
             location,
             keep_empty: roll.keep_empty,
         };
@@ -1891,8 +1987,16 @@ impl Items {
         random: &mut R,
         keep_empty: bool,
     ) -> Vec<ItemStack> {
-        self.table_raw(id, killed_by_player, held, false, None, random, keep_empty)
-            .unwrap_or_default()
+        self.table_raw(
+            id,
+            killed_by_player,
+            held,
+            false,
+            EntitySlots::default(),
+            random,
+            keep_empty,
+        )
+        .unwrap_or_default()
     }
     /// `LootTable.getRandomItems` of table `id` with `target` as THIS_ENTITY
     /// (an advancement reward's player, `LootParams` with ORIGIN and
@@ -1913,7 +2017,45 @@ impl Items {
             killed_by_player,
             held,
             true,
-            Some((target, matcher)),
+            EntitySlots {
+                this: Some((target, matcher)),
+                ..Default::default()
+            },
+            random,
+            false,
+        )
+        .unwrap_or_default()
+    }
+    /// `LootTable.getRandomItems` of table `id` under
+    /// `LootContextParamSets.ENTITY_INTERACT`
+    /// (`LivingEntity.dropFromEntityInteractLootTable`): `target` as
+    /// TARGET_ENTITY, `interacting` as INTERACTING_ENTITY (none for a
+    /// dispenser), `held` as TOOL; no THIS_ENTITY and no ORIGIN, so
+    /// `entity_properties` on `this` fails, on
+    /// `target_entity`/`interacting_entity` asks `matcher`, and every
+    /// `location_check` fails. The stacks
+    /// come after the stack splitter. Empty when there is no table.
+    pub fn loot_table_entity_interact<R: RandomSource>(
+        &self,
+        id: &str,
+        held: Option<&ItemStack>,
+        target: Option<&horizon_world::loot::LootEntity>,
+        interacting: Option<&horizon_world::loot::LootEntity>,
+        matcher: &dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
+        random: &mut R,
+    ) -> Vec<ItemStack> {
+        self.table_raw(
+            id,
+            false,
+            held,
+            false,
+            EntitySlots {
+                target: target.map(|entity| (entity, matcher)),
+                interacting: interacting.map(|entity| (entity, matcher)),
+                // No ORIGIN in ENTITY_INTERACT: `LocationCheck` fails.
+                location: Some(&|_| Some(false)),
+                ..Default::default()
+            },
             random,
             false,
         )
@@ -1931,7 +2073,15 @@ impl Items {
         this_entity: bool,
         random: &mut R,
     ) -> Option<Vec<ItemStack>> {
-        self.table_raw(id, false, held, this_entity, None, random, false)
+        self.table_raw(
+            id,
+            false,
+            held,
+            this_entity,
+            EntitySlots::default(),
+            random,
+            false,
+        )
     }
     /// `LootTable.getRandomItems` of table `id` with no block (split stacks).
     fn table_raw<R: RandomSource>(
@@ -1940,7 +2090,7 @@ impl Items {
         killed_by_player: bool,
         held: Option<&ItemStack>,
         this_entity: bool,
-        target: Option<EntityTarget<'_>>,
+        slots: EntitySlots<'_>,
         random: &mut R,
         keep_empty: bool,
     ) -> Option<Vec<ItemStack>> {
@@ -1953,12 +2103,15 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity,
             entity_levels: None,
             block_levels: None,
-            target,
-            location: None,
+            target: slots.this,
+            interact_target: slots.target,
+            interact_actor: slots.interacting,
+            location: slots.location,
             keep_empty,
         };
         // LootTable.getRandomItemsRaw visits the table itself first.
@@ -1989,11 +2142,14 @@ impl Items {
             properties,
             held: None,
             killed_by_player: false,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
             block_levels: None,
             target: None,
+            interact_target: None,
+            interact_actor: None,
             location: None,
             keep_empty: false,
         };
@@ -2018,11 +2174,14 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
             block_levels: None,
             target: None,
+            interact_target: None,
+            interact_actor: None,
             location: None,
             keep_empty: false,
         };
@@ -2155,11 +2314,14 @@ impl Items {
             properties: &empty,
             held,
             killed_by_player,
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: levels,
             block_levels: None,
             target,
+            interact_target: None,
+            interact_actor: None,
             location: None,
             keep_empty,
         };
@@ -2194,8 +2356,14 @@ impl<R: RandomSource> LootContext<'_, R> {
             if !ctx.conditions(pool, random) {
                 continue;
             }
-            // LootPool: rolls.getInt (Mth.randomBetweenInclusive for uniform rolls).
-            let rolls = Self::int_number(&pool["rolls"], random).max(0) as u32;
+            // LootPool.addRandomItems: base rolls before bonus_rolls.
+            let base = Self::int_number(&pool["rolls"], random);
+            let bonus = if pool["bonus_rolls"].is_null() {
+                0.0
+            } else {
+                Self::number(&pool["bonus_rolls"], random)
+            };
+            let rolls = (base + (bonus * ctx.luck).floor() as i32).max(0) as u32;
             for _ in 0..rolls {
                 let mut produced = Vec::new();
                 ctx.choose(
@@ -2279,6 +2447,18 @@ type EntityTarget<'a> = (
     &'a horizon_world::loot::LootEntity,
     &'a dyn Fn(&Value, &horizon_world::loot::LootEntity) -> bool,
 );
+/// The entity slots a table roll binds, by their JSON names:
+/// `this` (THIS_ENTITY), and the `ENTITY_INTERACT` pair `target_entity`
+/// (who was used on) and `interacting_entity` (who used).
+#[derive(Default)]
+struct EntitySlots<'a> {
+    this: Option<EntityTarget<'a>>,
+    target: Option<EntityTarget<'a>>,
+    interacting: Option<EntityTarget<'a>>,
+    /// Bound only by `ENTITY_INTERACT`, which has no ORIGIN: answers
+    /// false to every `location_check`, as vanilla's missing ORIGIN does.
+    location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
+}
 struct LootContext<'a, R> {
     query: std::rc::Rc<horizon_world::loot::query::LootQuery>,
     items: &'a Items,
@@ -2286,6 +2466,7 @@ struct LootContext<'a, R> {
     properties: &'a horizon_world::chunk::BlockProperties,
     held: Option<&'a ItemStack>,
     killed_by_player: bool,
+    luck: f32,
     /// `LootContextParams.EXPLOSION_RADIUS`: an explosion that decays drops.
     explosion_radius: Option<f32>,
     /// `LootContextParams.THIS_ENTITY` is set (a player broke the block).
@@ -2295,6 +2476,12 @@ struct LootContext<'a, R> {
     /// Asked only at block enchantment readers; None keeps vanilla's level.
     block_levels: Option<&'a LootLevels<'a, R>>,
     target: Option<EntityTarget<'a>>,
+    /// `LootContextParams.TARGET_ENTITY` (`"target_entity"`), under
+    /// `LootContextParamSets.ENTITY_INTERACT`.
+    interact_target: Option<EntityTarget<'a>>,
+    /// `LootContextParams.INTERACTING_ENTITY` (`"interacting_entity"`):
+    /// who used on `interact_target`; none for a dispenser.
+    interact_actor: Option<EntityTarget<'a>>,
     /// Bound only for the actual loot-mine location subset.
     location: Option<&'a dyn Fn(&Value) -> Option<bool>>,
     /// Command replacement consumes the emitted list positions, including empty stacks.
@@ -2491,6 +2678,23 @@ impl<R: RandomSource> LootContext<'_, R> {
             {
                 let (target, matcher) = self.target.unwrap();
                 matcher(&c["predicate"], target)
+            }
+            // `ENTITY_INTERACT`: `target_entity` is who was used on and
+            // `interacting_entity` who used; a dispenser names no
+            // interactor, so that slot fails, as a missing parameter does.
+            // (`this` has no slot here and falls through to false.)
+            "minecraft:entity_properties"
+                if matches!(
+                    c["entity"].as_str(),
+                    Some("target_entity" | "interacting_entity")
+                ) =>
+            {
+                let slot = if c["entity"].as_str() == Some("target_entity") {
+                    self.interact_target
+                } else {
+                    self.interact_actor
+                };
+                slot.is_some_and(|(entity, matcher)| matcher(&c["predicate"], entity))
             }
             // `this` with no checks (snow, chorus flower) holds when an entity
             // broke the block (LootItemEntityPropertyCondition needs the entity).
@@ -3849,6 +4053,53 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tag_files_are_skipped_and_valid_ones_still_load() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-tag-malformed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("data/minecraft/tags/worldgen/biome");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("valid.json"),
+            json!({"values": ["minecraft:plains"]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        let files = vec![
+            (
+                "tags/minecraft:worldgen/biome/valid".to_owned(),
+                vec![
+                    json!({"values": ["minecraft:desert"]})
+                        .to_string()
+                        .into_bytes(),
+                ],
+            ),
+            (
+                "tags/minecraft:worldgen/biome/packbroken".to_owned(),
+                vec![
+                    b"{".to_vec(),
+                    json!({"values": ["minecraft:taiga"]})
+                        .to_string()
+                        .into_bytes(),
+                ],
+            ),
+        ];
+        let loaded = load_tag_lists(&root, "worldgen/biome", &PackOverlay::new(&files)).unwrap();
+        assert_eq!(
+            loaded["minecraft:valid"],
+            ["minecraft:plains", "minecraft:desert"]
+        );
+        assert!(!loaded.contains_key("minecraft:broken"), "{loaded:?}");
+        assert_eq!(loaded["minecraft:packbroken"], ["minecraft:taiga"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn attribute_modifiers_come_from_the_stack() {
         let items = Items::for_tests(HashMap::new());
         let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
@@ -4492,6 +4743,76 @@ mod tests {
         }
     }
 
+    /// `ENTITY_INTERACT` (`dropFromEntityInteractLootTable`): the roll
+    /// binds `target_entity` and `interacting_entity` and no `this`, so a
+    /// condition on `this` fails even when both slots are bound, and a
+    /// missing interactor (a dispenser) fails its slot alone. With no
+    /// ORIGIN in the param set, a `location_check` fails too.
+    #[test]
+    fn entity_interact_context_binds_target_and_interacting_only() {
+        let mut items = Items::for_tests(HashMap::new());
+        let gated = |entity: &str, item: &str| {
+            json!({"rolls":1,"entries":[{
+                "type":"minecraft:item","name":item,
+                "condition":{"type":"minecraft:entity_properties","entity":entity,"predicate":{
+                    "minecraft:entity_type": if entity == "interacting_entity" {
+                        "minecraft:player"
+                    } else {
+                        "minecraft:armadillo"
+                    }}}
+            }]})
+        };
+        items.loot = Arc::new(
+            [(
+                "minecraft:test/interact".into(),
+                json!({"pools":[
+                    gated("target_entity", "minecraft:emerald"),
+                    gated("interacting_entity", "minecraft:diamond"),
+                    gated("this", "minecraft:stick"),
+                    {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot",
+                        "condition":{"type":"minecraft:location_check","predicate":{
+                            "dimension":"minecraft:overworld"}}}]},
+                    {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:armadillo_scute"}]}
+                ]}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let target = horizon_world::loot::LootEntity::new("minecraft:armadillo");
+        let player = horizon_world::loot::LootEntity::new("minecraft:player");
+        let matcher = |predicate: &Value, entity: &horizon_world::loot::LootEntity| {
+            predicate["minecraft:entity_type"].as_str() == Some(entity.kind.as_str())
+        };
+        let roll = |interacting: Option<&horizon_world::loot::LootEntity>| {
+            items
+                .loot_table_entity_interact(
+                    "minecraft:test/interact",
+                    None,
+                    Some(&target),
+                    interacting,
+                    &matcher,
+                    &mut LegacyRandom::new(36),
+                )
+                .iter()
+                .map(|s| s.item.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roll(Some(&player)),
+            [
+                "minecraft:emerald",
+                "minecraft:diamond",
+                "minecraft:armadillo_scute"
+            ],
+            "both slots bind; `this` stays unbound"
+        );
+        assert_eq!(
+            roll(None),
+            ["minecraft:emerald", "minecraft:armadillo_scute"],
+            "a missing interactor fails only its own slot"
+        );
+    }
+
     /// An advancement reward's roll (`AdvancementRewards.grant`):
     /// THIS_ENTITY is the player and ORIGIN their position, so an
     /// `entity_properties` distance gate on `this` and a `location_check`
@@ -4978,11 +5299,14 @@ mod tests {
             properties: props,
             held,
             killed_by_player: block.is_empty(),
+            luck: 0.0,
             explosion_radius: None,
             this_entity: false,
             entity_levels: None,
             block_levels: None,
             target: None,
+            interact_target: None,
+            interact_actor: None,
             location: None,
             keep_empty: false,
         }
@@ -5432,6 +5756,8 @@ mod tests {
         let answered = |pick| LootContext {
             block_levels: Some(&levels),
             target: None,
+            interact_target: None,
+            interact_actor: None,
             ..ctx(&items, pick, &props, "minecraft:stone")
         };
         let count = json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","modifier":[{"type":"minecraft:apply_bonus","enchantment":"minecraft:fortune","formula":"minecraft:uniform_bonus_count","parameters":{"bonusMultiplier":2}}]}]}]});
@@ -5466,6 +5792,8 @@ mod tests {
         let context = LootContext {
             block_levels: Some(&levels),
             target: None,
+            interact_target: None,
+            interact_actor: None,
             ..ctx(&items, None, &props, "minecraft:stone")
         };
         for bonus in [

@@ -35,6 +35,12 @@ const OPAQUE_INDIRECT_OFFSET: u64 = 0;
 const CUTOUT_INDIRECT_OFFSET: u64 = 16;
 const SCATTER_INDIRECT_OFFSET: u64 = 48;
 const HIZ_INDIRECT_OFFSET: u64 = 64;
+const CUTOUT_SCAN_BLOCKS_INDIRECT_OFFSET: u64 = 80;
+const CUTOUT_SCAN_SUMS_INDIRECT_OFFSET: u64 = 96;
+
+/// Minimum storage buffers per compute stage required by `terrain_mesh_cull.wgsl`
+/// (8 in `@group(0)` + 2 in `@group(1)`).
+const CULL_MIN_STORAGE_BUFFERS: u32 = 10;
 
 /// Margin matching `mesher/sides.rs` when testing eye-to-bucket plane orientation.
 const MESHLET_MARGIN: f32 = 1.0 / 16.0;
@@ -70,14 +76,27 @@ const VIS_OPAQUE_CULL_ASSIGN: &str = "vis_opaque_out.primitives[p_out].cull = cu
 const VIS_CUTOUT_CULL_ASSIGN: &str = "vis_cutout_out.primitives[p_out].cull = cull_terrain_triangle(clips[0], clips[1], clips[2]);\n\
         vis_cutout_out.primitives[p_out + 1u].cull = cull_terrain_triangle(clips[0], clips[2], clips[3]);";
 
-/// Expands mesh shader WGSL template tokens for `cfg`.
+/// Expands mesh shader WGSL template tokens for `cfg` with `@group(2)` bindings starting at `0`.
 pub(in crate::gfx) fn expand_mesh_wgsl(template: &str, cfg: MeshShaderConfig) -> String {
+    expand_mesh_wgsl_with_binding_base(template, cfg, 0)
+}
+
+/// Expands mesh shader WGSL template tokens for `cfg`, placing the three `@group(2)` mesh slice
+/// bindings at `binding_base`, `binding_base + 1`, and `binding_base + 2`.
+pub(in crate::gfx) fn expand_mesh_wgsl_with_binding_base(
+    template: &str,
+    cfg: MeshShaderConfig,
+    binding_base: u32,
+) -> String {
     let cull_field = if cfg.primitive_cull {
         "@builtin(cull_primitive) cull: bool,"
     } else {
         ""
     };
     template
+        .replace("$MESH_BINDING_BASE+2", &(binding_base + 2).to_string())
+        .replace("$MESH_BINDING_BASE+1", &(binding_base + 1).to_string())
+        .replace("$MESH_BINDING_BASE", &binding_base.to_string())
         .replace("$SLICE_QUADS", &format!("{}u", cfg.slice_quads))
         .replace("$MESH_WG_SIZE", &cfg.workgroup_size.to_string())
         .replace("$MAX_VERTICES", &cfg.max_vertices().to_string())
@@ -107,6 +126,64 @@ pub(in crate::gfx) fn expand_mesh_wgsl(template: &str, cfg: MeshShaderConfig) ->
                 ""
             },
         )
+}
+
+/// Pure frame-level inputs for [`mesh_frame_allowed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gfx) struct MeshGateInputs {
+    pub has_mesh_terrain: bool,
+    pub mesh_oom_backing_off: bool,
+    pub has_flat: bool,
+    pub visbuf_pages_fit: bool,
+    pub gpu_frame: bool,
+    pub world_warp: bool,
+    pub msaa_on: bool,
+    pub title: bool,
+    pub pack_terrain: bool,
+    pub terrain_looks: bool,
+    pub has_external: bool,
+    pub external_caps: Option<crate::gfx::external::Capabilities>,
+    pub has_mirror_plane: bool,
+    pub has_shadow_view: bool,
+    pub has_lods: bool,
+    pub cull_non_hiz_active: bool,
+    pub counters_frame: bool,
+}
+
+/// Decides whether the current world frame may draw solid terrain through the direct mesh
+/// shader pipeline.
+pub(in crate::gfx) fn mesh_frame_allowed(inputs: &MeshGateInputs) -> bool {
+    let external_ok = !inputs.has_external
+        || inputs.external_caps.is_some_and(|caps| {
+            (!caps.material || caps.mesh_terrain) && !caps.displacement && !caps.looks
+        });
+    inputs.has_mesh_terrain
+        && !inputs.mesh_oom_backing_off
+        && inputs.has_flat
+        && inputs.visbuf_pages_fit
+        && !inputs.gpu_frame
+        // Meshlet culling tests flat boxes and faces, as GPU culling does.
+        && !inputs.world_warp
+        && !inputs.msaa_on
+        && !inputs.title
+        && !inputs.pack_terrain
+        && !inputs.terrain_looks
+        && external_ok
+        // Non-flat water mirror draws `self.draws[..solid_draws]`, which mesh frames leave empty.
+        && !inputs.has_mirror_plane
+        && !inputs.has_shadow_view
+        // Far-terrain LOD draws on mesh frames use vanilla `solid_opaque`/`solid_cutout`
+        // (single color target, no pack `surface` MRT), so keep `has_lods` gating off
+        // `mesh_frame` when a v0.2 `[material]` pack is active while allowing LODs on
+        // vanilla and post/sky/tonemap-only mesh frames (#22229).
+        && !(inputs.has_lods
+            && inputs.has_external
+            && inputs.external_caps.is_some_and(|caps| caps.material))
+        // Honor explicit non-Hi-Z occlusion A/B modes (`HORIZON_GPU_CULL=shader|early`)
+        // by routing them through the legacy terrain path rather than skipping occlusion,
+        // while still allowing single-pass Mesh on automatic raster fallback.
+        && !inputs.cull_non_hiz_active
+        && !inputs.counters_frame
 }
 
 /// Whether `device` was opened with mesh shaders.
@@ -157,44 +234,83 @@ impl MeshDrawParams {
     }
 }
 
-/// Who turns mesh shaders on (`HORIZON_MESH_SHADER`).
+/// Who turns mesh shaders on (`HORIZON_MESH_SHADER` or `Graphics::terrain_pipeline`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gfx) enum Switch {
-    /// `1`: force on when offered by the adapter.
+    /// `1` / `mesh`: force on when offered by the adapter.
     On,
-    /// Unset or any other value: off (main's path).
+    /// `auto`: benchmark Mesh Shaders vs MDI on the adapter and keep the faster backend.
+    Auto,
+    /// `0` / `mdi` / unset (with `Mdi` or `Flat` setting): off (MDI/Flat path).
     Off,
 }
 
-/// Resolves the switch from an optional environment variable string.
-pub(in crate::gfx) fn resolve(var: Option<&std::ffi::OsStr>) -> Switch {
+/// Resolves the switch from an optional `HORIZON_MESH_SHADER` value and player setting.
+pub(in crate::gfx) fn resolve_with(
+    var: Option<&std::ffi::OsStr>,
+    setting: crate::graphics::TerrainPipelineMode,
+) -> Switch {
     match var {
-        Some(v) if v == "1" => Switch::On,
-        _ => Switch::Off,
+        Some(raw) => match raw.to_str().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("mesh") => Switch::On,
+            Some(v) if v.eq_ignore_ascii_case("auto") => Switch::Auto,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("mdi") => Switch::Off,
+            _ => Switch::Off,
+        },
+        None => match setting {
+            crate::graphics::TerrainPipelineMode::Mesh => Switch::On,
+            crate::graphics::TerrainPipelineMode::Auto => Switch::Auto,
+            crate::graphics::TerrainPipelineMode::Mdi
+            | crate::graphics::TerrainPipelineMode::Flat => Switch::Off,
+        },
     }
 }
 
-/// Reads the current process's switch for mesh shaders.
-pub(in crate::gfx) fn switch() -> Switch {
-    resolve(std::env::var_os(ENV_VAR).as_deref())
+/// Resolves the switch from an optional `HORIZON_MESH_SHADER` value alone (setting = `Mdi`).
+#[allow(dead_code)]
+pub(in crate::gfx) fn resolve(var: Option<&std::ffi::OsStr>) -> Switch {
+    resolve_with(var, crate::graphics::TerrainPipelineMode::Mdi)
 }
 
-/// Features to request from `adapter` when wanted and offered.
-pub(super) fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let wanted = switch() == Switch::On;
+/// Reads the current process's switch for mesh shaders with the player's `setting`.
+pub(in crate::gfx) fn switch_with(setting: crate::graphics::TerrainPipelineMode) -> Switch {
+    resolve_with(std::env::var_os(ENV_VAR).as_deref(), setting)
+}
+
+/// Computes the adapter offer status for hardware mesh shaders (`MeshPipelineOffer`).
+pub(super) fn adapter_offer(adapter: &wgpu::Adapter) -> crate::graphics::MeshPipelineOffer {
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        crate::graphics::MeshPipelineOffer::Software
+    } else if adapter.features().contains(MESH_SHADER) {
+        crate::graphics::MeshPipelineOffer::Offered
+    } else {
+        crate::graphics::MeshPipelineOffer::Unsupported
+    }
+}
+
+/// Features to request from `adapter` when wanted (`On` or `Auto`) and offered, while updating
+/// the Graphics Settings `MeshPipelineOffer` availability state.
+pub(super) fn features_for(
+    adapter: &wgpu::Adapter,
+    setting: crate::graphics::TerrainPipelineMode,
+) -> wgpu::Features {
+    let offer = adapter_offer(adapter);
+    crate::graphics::offer_mesh_pipeline(offer);
+    let mode = switch_with(setting);
+    let wanted = mode != Switch::Off && offer == crate::graphics::MeshPipelineOffer::Offered;
     let picked = pick(wanted, adapter.features());
-    if wanted {
+    if mode != Switch::Off {
         let info = adapter.get_info();
         if picked.is_empty() {
             log::warn!(
-                "Horizon renderer: mesh shaders asked for ({ENV_VAR}=1), but {} on {:?} has no \
-                 EXPERIMENTAL_MESH_SHADER support; it stays off",
+                "Horizon renderer: mesh shaders requested ({mode:?}), but {} on {:?} cannot use \
+                 EXPERIMENTAL_MESH_SHADER ({offer:?}); staying on MDI",
                 info.name,
                 info.backend
             );
         } else {
             log::info!(
-                "Horizon renderer: hardware mesh shaders on ({} on {:?})",
+                "Horizon renderer: hardware mesh shaders enabled ({mode:?}, {} on {:?})",
                 info.name,
                 info.backend
             );
@@ -376,6 +492,8 @@ fn cull_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            storage(7, false), // cutout_offsets
+            storage(8, false), // cutout_block_sums
         ],
     })
 }
@@ -732,6 +850,8 @@ struct PageGpu {
     seen_bits: wgpu::Buffer,
     seen_words: usize,
     seen_needs_reset: bool,
+    cutout_offsets: wgpu::Buffer,
+    cutout_block_sums: wgpu::Buffer,
     cull_uniform: wgpu::Buffer,
     draw_uniform: wgpu::Buffer,
     state: wgpu::Buffer,
@@ -766,6 +886,8 @@ pub(in crate::gfx) struct MeshSectionStore {
     finalize_bind_group_layout: wgpu::BindGroupLayout,
     cull_phase1_pipeline: wgpu::ComputePipeline,
     finalize_pipeline: wgpu::ComputePipeline,
+    scan_cutout_blocks_pipeline: wgpu::ComputePipeline,
+    scan_cutout_block_sums_pipeline: wgpu::ComputePipeline,
     scatter_pipeline: wgpu::ComputePipeline,
     reset_phase2_pipeline: wgpu::ComputePipeline,
     hiz_test_pipeline: Option<wgpu::ComputePipeline>,
@@ -935,6 +1057,25 @@ impl MeshSectionStore {
                 mapped_at_creation: false,
             })
         });
+        let (cutout_offsets, cutout_block_sums) = if needs_resident {
+            let block_words = res_cap.div_ceil(256).max(1);
+            (
+                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Terrain meshlet cutout offsets"),
+                    size: (res_cap * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })),
+                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Terrain meshlet cutout block sums"),
+                    size: (block_words * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })),
+            )
+        } else {
+            (None, None)
+        };
         let (active_slices, temp_slices) = if needs_slices {
             let bytes = (slice_cap * 16) as u64;
             (
@@ -962,6 +1103,8 @@ impl MeshSectionStore {
                 let resident_storage = resident_storage.expect("new page resident storage");
                 let occl_candidates = occl_candidates.expect("new page occl candidates");
                 let seen_bits = seen_bits.expect("new page seen bits");
+                let cutout_offsets = cutout_offsets.expect("new page cutout offsets");
+                let cutout_block_sums = cutout_block_sums.expect("new page cutout block sums");
                 let active_slices = active_slices.expect("new page active slices");
                 let temp_slices = temp_slices.expect("new page temp slices");
                 let cull_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1017,6 +1160,8 @@ impl MeshSectionStore {
                     &occl_candidates,
                     &seen_bits,
                     &cull_uniform,
+                    &cutout_offsets,
+                    &cutout_block_sums,
                 );
                 let finalize_bind_group =
                     create_finalize_bind_group(device, &self.finalize_bind_group_layout, &indirect);
@@ -1032,6 +1177,8 @@ impl MeshSectionStore {
                     seen_bits,
                     seen_words,
                     seen_needs_reset: true,
+                    cutout_offsets,
+                    cutout_block_sums,
                     cull_uniform,
                     draw_uniform,
                     state,
@@ -1066,6 +1213,11 @@ impl MeshSectionStore {
                     pg.seen_words = seen_words;
                     pg.seen_needs_reset = true;
                 }
+                if let Some(buf) = cutout_offsets {
+                    pg.cutout_offsets = buf;
+                    pg.cutout_block_sums =
+                        cutout_block_sums.expect("cutout block sums allocated with offsets");
+                }
                 if let Some(buf) = active_slices {
                     pg.active_slices = buf;
                     pg.temp_slices = temp_slices.expect("temp slices allocated with active");
@@ -1088,6 +1240,8 @@ impl MeshSectionStore {
                     &pg.occl_candidates,
                     &pg.seen_bits,
                     &pg.cull_uniform,
+                    &pg.cutout_offsets,
+                    &pg.cutout_block_sums,
                 );
                 pg.finalize_bind_group = create_finalize_bind_group(
                     device,
@@ -1205,6 +1359,10 @@ impl MeshSectionStore {
 
             let zero_state = [0u32; INDIRECT_STATE_WORDS];
             uploads.buffer(encoder, &pg.state, 0, bytemuck::cast_slice(&zero_state));
+            let cutout_bytes = u64::from(res_count) * std::mem::size_of::<u32>() as u64;
+            if cutout_bytes > 0 {
+                encoder.clear_buffer(&pg.cutout_offsets, 0, Some(cutout_bytes));
+            }
 
             let page_bits = (page & 0x3f) << 8;
             let cull_params = MeshCullParams {
@@ -1265,6 +1423,19 @@ impl MeshSectionStore {
                 cpass.set_bind_group(1, &pg.finalize_bind_group, &[]);
                 cpass.dispatch_workgroups(1, 1, 1);
             }
+            cpass.set_pipeline(&self.scan_cutout_blocks_pipeline);
+            for &(page, _) in &self.scratch_dispatches {
+                let pg = &self.gpu_pages[&page];
+                cpass.set_bind_group(0, &pg.cull_bind_group, &[]);
+                cpass
+                    .dispatch_workgroups_indirect(&pg.indirect, CUTOUT_SCAN_BLOCKS_INDIRECT_OFFSET);
+            }
+            cpass.set_pipeline(&self.scan_cutout_block_sums_pipeline);
+            for &(page, _) in &self.scratch_dispatches {
+                let pg = &self.gpu_pages[&page];
+                cpass.set_bind_group(0, &pg.cull_bind_group, &[]);
+                cpass.dispatch_workgroups_indirect(&pg.indirect, CUTOUT_SCAN_SUMS_INDIRECT_OFFSET);
+            }
             cpass.set_pipeline(&self.scatter_pipeline);
             for &(page, _) in &self.scratch_dispatches {
                 let pg = &self.gpu_pages[&page];
@@ -1290,6 +1461,13 @@ impl MeshSectionStore {
         };
         if self.active_pages.is_empty() {
             return;
+        }
+        for &page in &self.active_pages {
+            let pg = &self.gpu_pages[&page];
+            let cutout_bytes = u64::from(pg.resident_count) * std::mem::size_of::<u32>() as u64;
+            if cutout_bytes > 0 {
+                encoder.clear_buffer(&pg.cutout_offsets, 0, Some(cutout_bytes));
+            }
         }
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Mesh Hi-Z phase 2"),
@@ -1318,6 +1496,18 @@ impl MeshSectionStore {
             cpass.set_bind_group(0, &pg.cull_bind_group, &[]);
             cpass.set_bind_group(1, &pg.finalize_bind_group, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
+        }
+        cpass.set_pipeline(&self.scan_cutout_blocks_pipeline);
+        for &page in &self.active_pages {
+            let pg = &self.gpu_pages[&page];
+            cpass.set_bind_group(0, &pg.cull_bind_group, &[]);
+            cpass.dispatch_workgroups_indirect(&pg.indirect, CUTOUT_SCAN_BLOCKS_INDIRECT_OFFSET);
+        }
+        cpass.set_pipeline(&self.scan_cutout_block_sums_pipeline);
+        for &page in &self.active_pages {
+            let pg = &self.gpu_pages[&page];
+            cpass.set_bind_group(0, &pg.cull_bind_group, &[]);
+            cpass.dispatch_workgroups_indirect(&pg.indirect, CUTOUT_SCAN_SUMS_INDIRECT_OFFSET);
         }
         cpass.set_pipeline(&self.scatter_pipeline);
         for &page in &self.active_pages {
@@ -1401,6 +1591,8 @@ fn create_cull_bind_group(
     occl_candidates: &wgpu::Buffer,
     seen_bits: &wgpu::Buffer,
     cull_uniform: &wgpu::Buffer,
+    cutout_offsets: &wgpu::Buffer,
+    cutout_block_sums: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Terrain meshlet GPU cull"),
@@ -1438,6 +1630,14 @@ fn create_cull_bind_group(
                     size: std::num::NonZeroU64::new(std::mem::size_of::<MeshCullParams>() as u64),
                 }),
             },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: cutout_offsets.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: cutout_block_sums.as_entire_binding(),
+            },
         ],
     })
 }
@@ -1463,10 +1663,15 @@ pub(in crate::gfx) fn new_store(
     hiz_read_layout: Option<&wgpu::BindGroupLayout>,
     config: MeshShaderConfig,
 ) -> Option<MeshSectionStore> {
-    if !on(device) || !super::mesh_autotune::config_fits_limits(config, &device.limits()) {
+    let limits = device.limits();
+    if !on(device)
+        || !super::mesh_autotune::config_fits_limits(config, &limits)
+        || limits.max_storage_buffers_per_shader_stage < CULL_MIN_STORAGE_BUFFERS
+        || limits.max_compute_workgroup_size_x < 256
+        || limits.max_compute_invocations_per_workgroup < 256
+    {
         return None;
     }
-    let limits = device.limits();
     let align = limits.min_uniform_buffer_offset_alignment.max(1);
     let draw_uniform_stride =
         (std::mem::size_of::<MeshDrawParams>() as u32).next_multiple_of(align);
@@ -1516,6 +1721,16 @@ pub(in crate::gfx) fn new_store(
         &finalize_pipe_layout,
         "cs_finalize_meshlets",
     );
+    let scan_cutout_blocks_pipeline = make_compute(
+        "Terrain meshlet cutout scan blocks",
+        &state_only_pipe_layout,
+        "cs_scan_cutout_blocks",
+    );
+    let scan_cutout_block_sums_pipeline = make_compute(
+        "Terrain meshlet cutout scan block sums",
+        &state_only_pipe_layout,
+        "cs_scan_cutout_block_sums",
+    );
     let scatter_pipeline = make_compute(
         "Terrain meshlet scatter",
         &state_only_pipe_layout,
@@ -1526,21 +1741,23 @@ pub(in crate::gfx) fn new_store(
         &state_only_pipe_layout,
         "cs_reset_phase2",
     );
-    let hiz_test_pipeline = hiz_read_layout.map(|hiz_layout| {
-        let hiz_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Terrain meshlet Hi-Z test layout"),
-            bind_group_layouts: &[Some(&cull_layout), Some(&g1_layout), Some(hiz_layout)],
-            ..Default::default()
+    let hiz_test_pipeline = hiz_read_layout
+        .filter(|_| config.use_hiz)
+        .map(|hiz_layout| {
+            let hiz_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Terrain meshlet Hi-Z test layout"),
+                bind_group_layouts: &[Some(&cull_layout), Some(&g1_layout), Some(hiz_layout)],
+                ..Default::default()
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Terrain meshlet Hi-Z test"),
+                layout: Some(&hiz_pipe_layout),
+                module: &cull_module,
+                entry_point: Some("cs_hiz_test_meshlets"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Terrain meshlet Hi-Z test"),
-            layout: Some(&hiz_pipe_layout),
-            module: &cull_module,
-            entry_point: Some("cs_hiz_test_meshlets"),
-            compilation_options: Default::default(),
-            cache: None,
-        })
-    });
 
     Some(MeshSectionStore {
         config,
@@ -1555,6 +1772,8 @@ pub(in crate::gfx) fn new_store(
         finalize_bind_group_layout: finalize_layout,
         cull_phase1_pipeline,
         finalize_pipeline,
+        scan_cutout_blocks_pipeline,
+        scan_cutout_block_sums_pipeline,
         scatter_pipeline,
         reset_phase2_pipeline,
         hiz_test_pipeline,
@@ -1601,14 +1820,57 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
     constants: &[(&str, f64)],
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
+    create_mesh_terrain_pipeline_with(
+        device,
+        Some("Terrain direct mesh pipeline"),
+        layout,
+        module,
+        "ms_terrain",
+        fragment_entry,
+        &[Some(wgpu::ColorTargetState {
+            format: color_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })],
+        depth_format,
+        wgpu::CompareFunction::GreaterEqual,
+        true,
+        Default::default(),
+        constants,
+        cache,
+    )
+}
+
+/// Builds a direct mesh-only (`task: None`) pipeline with caller-specified color targets,
+/// depth compare/write state, and multisample state (shared by vanilla terrain, visbuffer,
+/// and future MRT / MSAA / v0.2 material pipelines).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gfx) fn create_mesh_terrain_pipeline_with(
+    device: &wgpu::Device,
+    label: Option<&str>,
+    layout: Option<&wgpu::PipelineLayout>,
+    module: &wgpu::ShaderModule,
+    mesh_entry: &str,
+    fragment_entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+    depth_format: Option<wgpu::TextureFormat>,
+    depth_compare: wgpu::CompareFunction,
+    depth_write_enabled: bool,
+    multisample: wgpu::MultisampleState,
+    constants: &[(&str, f64)],
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
-        label: Some("Terrain direct mesh pipeline"),
+        label,
         layout,
         task: None,
         mesh: wgpu::MeshState {
             module,
-            entry_point: Some("ms_terrain"),
-            compilation_options: Default::default(),
+            entry_point: Some(mesh_entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1617,12 +1879,12 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
         },
         depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
             format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            depth_write_enabled: Some(depth_write_enabled),
+            depth_compare: Some(depth_compare),
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: Default::default(),
+        multisample,
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(fragment_entry),
@@ -1630,11 +1892,7 @@ pub(in crate::gfx) fn create_mesh_terrain_pipeline_cached(
                 constants,
                 ..Default::default()
             },
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets,
         }),
         multiview: None,
         cache,
@@ -1649,44 +1907,25 @@ fn create_vis_mesh_pipeline(
     fragment_entry: &str,
     constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
-    device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
-        label: Some("Terrain visbuffer direct mesh pipeline"),
+    create_mesh_terrain_pipeline_with(
+        device,
+        Some("Terrain visbuffer direct mesh pipeline"),
         layout,
-        task: None,
-        mesh: wgpu::MeshState {
-            module,
-            entry_point: Some(mesh_entry),
-            compilation_options: Default::default(),
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment_entry),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants,
-                ..Default::default()
-            },
-            targets: &[Some(wgpu::ColorTargetState {
-                format: crate::gfx::visbuffer::IDS,
-                blend: None,
-                write_mask: wgpu::ColorWrites::RED,
-            })],
-        }),
-        multiview: None,
-        cache: None,
-    })
+        module,
+        mesh_entry,
+        fragment_entry,
+        &[Some(wgpu::ColorTargetState {
+            format: crate::gfx::visbuffer::IDS,
+            blend: None,
+            write_mask: wgpu::ColorWrites::RED,
+        })],
+        Some(wgpu::TextureFormat::Depth32Float),
+        wgpu::CompareFunction::GreaterEqual,
+        true,
+        Default::default(),
+        constants,
+        None,
+    )
 }
 
 /// Renderer-owned hardware direct mesh-shader terrain store and pipelines.
@@ -1703,6 +1942,9 @@ pub(in crate::gfx) struct MeshTerrain {
 impl MeshTerrain {
     /// Initializes the mesh section store using the Triton-style device/cache-aware autotuner
     /// (loading from `<game_home>/cache/mesh-shader-tune.json` or calibrating on cache miss).
+    /// Also returns the measured [`TerrainBackend`] recommendation so `Renderer::new` can apply
+    /// `Auto (Flat)` / `Auto (MDI)` on the default path even when mesh shaders are not chosen
+    /// or not offered by the adapter.
     #[allow(clippy::too_many_arguments)]
     pub fn new_autotuned(
         device: &wgpu::Device,
@@ -1710,27 +1952,55 @@ impl MeshTerrain {
         info: &wgpu::AdapterInfo,
         group0: &wgpu::BindGroupLayout,
         group1: &wgpu::BindGroupLayout,
-        hiz_read_layout: Option<&wgpu::BindGroupLayout>,
+        mdi_pipeline: Option<&wgpu::RenderPipeline>,
+        flat_pipeline: Option<&wgpu::RenderPipeline>,
+        multi_draw: bool,
+        mut cull: Option<&mut crate::gfx::cull::Cull>,
         color_cfg: (wgpu::TextureFormat, bool),
         sprite_constants: &[(&str, f64)],
         has_hdr: bool,
-    ) -> Option<Self> {
-        if !on(device) {
-            return None;
+        mode: Switch,
+    ) -> (Option<Self>, Option<super::mesh_autotune::TerrainBackend>) {
+        if mode == Switch::Off {
+            return (None, None);
         }
         let cache_path = super::mesh_autotune::default_cache_path();
-        let outcome = super::mesh_autotune::resolve_mesh_tune(
+        let Some(outcome) = super::mesh_autotune::resolve_mesh_tune(
             device,
             queue,
             info,
             group0,
             group1,
+            mdi_pipeline,
+            flat_pipeline,
+            multi_draw,
+            cull.as_deref_mut(),
             color_cfg,
             sprite_constants,
             &cache_path,
             super::mesh_autotune::TuneDirective::from_env(),
-        )?;
-        Self::new_with_config(
+        ) else {
+            return (None, None);
+        };
+        if !on(device) {
+            return (None, Some(outcome.recommended_backend));
+        }
+        if mode == Switch::Auto
+            && outcome.recommended_backend != super::mesh_autotune::TerrainBackend::Mesh
+        {
+            log::info!(
+                "Horizon terrain autotune: Auto selected {} for {} ({:?}; mdi={:?}ns, flat={:?}ns); \
+                 keeping non-mesh terrain pipeline",
+                outcome.recommended_backend.as_str(),
+                info.name,
+                info.backend,
+                outcome.mdi_baseline_ns,
+                outcome.flat_baseline_ns,
+            );
+            return (None, Some(outcome.recommended_backend));
+        }
+        let hiz_read_layout = cull.as_deref().and_then(|c| c.hiz_read_layout());
+        let terrain = Self::new_with_config(
             device,
             group0,
             group1,
@@ -1739,7 +2009,8 @@ impl MeshTerrain {
             sprite_constants,
             has_hdr,
             outcome.config,
-        )
+        );
+        (terrain, Some(outcome.recommended_backend))
     }
 
     /// Initializes the mesh section store and builds direct mesh-only pipelines (`task: None`)
@@ -1894,6 +2165,8 @@ impl MeshTerrain {
                     &pg.occl_candidates,
                     &pg.seen_bits,
                     &pg.cull_uniform,
+                    &pg.cutout_offsets,
+                    &pg.cutout_block_sums,
                 );
                 pg.finalize_bind_group = create_finalize_bind_group(
                     device,
@@ -1982,6 +2255,35 @@ impl MeshTerrain {
         self.store.active_pages()
     }
 
+    pub fn mesh_shape(&self, device: &wgpu::Device) -> crate::gfx::native_material::MeshShape {
+        // Conservative cap at the EXT_mesh_shader guaranteed minimum (32 KiB) so 32-quad slices
+        // don't exceed hardware maxMeshOutputMemorySize on devices whose compute shared memory is
+        // larger than their mesh output memory.
+        const MIN_EXT_MESH_OUTPUT_MEMORY_BYTES: u32 = 32 * 1024;
+        crate::gfx::native_material::MeshShape {
+            config: self.store.config(),
+            max_mesh_output_memory_size: device
+                .limits()
+                .max_compute_workgroup_storage_size
+                .min(MIN_EXT_MESH_OUTPUT_MEMORY_BYTES),
+            page_bind_group_layout: self.store.bind_group_layout().clone(),
+        }
+    }
+
+    pub fn draw_pack_solid<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        flat: &'a crate::gfx::flat::Flat,
+        layers: crate::gfx::external::MeshLayers<'a>,
+    ) {
+        if layers.uses_prepass
+            && let Some(depth) = layers.depth
+        {
+            self.draw_passes(pass, |p| flat.page_group(p), depth, depth);
+        }
+        self.draw_passes(pass, |p| flat.page_group(p), layers.solid, layers.solid);
+    }
+
     pub fn draw_solid<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -2056,12 +2358,29 @@ mod tests {
 
     #[test]
     fn mesh_shader_switch_resolution() {
+        use crate::graphics::TerrainPipelineMode;
         let os = |v: &str| Some(std::ffi::OsString::from(v));
         assert_eq!(resolve(None), Switch::Off);
         assert_eq!(resolve(os("1").as_deref()), Switch::On);
+        assert_eq!(resolve(os("mesh").as_deref()), Switch::On);
+        assert_eq!(resolve(os("auto").as_deref()), Switch::Auto);
         assert_eq!(resolve(os("0").as_deref()), Switch::Off);
+        assert_eq!(resolve(os("mdi").as_deref()), Switch::Off);
         assert_eq!(resolve(os("true").as_deref()), Switch::Off);
         assert_eq!(resolve(os("").as_deref()), Switch::Off);
+
+        // Player setting applies when env var is unset; env var overrides setting.
+        assert_eq!(resolve_with(None, TerrainPipelineMode::Mdi), Switch::Off);
+        assert_eq!(resolve_with(None, TerrainPipelineMode::Auto), Switch::Auto);
+        assert_eq!(resolve_with(None, TerrainPipelineMode::Mesh), Switch::On);
+        assert_eq!(
+            resolve_with(os("0").as_deref(), TerrainPipelineMode::Mesh),
+            Switch::Off
+        );
+        assert_eq!(
+            resolve_with(os("1").as_deref(), TerrainPipelineMode::Mdi),
+            Switch::On
+        );
     }
 
     #[test]
@@ -2072,6 +2391,263 @@ mod tests {
         assert!(pick(true, all - MESH_SHADER).is_empty());
         assert!(!experimental(wgpu::Features::empty()).is_enabled());
         assert!(experimental(MESH_SHADER).is_enabled());
+    }
+
+    #[test]
+    fn expand_mesh_wgsl_is_byte_for_byte_identical_for_all_tunable_configs() {
+        let template = include_str!("../terrain_mesh.wgsl");
+        let legacy_template = template
+            .replace("@binding($MESH_BINDING_BASE+2)", "@binding(2)")
+            .replace("@binding($MESH_BINDING_BASE+1)", "@binding(1)")
+            .replace("@binding($MESH_BINDING_BASE)", "@binding(0)");
+        assert!(
+            !legacy_template.contains("$MESH_BINDING_BASE"),
+            "legacy reference template must have all binding tokens resolved"
+        );
+
+        let legacy_expand = |src: &str, cfg: MeshShaderConfig| -> String {
+            let cull_field = if cfg.primitive_cull {
+                "@builtin(cull_primitive) cull: bool,"
+            } else {
+                ""
+            };
+            src.replace("$SLICE_QUADS", &format!("{}u", cfg.slice_quads))
+                .replace("$MESH_WG_SIZE", &cfg.workgroup_size.to_string())
+                .replace("$MAX_VERTICES", &cfg.max_vertices().to_string())
+                .replace("$MAX_PRIMITIVES", &cfg.max_primitives().to_string())
+                .replace("$PRIMITIVE_CULL_FIELD", cull_field)
+                .replace(
+                    "$TERRAIN_PRIMITIVE_CULL_ASSIGN",
+                    if cfg.primitive_cull {
+                        TERRAIN_CULL_ASSIGN
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "$VIS_OPAQUE_PRIMITIVE_CULL_ASSIGN",
+                    if cfg.primitive_cull {
+                        VIS_OPAQUE_CULL_ASSIGN
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "$VIS_CUTOUT_PRIMITIVE_CULL_ASSIGN",
+                    if cfg.primitive_cull {
+                        VIS_CUTOUT_CULL_ASSIGN
+                    } else {
+                        ""
+                    },
+                )
+        };
+
+        let mut tested = 0usize;
+        for sq in [8u32, 16, 32] {
+            for wg in [16u32, 32, 64] {
+                for cull in [false, true] {
+                    let cfg = MeshShaderConfig::with_params(sq, wg, cull);
+                    if !cfg.is_valid() {
+                        continue;
+                    }
+                    tested += 1;
+                    let actual = expand_mesh_wgsl(template, cfg);
+                    let expected = legacy_expand(&legacy_template, cfg);
+                    assert_eq!(
+                        actual.as_bytes(),
+                        expected.as_bytes(),
+                        "expand_mesh_wgsl drifted for {}",
+                        cfg.tag()
+                    );
+                    assert!(
+                        !actual.contains('$'),
+                        "unexpanded token left in {} output",
+                        cfg.tag()
+                    );
+                    assert!(
+                        actual.contains("@group(2) @binding(0) var<storage, read> active_slices")
+                    );
+                    assert!(actual.contains("@group(2) @binding(1) var<uniform> mesh_draw"));
+                    assert!(actual.contains("@group(2) @binding(2) var<storage, read> draw_meta"));
+                }
+            }
+        }
+        assert_eq!(tested, 10, "expected all 10 valid tunable configs");
+
+        // Non-zero binding base shifts all three @group(2) bindings and still validates.
+        let shifted = "enable wgpu_mesh_shader;\n".to_owned()
+            + &crate::gfx::terrain_shader()
+            + &expand_mesh_wgsl_with_binding_base(template, MeshShaderConfig::default(), 3);
+        assert!(shifted.contains("@group(2) @binding(3) var<storage, read> active_slices"));
+        assert!(shifted.contains("@group(2) @binding(4) var<uniform> mesh_draw"));
+        assert!(shifted.contains("@group(2) @binding(5) var<storage, read> draw_meta"));
+        validate_wgsl("terrain_mesh_shifted_bindings", &shifted);
+    }
+
+    #[test]
+    fn mesh_frame_allowed_truth_table() {
+        use crate::gfx::external::Capabilities;
+
+        let base = MeshGateInputs {
+            has_mesh_terrain: true,
+            mesh_oom_backing_off: false,
+            has_flat: true,
+            visbuf_pages_fit: true,
+            gpu_frame: false,
+            world_warp: false,
+            msaa_on: false,
+            title: false,
+            pack_terrain: false,
+            terrain_looks: false,
+            has_external: false,
+            external_caps: None,
+            has_mirror_plane: false,
+            has_shadow_view: false,
+            has_lods: false,
+            cull_non_hiz_active: false,
+            counters_frame: false,
+        };
+        assert!(mesh_frame_allowed(&base));
+
+        // Post/sky/tonemap-only Horizon v0.2 pack (e.g. golden_hour) is allowed.
+        let post_sky_tonemap_pack = MeshGateInputs {
+            has_external: true,
+            external_caps: Some(Capabilities {
+                replaces_sky: true,
+                tone_curve: true,
+                ..Default::default()
+            }),
+            ..base
+        };
+        assert!(
+            mesh_frame_allowed(&post_sky_tonemap_pack),
+            "post/sky/tonemap-only v0.2 pack must be allowed on mesh path"
+        );
+
+        // v0.2 [material] pack that built valid mesh terrain pipelines is allowed.
+        let material_mesh_pack = MeshGateInputs {
+            has_external: true,
+            external_caps: Some(Capabilities {
+                material: true,
+                mesh_terrain: true,
+                ..Default::default()
+            }),
+            ..base
+        };
+        assert!(
+            mesh_frame_allowed(&material_mesh_pack),
+            "v0.2 [material] pack with mesh_terrain=true must be allowed on mesh path"
+        );
+
+        let blocked_cases: &[(&str, fn(&mut MeshGateInputs))] = &[
+            ("no mesh_terrain", |g| g.has_mesh_terrain = false),
+            ("oom backoff", |g| g.mesh_oom_backing_off = true),
+            ("no flat", |g| g.has_flat = false),
+            ("visbuf pages overflow", |g| g.visbuf_pages_fit = false),
+            ("gpu_frame active", |g| g.gpu_frame = true),
+            ("world_warp active", |g| g.world_warp = true),
+            ("msaa_on", |g| g.msaa_on = true),
+            ("title frame", |g| g.title = true),
+            ("pack_terrain", |g| g.pack_terrain = true),
+            ("terrain_looks", |g| g.terrain_looks = true),
+            ("external pipeline without capabilities", |g| {
+                g.has_external = true;
+                g.external_caps = None;
+            }),
+            ("v0.2 [material] pack without mesh_terrain", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    material: true,
+                    mesh_terrain: false,
+                    ..Default::default()
+                });
+            }),
+            (
+                "v0.2 [material] pack with mesh_terrain + displacement",
+                |g| {
+                    g.has_external = true;
+                    g.external_caps = Some(Capabilities {
+                        material: true,
+                        mesh_terrain: true,
+                        displacement: true,
+                        ..Default::default()
+                    });
+                },
+            ),
+            ("v0.2 [material] pack with mesh_terrain + looks", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    material: true,
+                    mesh_terrain: true,
+                    looks: true,
+                    ..Default::default()
+                });
+            }),
+            (
+                "v0.2 [material] pack with mesh_terrain + water mirror",
+                |g| {
+                    g.has_external = true;
+                    g.external_caps = Some(Capabilities {
+                        material: true,
+                        mesh_terrain: true,
+                        reflection: true,
+                        ..Default::default()
+                    });
+                    g.has_mirror_plane = true;
+                },
+            ),
+            ("v0.2 [displacement] pack", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    displacement: true,
+                    ..Default::default()
+                });
+            }),
+            ("v0.2 looks pack", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    looks: true,
+                    ..Default::default()
+                });
+            }),
+            ("water mirror / reflection plane", |g| {
+                g.has_mirror_plane = true;
+            }),
+            ("post/sky pack with active water mirror", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    reflection: true,
+                    replaces_sky: true,
+                    tone_curve: true,
+                    ..Default::default()
+                });
+                g.has_mirror_plane = true;
+            }),
+            ("shadow_view", |g| g.has_shadow_view = true),
+            ("v0.2 material pack with lods present", |g| {
+                g.has_external = true;
+                g.external_caps = Some(Capabilities {
+                    material: true,
+                    mesh_terrain: true,
+                    ..Default::default()
+                });
+                g.has_lods = true;
+            }),
+            ("non-Hi-Z cull override", |g| g.cull_non_hiz_active = true),
+            ("counters_frame", |g| g.counters_frame = true),
+        ];
+        for (label, mutate) in blocked_cases {
+            let mut inputs = base;
+            mutate(&mut inputs);
+            assert!(
+                !mesh_frame_allowed(&inputs),
+                "expected mesh_frame_allowed=false for {label}"
+            );
+        }
+        // Vanilla and post-only frames allow far-terrain LODs alongside hardware mesh shaders.
+        let mut vanilla_lods = base;
+        vanilla_lods.has_lods = true;
+        assert!(mesh_frame_allowed(&vanilla_lods));
     }
 
     #[test]
@@ -2110,6 +2686,8 @@ mod tests {
             for ep in [
                 "cs_cull_meshlets_phase1",
                 "cs_finalize_meshlets",
+                "cs_scan_cutout_blocks",
+                "cs_scan_cutout_block_sums",
                 "cs_scatter_slices",
                 "cs_reset_phase2",
                 "cs_hiz_test_meshlets",
@@ -2387,7 +2965,7 @@ mod tests {
 
         let g0_layout = group0_layout(&device);
         let g1_layout = group1_layout(&device);
-        let mut terrain = MeshTerrain::new(
+        let mut terrain = MeshTerrain::new_with_config(
             &device,
             &g0_layout,
             &g1_layout,
@@ -2395,6 +2973,7 @@ mod tests {
             (color_format, false),
             &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)],
             false,
+            MeshShaderConfig::default().with_hiz(true),
         )
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
@@ -4023,5 +4602,1198 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deterministic_cutout_intra_band_order_across_phase1_and_scrambled_phase2() {
+        use crate::mesher::packed::{PACKED_BASE, layout};
+        use crate::mesher::{
+            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
+        };
+
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = mesh_shader_adapter() else {
+            return;
+        };
+        let (device, queue) =
+            open_mesh_device(&adapter, "Deterministic cutout intra-band order test");
+        let color_format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth_format = wgpu::TextureFormat::Depth32Float;
+        let mut cull = crate::gfx::cull::Cull::new(
+            &device,
+            color_format,
+            crate::gfx::cull::DepthTest::Compute,
+        )
+        .expect("compute Hi-Z cull available on mesh shader adapter");
+        let hiz_layout = cull.hiz_read_layout().expect("Hi-Z read layout");
+
+        let g0_layout = group0_layout(&device);
+        let g1_layout = group1_layout(&device);
+        let mut terrain = MeshTerrain::new_with_config(
+            &device,
+            &g0_layout,
+            &g1_layout,
+            Some(hiz_layout),
+            (color_format, false),
+            &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)],
+            false,
+            MeshShaderConfig::new(MESH_SLICE_QUADS),
+        )
+        .expect("MeshTerrain initialized");
+        assert!(terrain.uses_hiz());
+
+        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
+        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
+        let view_proj = proj * view;
+        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
+        let planes = frustum.planes.map(|p| p.to_array());
+
+        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = view_proj.to_cols_array_2d();
+        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
+        globals.filtering = [0.0, 16.0, 0.0, 0.0];
+        globals.world_view = [1.0, 0.0, 0.0, 0.0];
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutout order test globals"),
+            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+
+        let make_white = |label: &str, layers: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for z in 0..layers {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &[255, 255, 255, 255],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(if layers > 1 {
+                    wgpu::TextureViewDimension::D2Array
+                } else {
+                    wgpu::TextureViewDimension::D2
+                }),
+                ..Default::default()
+            })
+        };
+        let sprite_view = make_white("sprites", 2);
+        let sprite_views: [wgpu::TextureView; 8] = std::array::from_fn(|_| sprite_view.clone());
+        let lightmap_view = make_white("lightmap", 1);
+        let emission_view = make_white("emission", 1);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let group0 = crate::gfx::terrain_group(
+            &device,
+            "Cutout order test group0",
+            &g0_layout,
+            &globals_buf,
+            &sprite_views,
+            &sampler,
+            &lightmap_view,
+            &sampler,
+            &emission_view,
+        );
+
+        // Build 4 coplanar full-screen cutout walls (256 quads = 4 meshlets each = 1,024 quads
+        // total, well over 64 quads) at identical world y = -8.0, plus 260 opaque spacer meshlets
+        // between layers 2 and 3 so resident_count > 256 (exercising both cs_scan_cutout_blocks
+        // and cs_scan_cutout_block_sums across multiple 256-resident blocks, and non-zero
+        // opaque_total in indirect_state[29]).
+        let make_wall = |layer: u16, color: u32, tint: u32| -> (Vec<[u32; 6]>, Vec<MeshletDesc>) {
+            let mut verts = Vec::with_capacity(256 * 4);
+            for gx in 0..16 {
+                for gz in 0..16 {
+                    let x = gx as f32;
+                    let z = gz as f32;
+                    let v = |dx, dz| TerrainVertex {
+                        pos: [x + dx, 2.0, z + dz],
+                        uv: [0, 0],
+                        layer,
+                        light: 0xF0F0,
+                        color,
+                    };
+                    verts.extend_from_slice(&[v(0.0, 0.0), v(0.0, 1.0), v(1.0, 1.0), v(1.0, 0.0)]);
+                }
+            }
+            let mut tints = vec![tint; 256];
+            let sides = crate::mesher::sort_tinted(&mut verts, &mut tints);
+            let packed = layout(&verts, &tints);
+            let meshlets = build_section_meshlets(&sides, &verts, &packed);
+            (packed, meshlets)
+        };
+
+        let (red_packed, red_meshlets) = make_wall(1, 0xFF00_00FF, 0xFF_0000);
+        let (green_packed, green_meshlets) = make_wall(1, 0xFF00_FF00, 0x00_FF00);
+        let (yellow_packed, yellow_meshlets) = make_wall(1, 0xFF00_FFFF, 0xFF_FF00);
+        let (blue_packed, blue_meshlets) = make_wall(1, 0xFFFF_0000, 0x00_00FF);
+        let (opaque_packed, _) = make_wall(OPAQUE_LAYER, 0xFF40_4040, 0x40_4040);
+
+        // 260 single-quad opaque meshlets referencing the opaque section at origin 2 (behind the
+        // cutout plane at y = -20) to push the final BLUE cutout layer past resident_idx = 256.
+        let opaque_spacers: Vec<MeshletDesc> = (0..260u32)
+            .map(|i| {
+                MeshletDesc::new(
+                    i % 64,
+                    1,
+                    3, // +Y facing
+                    0, // opaque
+                    2,
+                    [0, 2, 0, 16, 2, 16],
+                )
+            })
+            .collect();
+
+        let slot_red = 0u32;
+        let slot_green = 256u32;
+        let slot_yellow = 512u32;
+        let slot_opaque = 768u32;
+        let slot_blue = 1024u32;
+        let total_slots = (slot_blue as usize) + blue_packed.len().max(64);
+        let mut arena_words = vec![[0u32; 6]; total_slots];
+        for (slot, packed) in [
+            (slot_red, &red_packed),
+            (slot_green, &green_packed),
+            (slot_yellow, &yellow_packed),
+            (slot_opaque, &opaque_packed),
+            (slot_blue, &blue_packed),
+        ] {
+            arena_words[slot as usize..slot as usize + packed.len()].copy_from_slice(packed);
+        }
+        let arena_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutout order test arena"),
+            size: (arena_words.len() * 24) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&arena_buf, 0, bytemuck::cast_slice(&arena_words));
+
+        let mut block_slots = vec![1u32; total_slots.div_ceil(64).max(16)];
+        let op_blk_start = slot_opaque as usize / 64;
+        let op_blk_end = (slot_opaque as usize + opaque_packed.len()).div_ceil(64);
+        for slot in &mut block_slots[op_blk_start..op_blk_end] {
+            *slot = 2;
+        }
+        let origins: [[f32; 4]; 3] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [-8.0, -10.0, -8.0, 1.0 / UV_STEPS], // y = -8.0 coplanar cutout plane
+            [-8.0, -22.0, -8.0, 1.0 / UV_STEPS], // y = -20.0 behind cutout plane
+        ];
+        let block_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutout order test block_slots"),
+            size: (block_slots.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&block_slots_buf, 0, bytemuck::cast_slice(&block_slots));
+        let origins_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutout order test slot_origins"),
+            size: std::mem::size_of_val(&origins) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&origins_buf, 0, bytemuck::cast_slice(&origins));
+        let group1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Cutout order test group1"),
+            layout: &g1_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: block_slots_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: origins_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: crate::gfx::flat::ARENA_BINDING,
+                    resource: arena_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Insert in ascending solid_base order: RED (0..4), GREEN (4..8), YELLOW (8..12),
+        // 260 opaque spacers (12..272), BLUE (272..276, in block 1).
+        terrain
+            .store
+            .insert_section(0, PACKED_BASE + slot_red * 4, &red_meshlets);
+        terrain
+            .store
+            .insert_section(0, PACKED_BASE + slot_green * 4, &green_meshlets);
+        terrain
+            .store
+            .insert_section(0, PACKED_BASE + slot_yellow * 4, &yellow_meshlets);
+        terrain
+            .store
+            .insert_section(0, PACKED_BASE + slot_opaque * 4, &opaque_spacers);
+        terrain
+            .store
+            .insert_section(0, PACKED_BASE + slot_blue * 4, &blue_meshlets);
+
+        let expected_res_count = red_meshlets.len()
+            + green_meshlets.len()
+            + yellow_meshlets.len()
+            + opaque_spacers.len()
+            + blue_meshlets.len();
+        assert!(
+            expected_res_count > 256,
+            "test must span >1 scan block (got {expected_res_count})"
+        );
+        let expected_opaque_slices = opaque_spacers.len() as u32;
+        let expected_cutout_slices: u32 = [
+            &red_meshlets,
+            &green_meshlets,
+            &yellow_meshlets,
+            &blue_meshlets,
+        ]
+        .into_iter()
+        .flat_map(|ms| ms.iter())
+        .map(|m| u32::from(m.quad_count).div_ceil(MESH_SLICE_QUADS))
+        .sum();
+        assert!(
+            expected_cutout_slices > 4,
+            "test must emit >64 cutout quads (>4 slices at SLICE_QUADS=16)"
+        );
+
+        let size = wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Cutout order color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Cutout order depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        cull.bind_depth(&device, &depth_view);
+
+        let color_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutout order color readback"),
+            size: 64 * 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let read_color = |device: &wgpu::Device, queue: &wgpu::Queue| -> Vec<u8> {
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                color_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &color_readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(64),
+                    },
+                },
+                size,
+            );
+            queue.submit([enc.finish()]);
+            let slice = color_readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let bytes = slice.get_mapped_range().unwrap().to_vec();
+            color_readback.unmap();
+            bytes
+        };
+
+        // --- Phase 1: run full compute cull + deterministic cutout scan + scatter + render ---
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            let calls = terrain.store.prepare_gpu_cull_pages(
+                &device,
+                &mut uploads,
+                &mut enc,
+                |p| (p == 0).then_some(&group1),
+                glam::DVec3::ZERO,
+                planes,
+                view_proj.to_cols_array_2d(),
+                [0.0; 4],
+                [64.0, 64.0],
+                false,
+                false,
+                None,
+            );
+            assert_eq!(calls, Some(2));
+            {
+                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Phase 1 cutout order render"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rpass.set_bind_group(0, &group0, &[]);
+                terrain.draw_passes(
+                    &mut rpass,
+                    |p| (p == 0).then_some(&group1),
+                    &terrain.opaque_plain,
+                    &terrain.cutout_plain,
+                );
+            }
+            uploads.finish(&enc);
+            queue.submit([enc.finish()]);
+        }
+
+        let pg = &terrain.store.gpu_pages[&0];
+        let p1_state = read_buffer_u32(&device, &queue, &pg.state, INDIRECT_STATE_WORDS);
+        assert_eq!(p1_state[3], expected_opaque_slices, "Phase 1 opaque slices");
+        assert_eq!(p1_state[7], expected_cutout_slices, "Phase 1 cutout slices");
+        assert_eq!(p1_state[10], expected_opaque_slices, "Phase 1 cutout base");
+
+        let total_slices = (expected_opaque_slices + expected_cutout_slices) as usize;
+        let p1_slices = read_buffer_u32(&device, &queue, &pg.active_slices, total_slices * 4);
+        let p1_cutout_slices = &p1_slices[(expected_opaque_slices as usize) * 4..];
+
+        // Compute exact expected (vertex_base, quad_count) sequence in strict (resident_idx, sub_slice) order.
+        let mut expected_vbase_quads = Vec::with_capacity(expected_cutout_slices as usize);
+        for (slot, meshlets) in [
+            (slot_red, &red_meshlets),
+            (slot_green, &green_meshlets),
+            (slot_yellow, &yellow_meshlets),
+            (slot_blue, &blue_meshlets),
+        ] {
+            let base = PACKED_BASE + slot * 4;
+            for m in meshlets {
+                let qcount = u32::from(m.quad_count);
+                let num_slices = qcount.div_ceil(MESH_SLICE_QUADS);
+                for s in 0..num_slices {
+                    let s_quads = (qcount - s * MESH_SLICE_QUADS).min(MESH_SLICE_QUADS);
+                    let s_vbase = base + m.quad_offset * 4 + s * MESH_SLICE_QUADS * 4;
+                    expected_vbase_quads.push((s_vbase, s_quads));
+                }
+            }
+        }
+        let p1_vbase_quads: Vec<(u32, u32)> = p1_cutout_slices
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect();
+        assert_eq!(
+            p1_vbase_quads, expected_vbase_quads,
+            "Phase 1 band-4 cutout slices must be strictly ordered by (resident_idx, sub_slice)"
+        );
+
+        let p1_color = read_color(&device, &queue);
+        let center_p1 = &p1_color[32 * 256 + 32 * 4..32 * 256 + 32 * 4 + 4];
+        assert_eq!(
+            center_p1,
+            &[0, 0, 255, 255],
+            "Phase 1 coplanar cutout tie must deterministically resolve to last layer (BLUE)"
+        );
+
+        // --- Phase 2: inject scrambled occl_candidates order and verify identical output ---
+        let res_count = pg.resident_count;
+        // Scramble resident indices with a coprime stride + reversal so BLUE (block 1) appears
+        // early and RED/GREEN/YELLOW/opaque are interleaved arbitrarily.
+        let scrambled: Vec<u32> = (0..res_count)
+            .map(|i| {
+                let rev = res_count - 1 - i;
+                (rev * 97 + 13) % res_count
+            })
+            .collect();
+        // Verify it is a valid bijection of 0..res_count.
+        {
+            let mut sorted = scrambled.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..res_count).collect::<Vec<_>>());
+        }
+        // Ensure BLUE's highest resident_idx is NOT at the end of occl_candidates.
+        assert_ne!(scrambled.last().copied(), Some(res_count - 1));
+
+        queue.write_buffer(&pg.occl_candidates, 0, bytemuck::cast_slice(&scrambled));
+        queue.write_buffer(&pg.state, 15 * 4, bytemuck::bytes_of(&res_count));
+        let hiz_dispatch = [res_count.div_ceil(64), 1u32, 1u32];
+        queue.write_buffer(
+            &pg.indirect,
+            HIZ_INDIRECT_OFFSET,
+            bytemuck::cast_slice(&hiz_dispatch),
+        );
+
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            // Clear Phase 1 slice descriptors so Phase 2 scatter must repopulate `active_slices`.
+            enc.clear_buffer(&pg.active_slices, 0, None);
+            // Clear depth to 0.0 (reversed-Z far plane) so Hi-Z reports all candidates visible.
+            {
+                let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Clear depth for empty Hi-Z"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            cull.build_hiz(&mut enc, None);
+            let hiz = cull.hiz_read_group().expect("hiz read group");
+            terrain
+                .store
+                .run_phase2_hiz(&mut enc, |p| (p == 0).then_some(&group1), hiz, None);
+            {
+                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Phase 2 cutout order render"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rpass.set_bind_group(0, &group0, &[]);
+                terrain.draw_passes(
+                    &mut rpass,
+                    |p| (p == 0).then_some(&group1),
+                    &terrain.opaque_plain,
+                    &terrain.cutout_plain,
+                );
+            }
+            queue.submit([enc.finish()]);
+        }
+
+        let p2_state = read_buffer_u32(&device, &queue, &pg.state, INDIRECT_STATE_WORDS);
+        assert_eq!(p2_state[3], expected_opaque_slices, "Phase 2 opaque slices");
+        assert_eq!(p2_state[7], expected_cutout_slices, "Phase 2 cutout slices");
+        assert_eq!(p2_state[10], expected_opaque_slices, "Phase 2 cutout base");
+
+        let p2_slices = read_buffer_u32(&device, &queue, &pg.active_slices, total_slices * 4);
+        let p2_cutout_slices = &p2_slices[(expected_opaque_slices as usize) * 4..];
+        assert_eq!(
+            p2_cutout_slices, p1_cutout_slices,
+            "Phase 2 cutout active_slices must match Phase 1 bit-for-bit despite scrambled occl_candidates"
+        );
+
+        let p2_color = read_color(&device, &queue);
+        assert_eq!(
+            p2_color, p1_color,
+            "Phase 2 rendered coplanar cutout framebuffer must match Phase 1 bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn pack_material_mesh_hardware_parity() {
+        use crate::gfx::native_material::{SURFACE_FORMAT, TerrainShape};
+        use crate::gfx::native_pack::NativePack;
+        use crate::mesher::packed::{FULL, PACKED_BASE, layout};
+        use crate::mesher::{
+            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
+        };
+        use horizon_shader_api::{Pack, check};
+        use std::collections::BTreeMap;
+
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = mesh_shader_adapter() else {
+            return;
+        };
+        let info = adapter.get_info();
+        let (device, queue) = open_mesh_device(&adapter, "Pack material mesh parity test");
+        let color_format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth_format = wgpu::TextureFormat::Depth32Float;
+        let g0_layout = group0_layout(&device);
+        let g1_layout = group1_layout(&device);
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Pack parity empty layout"),
+            entries: &[],
+        });
+
+        let cfg = MeshShaderConfig::new(16);
+        let sprite_consts: &[(&str, f64)] = &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)];
+        let mut terrain = MeshTerrain::new_with_config(
+            &device,
+            &g0_layout,
+            &g1_layout,
+            None,
+            (color_format, false),
+            sprite_consts,
+            false,
+            cfg,
+        )
+        .expect("MeshTerrain::new_with_config must succeed");
+        let mesh_shape = terrain.mesh_shape(&device);
+        let store = &mut terrain.store;
+
+        // Build a real v0.2 [material] pack that writes both color and surface (Rgba32Uint)
+        // and exercises frame.resolution, albedo, tint, lightmap, and normal.
+        let mut files = BTreeMap::new();
+        files.insert(
+            horizon_shader_api::MANIFEST.to_owned(),
+            b"schema = 1\nid = \"mesh_parity\"\nname = \"Mesh Parity\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[material]\nfile = \"mat.wgsl\"\n".to_vec(),
+        );
+        files.insert(
+            "mat.wgsl".to_owned(),
+            b"fn material(input: MaterialInput) -> Surface {\n    let screen = input.screen;\n    let c = input.albedo.rgb * input.tint.rgb * input.lightmap * vec3(0.5 + 0.5 * screen.x, 0.5 + 0.5 * screen.y, 1.0);\n    set_surface(input.normal, 0.35, 0.75);\n    return Surface(vec4(c, input.albedo.a));\n}\n"
+                .to_vec(),
+        );
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+
+        // 2x2 sprite array: layer 0 solid white, layer 1 alpha checkerboard for cutout discard.
+        let sprite_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Pack parity sprites"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let solid_2x2: [u8; 16] = [255; 16];
+        #[rustfmt::skip]
+        let checker_2x2: [u8; 16] = [
+            255, 255, 255, 255,   0,   0,   0,   0,
+              0,   0,   0,   0, 255, 255, 255, 255,
+        ];
+        for (z, pixels) in [(0u32, &solid_2x2), (1u32, &checker_2x2)] {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &sprite_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(2),
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let sprite_view = sprite_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let sprite_views: [wgpu::TextureView; 8] = std::array::from_fn(|_| sprite_view.clone());
+
+        let terrain_shape = TerrainShape {
+            globals: &g0_layout,
+            flat: Some(&g1_layout),
+            sprites: [1.0, 2048.0],
+            sprite_views: &sprite_views,
+            format: color_format,
+            linear: false,
+            msaa: false,
+            sprite_tags: &[],
+            sprite_materials: &[],
+            entities: &empty_layout,
+            retained_entities: &empty_layout,
+            weather_groups: [&empty_layout, &empty_layout],
+            pbr: None,
+            looks: None,
+            mesh: Some(&mesh_shape),
+        };
+        let (mut pack, _) = NativePack::new(
+            &device,
+            &queue,
+            &terrain_shape,
+            report,
+            &[],
+            Default::default(),
+        )
+        .expect("NativePack::new must succeed for minimal [material] pack");
+        let hud = crate::hud::HudBatch::scratch([128, 128]);
+        let frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        pack.write(
+            &queue,
+            &frame,
+            [128, 128],
+            crate::gfx::output::DisplayValues::SDR,
+            None,
+        );
+
+        let caps = pack.capabilities();
+        assert!(caps.material, "pack must report material capability");
+        assert!(
+            caps.mesh_terrain,
+            "pack must build mesh_terrain pipelines for 16-quad slice shape"
+        );
+        let layers = pack
+            .terrain_layers()
+            .expect("pack must provide terrain_layers");
+        let pack_mesh = layers.mesh.expect("pack must provide MeshLayers");
+        let ref_flat_solid = &layers.flat.expect("pack must provide flat layers").0;
+        let ref_flat_depth = layers.depth.and_then(|d| d.flat);
+        eprintln!(
+            "pack_material_mesh_hardware_parity on {} ({:?}): uses_prepass={} (@invariant mesh={})",
+            info.name, info.backend, pack_mesh.uses_prepass, pack_mesh.uses_prepass
+        );
+
+        // Shared quad index buffer for the vertex-shader reference pass.
+        let mut quad_indices = Vec::with_capacity(256 * 6);
+        for q in 0..256u32 {
+            let b = q * 4;
+            quad_indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pack parity quad indices"),
+            size: (quad_indices.len() * 4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&quad_indices));
+
+        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
+        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
+        let view_proj = proj * view;
+        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
+        let planes = frustum.planes.map(|p| p.to_array());
+
+        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = view_proj.to_cols_array_2d();
+        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
+        globals.filtering = [0.0, 16.0, 0.0, 0.0];
+        globals.world_view = [1.0, 0.0, 0.0, 0.0];
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pack parity globals"),
+            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+
+        let make_1x1_white = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex.create_view(&Default::default())
+        };
+        let lightmap_view = make_1x1_white("Pack parity lightmap");
+        let emission_view = make_1x1_white("Pack parity emission");
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let group0 = crate::gfx::terrain_group(
+            &device,
+            "Pack parity group0",
+            &g0_layout,
+            &globals_buf,
+            &sprite_views,
+            &sampler,
+            &lightmap_view,
+            &sampler,
+            &emission_view,
+        );
+
+        let uv_max = UV_STEPS as u16;
+        let make_tile_quads = |layer: u16, color: u32| -> Vec<TerrainVertex> {
+            let mut verts = Vec::with_capacity(16 * 4);
+            for gx in 0..4 {
+                for gz in 0..4 {
+                    let x = gx as f32;
+                    let z = gz as f32;
+                    let v = |dx, dz, u, vv| TerrainVertex {
+                        pos: [x + dx, 2.0, z + dz],
+                        uv: [u, vv],
+                        layer,
+                        light: 0xF0F0,
+                        color,
+                    };
+                    verts.extend_from_slice(&[
+                        v(0.0, 0.0, 0, 0),
+                        v(0.0, 1.0, 0, uv_max),
+                        v(1.0, 1.0, uv_max, uv_max),
+                        v(1.0, 0.0, uv_max, 0),
+                    ]);
+                }
+            }
+            verts
+        };
+
+        // Tile A: packed opaque cube quads (slot 0)
+        let mut tile_a_solid = make_tile_quads(OPAQUE_LAYER, 0xFF33_66CC);
+        let mut tile_a_tints = vec![0xCC_6633; 16];
+        let tile_a_sides = crate::mesher::sort_tinted(&mut tile_a_solid, &mut tile_a_tints);
+        let tile_a_packed = layout(&tile_a_solid, &tile_a_tints);
+        let tile_a_meshlets = build_section_meshlets(&tile_a_sides, &tile_a_solid, &tile_a_packed);
+
+        // Tile B: packed cutout quads with RECT (slot 64)
+        let mut tile_b_solid = make_tile_quads(1, 0xFF22_CC55);
+        tile_b_solid.truncate(15 * 4);
+        let rect_cutout = |x, z, u, vv, light| TerrainVertex {
+            pos: [x, 2.5, z],
+            uv: [u, vv],
+            layer: 1,
+            light,
+            color: 0xFF88_EE44,
+        };
+        tile_b_solid.extend_from_slice(&[
+            rect_cutout(0.25, 0.125, 0, 0, 0xF4D8),
+            rect_cutout(0.25, 0.875, 0, uv_max, 0xE4C8),
+            rect_cutout(0.75, 0.875, uv_max, uv_max, 0xD4B8),
+            rect_cutout(0.75, 0.125, uv_max, 0, 0xC4A8),
+        ]);
+        let mut tile_b_tints = vec![0x55_CC22; 16];
+        let tile_b_sides = crate::mesher::sort_tinted(&mut tile_b_solid, &mut tile_b_tints);
+        let tile_b_packed = layout(&tile_b_solid, &tile_b_tints);
+        let tile_b_meshlets = build_section_meshlets(&tile_b_sides, &tile_b_solid, &tile_b_packed);
+
+        // Tile C: packed cube + RECT + FULL spilled quad (slot 128)
+        let mut tile_c_solid = Vec::with_capacity(10 * 4);
+        for gx in 0..2 {
+            for gz in 0..4 {
+                let x = gx as f32;
+                let z = gz as f32;
+                let v = |dx, dz| TerrainVertex {
+                    pos: [x + dx, 2.0, z + dz],
+                    uv: [0, 0],
+                    layer: OPAQUE_LAYER,
+                    light: 0xF0F0,
+                    color: 0xFFEE_4422,
+                };
+                tile_c_solid.extend_from_slice(&[
+                    v(0.0, 0.0),
+                    v(0.0, 1.0),
+                    v(1.0, 1.0),
+                    v(1.0, 0.0),
+                ]);
+            }
+        }
+        let rect_opaque = |x, z, u, vv, light| TerrainVertex {
+            pos: [x, 2.5, z],
+            uv: [u, vv],
+            layer: OPAQUE_LAYER,
+            light,
+            color: 0xFF33_99CC,
+        };
+        tile_c_solid.extend_from_slice(&[
+            rect_opaque(0.25, 0.125, 0, 0, 0xF4D8),
+            rect_opaque(0.25, 0.875, 0, uv_max, 0xE4C8),
+            rect_opaque(0.75, 0.875, uv_max, uv_max, 0xD4B8),
+            rect_opaque(0.75, 0.125, uv_max, 0, 0xC4A8),
+        ]);
+        let spill_v = |x, z| TerrainVertex {
+            pos: [x, 2.25, z],
+            uv: [0, 0],
+            layer: OPAQUE_LAYER,
+            light: 0xF0F0,
+            color: 0xFFFF_4040,
+        };
+        tile_c_solid.extend_from_slice(&[
+            spill_v(2.0, 0.0),
+            spill_v(2.0, 4.0),
+            spill_v(4.0, 4.0),
+            spill_v(4.0, 0.0),
+        ]);
+        let mut tile_c_tints = vec![0x22_44EE; 10];
+        let tile_c_sides = crate::mesher::sort_tinted(&mut tile_c_solid, &mut tile_c_tints);
+        let tile_c_packed = layout(&tile_c_solid, &tile_c_tints);
+        assert!(
+            tile_c_packed.iter().any(|w| w[5] == FULL),
+            "tile C must contain a FULL spilled packed quad"
+        );
+        let tile_c_meshlets = build_section_meshlets(&tile_c_sides, &tile_c_solid, &tile_c_packed);
+
+        // Tile D: unpacked / wide `TerrainVertex` quads (vertex_base = 256, block 4)
+        let mut tile_d_solid = make_tile_quads(OPAQUE_LAYER, 0xFF44_DDDD);
+        let mut tile_d_tints = vec![0xDD_DD44; 16];
+        let tile_d_sides = crate::mesher::sort_tinted(&mut tile_d_solid, &mut tile_d_tints);
+        let tile_d_meshlets = build_section_meshlets(&tile_d_sides, &tile_d_solid, &[]);
+
+        let mut p0_arena = vec![[0u32; 6]; 384];
+        p0_arena[..tile_a_packed.len()].copy_from_slice(&tile_a_packed);
+        p0_arena[64..64 + tile_b_packed.len()].copy_from_slice(&tile_b_packed);
+        p0_arena[128..128 + tile_c_packed.len()].copy_from_slice(&tile_c_packed);
+        let tile_d_words: &[[u32; 6]] = bytemuck::cast_slice(&tile_d_solid);
+        p0_arena[256..256 + tile_d_words.len()].copy_from_slice(tile_d_words);
+
+        let p0_block_slots: [u32; 16] = [1, 2, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let step = 1.0 / UV_STEPS;
+        let origins: [[f32; 4]; 5] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [-8.0, -10.0, -8.0, step],
+            [-4.0, -10.0, -8.0, step],
+            [0.0, -10.0, -8.0, step],
+            [4.0, -10.0, -8.0, step],
+        ];
+        let origins_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pack parity origins"),
+            size: std::mem::size_of_val(&origins) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&origins_buf, 0, bytemuck::cast_slice(&origins));
+
+        let arena_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pack parity arena"),
+            size: (p0_arena.len() * 24) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&arena_buf, 0, bytemuck::cast_slice(&p0_arena));
+        let blocks_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Pack parity blocks"),
+            size: (p0_block_slots.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&blocks_buf, 0, bytemuck::cast_slice(&p0_block_slots));
+        let page0_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Pack parity page 0"),
+            layout: &g1_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: blocks_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: origins_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: crate::gfx::flat::ARENA_BINDING,
+                    resource: arena_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Register all 4 sections into the MeshSectionStore.
+        store.insert_section(0, PACKED_BASE, &tile_a_meshlets);
+        store.insert_section(0, PACKED_BASE + 64 * 4, &tile_b_meshlets);
+        store.insert_section(0, PACKED_BASE + 128 * 4, &tile_c_meshlets);
+        store.insert_section(0, 256, &tile_d_meshlets);
+
+        const W: u32 = 128;
+        const H: u32 = 128;
+        let size = wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        };
+        let make_rt = |label: &str, format: wgpu::TextureFormat| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+        let (color_tex, color_view) = make_rt("Pack parity color", color_format);
+        let (surface_tex, surface_view) = make_rt("Pack parity surface", SURFACE_FORMAT);
+        let (depth_tex, depth_view) = make_rt("Pack parity depth", depth_format);
+
+        let read_tex_bytes = |tex: &wgpu::Texture, bytes_per_pixel: u32| -> Vec<u8> {
+            let row_bytes = W * bytes_per_pixel;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Pack parity readback"),
+                size: u64::from(row_bytes * H),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(H),
+                    },
+                },
+                size,
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let out = slice.get_mapped_range().unwrap().to_vec();
+            buf.unmap();
+            out
+        };
+
+        // 1. Render reference via `horizon_material_vs_section_flat` (+ depth pre-pass).
+        let ref_draws: [(u32, u32); 4] = [
+            (PACKED_BASE, 16),
+            (PACKED_BASE + 64 * 4, 16),
+            (PACKED_BASE + 128 * 4, 10),
+            (256, 16),
+        ];
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Pack parity ref"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &color_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &surface_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rpass.set_bind_group(0, &group0, &[]);
+                rpass.set_bind_group(1, &page0_group, &[]);
+                layers.bind(&mut rpass);
+                rpass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                if let Some(depth_pipe) = ref_flat_depth {
+                    rpass.set_pipeline(depth_pipe);
+                    for &(vbase, quads) in &ref_draws {
+                        rpass.draw_indexed(0..quads * 6, vbase as i32, 0..1);
+                    }
+                }
+                rpass.set_pipeline(ref_flat_solid);
+                for &(vbase, quads) in &ref_draws {
+                    rpass.draw_indexed(0..quads * 6, vbase as i32, 0..1);
+                }
+            }
+            queue.submit([enc.finish()]);
+        }
+        let ref_color = read_tex_bytes(&color_tex, 4);
+        let ref_depth = read_tex_bytes(&depth_tex, 4);
+        let ref_surface = read_tex_bytes(&surface_tex, 16);
+        let lit_pixels = ref_depth
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|bytes| f32::from_le_bytes(**bytes) != 0.0)
+            .count();
+        assert!(
+            lit_pixels > 500,
+            "reference pack render must cover substantial pixels (got {lit_pixels})"
+        );
+
+        // 2. Render synthesized `@mesh` via `MeshSectionStore` + `pack_mesh`.
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            let calls = store
+                .prepare_gpu_cull_pages(
+                    &device,
+                    &mut uploads,
+                    &mut enc,
+                    |p| (p == 0).then_some(&page0_group),
+                    glam::DVec3::ZERO,
+                    planes,
+                    view_proj.to_cols_array_2d(),
+                    [0.0, 0.0, 0.0, 0.0],
+                    [W as f32, H as f32],
+                    false,
+                    false,
+                    None,
+                )
+                .expect("prepare_gpu_cull_frame must succeed");
+            assert!(calls > 0, "expected active mesh pages");
+            {
+                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Pack parity mesh"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &color_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &surface_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rpass.set_bind_group(0, &group0, &[]);
+                layers.bind(&mut rpass);
+                let draw_pipe = |pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline| {
+                    pass.set_pipeline(pipe);
+                    for pass_kind in [PASS_OPAQUE, PASS_CUTOUT] {
+                        let Some(draw) = store.page_draw(0, pass_kind) else {
+                            continue;
+                        };
+                        pass.set_bind_group(1, &page0_group, &[]);
+                        pass.set_bind_group(2, draw.bind_group, &[draw.uniform_offset]);
+                        pass.draw_mesh_tasks_indirect(draw.indirect_buffer, draw.indirect_offset);
+                    }
+                };
+                if pack_mesh.uses_prepass
+                    && let Some(depth_pipe) = pack_mesh.depth
+                {
+                    draw_pipe(&mut rpass, depth_pipe);
+                }
+                draw_pipe(&mut rpass, pack_mesh.solid);
+            }
+            uploads.finish(&enc);
+            queue.submit([enc.finish()]);
+        }
+        let mesh_color = read_tex_bytes(&color_tex, 4);
+        let mesh_depth = read_tex_bytes(&depth_tex, 4);
+        let mesh_surface = read_tex_bytes(&surface_tex, 16);
+
+        assert_eq!(
+            mesh_color, ref_color,
+            "pack material @mesh color target must match flat vertex reference pixel-for-pixel"
+        );
+        assert_eq!(
+            mesh_depth, ref_depth,
+            "pack material @mesh depth target must match flat vertex reference pixel-for-pixel"
+        );
+        assert_eq!(
+            mesh_surface, ref_surface,
+            "pack material @mesh surface (Rgba32Uint) target must match flat vertex reference pixel-for-pixel"
+        );
     }
 }

@@ -57,6 +57,14 @@ pub struct CemLayer {
     /// The `attachments` the pack's bones declare, by the bone's `cem#<n>` name: the item
     /// anchors a renderer looks up (`right_handheld_item`, `left_handheld_item`, `fox_item`).
     pub anchors: Vec<(String, String, [f32; 3])>,
+    /// The bones that name a `texture` of their own, by their `cem#<n>` name, with the
+    /// atlas name of that texture: each draws it, and so do the bones below it up to one
+    /// naming another (EMF's `textureOverride`).
+    pub part_textures: Vec<(String, String)>,
+    /// Whether this is another layer's `.jem` taken for its geometry only (the cat's collar
+    /// from `cat`): an overlay on that model, which keeps the layer's own texture and leaves
+    /// the bones with a texture of their own out.
+    pub borrowed: bool,
     /// The packs' pre-1.21.5 textures this layer paints with, by the vanilla texture they
     /// stand for without its climate ([`legacy_stem`]): `entity/cow/mooshroom_red`
     /// is drawn as `entity/cow/red_mooshroom`.
@@ -183,8 +191,10 @@ impl CemModels {
                 .any(|k| layer_suffix(k) == layer_suffix(&key))
             {
                 layer.texture = None;
+                layer.borrowed = true;
                 for (_, variant) in &mut layer.variants.layers {
                     variant.texture = None;
+                    variant.borrowed = true;
                 }
             } else if key == layer_key(name) {
                 own.insert(key.clone(), (name, path));
@@ -471,6 +481,17 @@ const LAYERS: &[(&str, &str)] = &[
     ("puffer_fish_small", "pufferfish_small#main"),
     ("skeleton_horse_armor", "undead_horse_armor#main"),
     ("zombie_horse_armor", "undead_horse_armor#main"),
+    // 26.3's other non-`main` layers (`ModelLayers`), which Entity Model Features names
+    // `<model>_<layer>`.
+    ("sheep_wool_undercoat", "sheep#wool_undercoat"),
+    ("breeze_eyes", "breeze#eyes"),
+    ("creaking_eyes", "creaking#eyes"),
+    ("warden_bioluminescent", "warden#bioluminescent"),
+    ("warden_pulsating_spots", "warden#pulsating_spots"),
+    ("warden_tendrils", "warden#tendrils"),
+    ("warden_heart", "warden#heart"),
+    ("sulfur_cube_inner", "sulfur_cube#inner"),
+    ("sulfur_cube_small_inner", "sulfur_cube_small#inner"),
 ];
 
 /// The layers a CEM model name reshapes: one, or an armour model's several.
@@ -573,6 +594,7 @@ fn vanilla_part(model: &str, part: &str) -> String {
             | "pig_saddle"
             | "sheep"
             | "sheep_wool"
+            | "sheep_wool_undercoat"
             | "polar_bear"
             | "panda"
             | "turtle"
@@ -633,8 +655,24 @@ fn vanilla_part(model: &str, part: &str) -> String {
         }
         ("turtle", "body2") => Some("egg_belly".into()),
         ("ravager", "jaw") => Some("mouth".into()),
-        ("bee" | "warden", "body") => Some("bone".into()),
-        ("bee" | "warden", "torso") => Some("body".into()),
+        (
+            "bee"
+            | "warden"
+            | "warden_bioluminescent"
+            | "warden_pulsating_spots"
+            | "warden_tendrils"
+            | "warden_heart",
+            "body",
+        ) => Some("bone".into()),
+        (
+            "bee"
+            | "warden"
+            | "warden_bioluminescent"
+            | "warden_pulsating_spots"
+            | "warden_tendrils"
+            | "warden_heart",
+            "torso",
+        ) => Some("body".into()),
         ("snow_golem", "body") => Some("upper_body".into()),
         ("snow_golem", "body_bottom") => Some("lower_body".into()),
         ("snow_golem", "right_hand") => Some("right_arm".into()),
@@ -650,6 +688,8 @@ fn vanilla_part(model: &str, part: &str) -> String {
             .map(|i| format!("segment{}", i - 1))
             .or_else(|| n("wing").map(|i| format!("layer{}", i - 1))),
         ("endermite", _) => n("body").map(|i| format!("segment{}", i - 1)),
+        // The guardian's whole body hangs off its `head`.
+        ("guardian" | "elder_guardian", "body") => Some("head".into()),
         ("guardian" | "elder_guardian", _) => n("spine")
             .map(|i| format!("spike{}", i - 1))
             .or_else(|| n("tail").map(|i| format!("tail{}", i - 1))),
@@ -663,6 +703,16 @@ fn vanilla_part(model: &str, part: &str) -> String {
                 })
             })
             .map(str::to_owned),
+        ("wolf" | "wolf_armor" | "wolf_collar", "mane") => Some("upper_body".into()),
+        ("salmon" | "salmon_large" | "salmon_small", "fin_back_1") => Some("top_front_fin".into()),
+        ("salmon" | "salmon_large" | "salmon_small", "fin_back_2") => Some("top_back_fin".into()),
+        ("salmon" | "salmon_large" | "salmon_small" | "puffer_fish_small", "tail") => {
+            Some("back_fin".into())
+        }
+        ("puffer_fish_small", "eye_left") => Some("left_eye".into()),
+        ("puffer_fish_small", "eye_right") => Some("right_eye".into()),
+        ("breeze" | "breeze_eyes" | "breeze_wind", "wind_middle") => Some("wind_mid".into()),
+        ("happy_ghast_harness", "body") => Some("harness".into()),
         ("phantom", "left_wing") => Some("left_wing_base".into()),
         ("phantom", "right_wing") => Some("right_wing_base".into()),
         ("phantom", "tail") => Some("tail_base".into()),
@@ -670,15 +720,22 @@ fn vanilla_part(model: &str, part: &str) -> String {
         ("cat" | "ocelot" | "cat_collar", "tail") => Some("tail1".into()),
         ("bat", "outer_right_wing") => Some("right_wing_tip".into()),
         ("bat", "outer_left_wing") => Some("left_wing_tip".into()),
-        ("cod" | "tropical_fish_a" | "tropical_fish_b", "fin_back" | "fin_top") => {
-            Some("top_fin".into())
-        }
+        (
+            "cod"
+            | "tropical_fish_a"
+            | "tropical_fish_b"
+            | "tropical_fish_pattern_a"
+            | "tropical_fish_pattern_b",
+            "fin_back" | "fin_top",
+        ) => Some("top_fin".into()),
         // The big and medium pufferfish have blue fins; the small one has plain `right_fin`s
         // (the fin animation in aquatic.rs).
         ("puffer_fish_big" | "puffer_fish_medium", "fin_right") => Some("right_blue_fin".into()),
         ("puffer_fish_big" | "puffer_fish_medium", "fin_left") => Some("left_blue_fin".into()),
         // 26.3's rabbit: the haunch is the box a CEM file's foot replaces, on a hind leg that
         // holds the thigh (rabbit.rs).
+        ("rabbit", "left_arm") => Some("left_front_leg".into()),
+        ("rabbit", "right_arm") => Some("right_front_leg".into()),
         ("rabbit", "left_foot") => Some("left_haunch".into()),
         ("rabbit", "right_foot") => Some("right_haunch".into()),
         ("rabbit", "left_thigh") => Some("left_hind_leg".into()),
@@ -718,6 +775,7 @@ impl CemLayer {
         let mut count = 0;
         let mut ids = HashMap::new();
         let mut anchors = Vec::new();
+        let mut part_textures = Vec::new();
         // The vanilla nodes this file names, resolved before any is replaced: what a
         // replaced node's own children are measured against (an entry can name a part below
         // one an earlier entry replaced). The same resolution an entry's own target takes,
@@ -744,7 +802,13 @@ impl CemLayer {
             } else {
                 p.part.clone()
             };
-            let bone = part(&p.bone, &mut count, &mut ids, &mut anchors);
+            let bone = part(
+                &p.bone,
+                &mut count,
+                &mut ids,
+                &mut anchors,
+                &mut part_textures,
+            );
             let Some(node) = find_mut(&mut out, &target) else {
                 log::warn!("Horizon: custom entity model {name}: no part {}", p.part);
                 continue;
@@ -774,6 +838,8 @@ impl CemLayer {
             animation,
             texture: jem.texture.as_deref().and_then(atlas_name),
             anchors,
+            part_textures,
+            borrowed: false,
             legacy: Vec::new(),
             variants: Variants::default(),
         }
@@ -885,6 +951,8 @@ impl Legacy {
                     animation: None,
                     texture: None,
                     anchors: Vec::new(),
+                    part_textures: Vec::new(),
+                    borrowed: false,
                     legacy: Vec::new(),
                     variants: Variants::default(),
                 },
@@ -963,11 +1031,15 @@ fn part(
     count: &mut usize,
     ids: &mut HashMap<String, String>,
     anchors: &mut Vec<(String, String, [f32; 3])>,
+    textures: &mut Vec<(String, String)>,
 ) -> Part {
     let name = format!("cem#{count}");
     *count += 1;
     if let Some(id) = &bone.id {
         ids.insert(name.clone(), id.clone());
+    }
+    if let Some(texture) = bone.texture.as_deref().and_then(atlas_name) {
+        textures.push((name.clone(), texture));
     }
     for (kind, at) in &bone.attachments {
         anchors.push((name.clone(), kind.clone(), *at));
@@ -990,7 +1062,7 @@ fn part(
         children: bone
             .children
             .iter()
-            .map(|c| part(c, count, ids, anchors))
+            .map(|c| part(c, count, ids, anchors, textures))
             .collect(),
     }
 }
@@ -1051,6 +1123,10 @@ mod tests {
             ("cold_chicken", "cold_chicken#main"),
             ("puffer_fish_big", "pufferfish_big#main"),
             ("tropical_fish_pattern_b", "tropical_fish_large#pattern"),
+            ("sheep_wool_undercoat", "sheep#wool_undercoat"),
+            ("warden_heart", "warden#heart"),
+            ("breeze_eyes", "breeze#eyes"),
+            ("sulfur_cube_small_inner", "sulfur_cube_small#inner"),
         ] {
             assert_eq!(layer_key(name), key, "{name}");
         }
@@ -1101,6 +1177,25 @@ mod tests {
             ("puffer_fish_small", "fin_right", "right_fin"),
             ("rabbit", "left_foot", "left_haunch"),
             ("rabbit", "right_thigh", "right_hind_leg"),
+            // Entity Model Features' `EMFModelMappings`.
+            ("wolf", "mane", "upper_body"),
+            ("wolf_armor", "mane", "upper_body"),
+            ("wolf_collar", "mane", "upper_body"),
+            ("guardian", "body", "head"),
+            ("elder_guardian", "body", "head"),
+            ("salmon", "fin_back_1", "top_front_fin"),
+            ("salmon_large", "fin_back_2", "top_back_fin"),
+            ("salmon_small", "tail", "back_fin"),
+            ("puffer_fish_small", "eye_left", "left_eye"),
+            ("puffer_fish_small", "eye_right", "right_eye"),
+            ("puffer_fish_small", "tail", "back_fin"),
+            ("tropical_fish_pattern_a", "fin_top", "top_fin"),
+            ("tropical_fish_pattern_b", "fin_top", "top_fin"),
+            ("breeze", "wind_middle", "wind_mid"),
+            ("breeze_wind", "wind_middle", "wind_mid"),
+            ("rabbit", "left_arm", "left_front_leg"),
+            ("rabbit", "right_arm", "right_front_leg"),
+            ("happy_ghast_harness", "body", "harness"),
         ] {
             assert_eq!(vanilla_part(model, part), vanilla, "{model} {part}");
         }
@@ -1437,6 +1532,30 @@ mod tests {
         Some(part.polygons.len() == 1)
     }
 
+    /// Entity Model Features names a layer that is not `main` `<model>_<layer>`
+    /// (`sheep_wool_undercoat.jem` for `sheep#wool_undercoat`), and its parts as the model's.
+    #[test]
+    fn layer_files_reshape_their_layer_with_the_models_part_names() {
+        for (name, key, part, vanilla) in [
+            (
+                "sheep_wool_undercoat",
+                "sheep#wool_undercoat",
+                "leg1",
+                "right_hind_leg",
+            ),
+            ("warden_heart", "warden#heart", "torso", "body"),
+            ("warden_tendrils", "warden#tendrils", "body", "bone"),
+            ("breeze_eyes", "breeze#eyes", "head", "head"),
+            ("sulfur_cube_inner", "sulfur_cube#inner", "cube", "cube"),
+        ] {
+            let tree = plane("root", vec![plane(vanilla, vec![])]);
+            let path = format!("optifine/cem/{name}.jem");
+            let file = jem(part, false);
+            let models = models(name, &[(path.as_str(), file.as_str())], &[key], &tree);
+            assert_eq!(attached(&models, key, vanilla), Some(false), "{name}");
+        }
+    }
+
     #[test]
     fn a_baby_with_its_own_file_takes_it_not_the_adults() {
         let (adult, baby) = (jem("head", false), jem("head", true));
@@ -1642,6 +1761,28 @@ mod tests {
         custom: bool,
         worn: &super::super::render::WornArmor,
     ) -> Vec<usize> {
+        sprite_counts_with(
+            mob,
+            models,
+            sprites,
+            custom,
+            worn,
+            Default::default(),
+            Default::default(),
+        )
+    }
+    /// [`sprite_counts_worn`] with the packs' random textures `random`, after
+    /// `random_textures::choose` picks the mob's variants from them, and emissive overlays
+    /// `emissive`.
+    fn sprite_counts_with(
+        mob: &super::super::Mob,
+        models: &Arc<CemModels>,
+        sprites: &[&str],
+        custom: bool,
+        worn: &super::super::render::WornArmor,
+        random: horizon_optifine::random_textures::RandomTextures,
+        emissive: horizon_optifine::emissive::Emissive,
+    ) -> Vec<usize> {
         let data = super::super::MobData {
             states: Vec::new(),
             placements: Default::default(),
@@ -1651,8 +1792,8 @@ mod tests {
             entity_tags: Default::default(),
             villager_hats: Default::default(),
             cem: std::sync::RwLock::new(models.clone()),
-            random_textures: Default::default(),
-            emissive: Default::default(),
+            random_textures: std::sync::RwLock::new(random),
+            emissive: std::sync::RwLock::new(Arc::new(emissive)),
             blinks: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
@@ -1665,6 +1806,24 @@ mod tests {
             let lo = i as f32 * 0.2;
             (custom || i != 0).then_some([lo, lo, lo + 0.1, lo + 0.1])
         };
+        let mut mob = mob.clone();
+        super::super::random_textures::choose(
+            &mut mob,
+            &data.random_textures.read().unwrap(),
+            &data,
+            worn,
+            Some(super::super::random_textures::Seen {
+                biome: Some("minecraft:plains".into()),
+                y: 64,
+                blocks: Vec::new(),
+                moon_phase: 0,
+                day_time: 1000,
+                weather: horizon_optifine::random::Weather::Clear,
+            }),
+            0,
+            &|_| None,
+        );
+        let mob = &mob;
         let mut vertices = Vec::new();
         super::super::render::render_with(
             mob,
@@ -1688,6 +1847,80 @@ mod tests {
             counts[i] += 1;
         }
         counts
+    }
+
+    /// A bone's own texture wears the mob's random variant of it, as ETF's texture overrides
+    /// do: Fresh Animations Details' wool on a red sheep is `sheep_wool.properties`' red skin.
+    /// The sheep is sheared, so no wool layer asks for the variant: only the bone does. The
+    /// variant's own emissive overlay glows over it.
+    #[test]
+    fn a_bone_texture_wears_the_mobs_random_variant() {
+        use super::super::{Anim, Mob, Species};
+        let tree = Part {
+            name: "root".into(),
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            polygons: Vec::new(),
+            children: vec![plane("body", vec![])],
+        };
+        let file = format!(
+            r#"{{"models": [{{"part": "body", "attach": true, "submodels": [
+                {{"id": "wool", "texture": "textures/entity/sheep/sheep_wool.png", {BOX}}}]}}]}}"#
+        );
+        let cem = Arc::new(models(
+            "part-texture-variant",
+            &[("optifine/cem/sheep.jem", file.as_str())],
+            &["sheep#main"],
+            &tree,
+        ));
+        let root = pack(
+            "part-texture-variant-random",
+            &[
+                (
+                    "optifine/random/entity/sheep/sheep_wool.properties",
+                    "skins.1=2\ncolors.1=red\n",
+                ),
+                ("optifine/random/entity/sheep/sheep_wool2.png", ""),
+                ("optifine/random/entity/sheep/sheep_wool2_e.png", ""),
+            ],
+        );
+        let source = ResourceSource::directory(root.clone());
+        let random = horizon_optifine::random_textures::RandomTextures::scan(&source);
+        let emissive = horizon_optifine::emissive::Emissive::scan(&source, &random);
+        fs::remove_dir_all(&root).unwrap();
+        let texture = "entity/sheep/sheep";
+        let mut mob = Mob::new(
+            1,
+            mob_kind(
+                "minecraft:sheep",
+                Species::Sheep,
+                Anim::Sheep,
+                texture,
+                &["sheep#main"],
+                &tree,
+            ),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        mob.extra.color = 14;
+        mob.extra.sheared = true;
+        let sprites = [
+            "minecraft:optifine/random/entity/sheep/sheep_wool2",
+            "entity/sheep/sheep_wool",
+            texture,
+            "minecraft:optifine/random/entity/sheep/sheep_wool2_e",
+        ];
+        let counts = sprite_counts_with(
+            &mob,
+            &cem,
+            &sprites,
+            true,
+            &Default::default(),
+            random,
+            emissive,
+        );
+        // The wool box in the red variant and its glow; the vanilla body face in the sheep's
+        // skin.
+        assert_eq!(counts, [24, 0, 4, 24]);
     }
 
     /// A spider whose `.jem` replaces its body: the body draws with the `.jem`'s texture, the
@@ -1767,6 +2000,88 @@ mod tests {
         // The wool's custom box in the `.jem`'s texture; the vanilla body's one face.
         assert_eq!(sprite_counts(&mob, &cem, &sprites, true), [24, 0, 4]);
         assert_eq!(sprite_counts(&mob, &cem, &sprites, false), [0, 24, 4]);
+    }
+
+    /// Fresh Animations Details draws a sheep's wool inside `sheep.jem`: bones with a `texture`
+    /// of their own. Each such bone and the bones below it draw in that texture, the rest of the
+    /// body in the body's; a bone whose texture the atlas lacks draws in the body's, even below
+    /// a textured one. Spider eyes, an overlay on the body's model, leave the textured bones
+    /// out, and so does a tame cat's collar, which borrows `cat.jem` for its geometry.
+    #[test]
+    fn a_bone_with_its_own_texture_draws_in_it() {
+        use super::super::{Anim, Mob, Species};
+        let tree = || Part {
+            name: "root".into(),
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            polygons: Vec::new(),
+            children: vec![plane("body", vec![])],
+        };
+        // The body's own box, the wool with a child that inherits its texture and one whose
+        // texture the atlas lacks, and a horn whose texture the atlas lacks.
+        let file = format!(
+            r#"{{"models": [{{"part": "body", "attach": true, {BOX}, "submodels": [
+                {{"id": "wool", "texture": "textures/entity/sheep/sheep_wool.png", {BOX},
+                  "submodels": [{{"id": "fringe", {BOX}}},
+                    {{"id": "tuft", "texture": "textures/entity/sheep/gone.png", {BOX}}}]}},
+                {{"id": "horn", "texture": "textures/entity/sheep/missing.png", {BOX}}}]}}]}}"#
+        );
+        for (species, id, anim, texture, layers, file_name, overlay) in [
+            (
+                Species::Sheep,
+                "minecraft:sheep",
+                Anim::Sheep,
+                "entity/sheep/sheep",
+                &["sheep#main"][..],
+                "sheep",
+                "entity/spider/spider_eyes",
+            ),
+            (
+                Species::Spider,
+                "minecraft:spider",
+                Anim::Spider,
+                "entity/spider/spider",
+                &["spider#main"][..],
+                "spider",
+                "entity/spider/spider_eyes",
+            ),
+            (
+                Species::Cat,
+                "minecraft:cat",
+                Anim::Feline,
+                "entity/cat/cat_tabby",
+                &["cat#main", "cat#collar"][..],
+                "cat",
+                "entity/cat/cat_collar",
+            ),
+        ] {
+            let path = format!("optifine/cem/{file_name}.jem");
+            let cem = Arc::new(models(
+                &format!("part-texture-{file_name}"),
+                &[(path.as_str(), file.as_str())],
+                layers,
+                &tree(),
+            ));
+            let mut mob = Mob::new(
+                1,
+                mob_kind(id, species, anim, texture, layers, &tree()),
+                horizon_core::geometry::Vec3::ZERO,
+                0.0,
+            );
+            mob.extra.tame = true;
+            let sprites = ["entity/sheep/sheep_wool", texture, overlay];
+            let counts = sprite_counts(&mob, &cem, &sprites, true);
+            // 24 corners a box. The vanilla body face is replaced by nothing: attached.
+            match species {
+                // Wool and fringe in the wool's texture; the body's box, the tuft, the horn
+                // and the vanilla body face in the body's.
+                Species::Sheep => assert_eq!(counts, [48, 24 * 3 + 4, 0]),
+                // The same body; the eyes over its model without the wool and fringe.
+                Species::Spider => assert_eq!(counts, [48, 24 * 3 + 4, 24 * 3 + 4]),
+                // The collar, on `cat.jem`'s geometry, leaves them out too: nothing in the
+                // wool's texture comes from it. (This bare cat draws its collar only.)
+                _ => assert_eq!((counts[0], counts[2]), (0, 24 * 3 + 4)),
+            }
+        }
     }
 
     /// A wolf armour `.jem`'s texture paints the armour, the first layer on its model, and
@@ -1953,6 +2268,21 @@ mod tests {
             ("strider", "hair_left_top"),
             ("horse", "neck"),
             ("horse", "mouth"),
+            ("wolf", "mane"),
+            ("wolf_armor", "mane"),
+            ("guardian", "body"),
+            ("elder_guardian", "body"),
+            ("salmon", "fin_back_1"),
+            ("salmon_large", "fin_back_2"),
+            ("salmon_small", "tail"),
+            ("puffer_fish_small", "eye_left"),
+            ("puffer_fish_small", "tail"),
+            ("tropical_fish_pattern_a", "fin_top"),
+            ("tropical_fish_pattern_b", "fin_top"),
+            ("breeze", "wind_middle"),
+            ("breeze_wind", "wind_middle"),
+            ("rabbit", "left_arm"),
+            ("happy_ghast_harness", "body"),
         ] {
             let key = layer_key(model);
             let target = vanilla_part(model, part);

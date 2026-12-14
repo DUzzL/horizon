@@ -795,9 +795,10 @@ fn refusals_have_messages() {
         .unwrap_err()
         .contains("no Xbox profile"));
     let (_, ep) = mock(|m| m.xerr = Some(2148916238));
-    assert!(finish_sign_in(&ep, tokens())
-        .unwrap_err()
-        .contains("child account"));
+    let refused = finish_sign_in(&ep, tokens()).unwrap_err();
+    assert!(refused.contains("child account"), "{refused}");
+    assert!(refused.contains("2148916238"), "{refused}");
+    assert!(refused.contains("Microsoft family settings"), "{refused}");
     let (_, ep) = mock(|m| m.owns_game = false);
     assert_eq!(finish_sign_in(&ep, tokens()).unwrap_err(), DOES_NOT_OWN);
     let (_, ep) = mock(|m| m.no_profile = true);
@@ -2463,6 +2464,37 @@ fn a_status_read_gives_up_behind_a_long_operation() {
     assert!(session::lock_within(&other, Some(std::time::Duration::ZERO)).is_ok());
     drop(held);
     assert!(session::lock_within(&store, Some(std::time::Duration::from_secs(5))).is_ok());
+}
+
+/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                panic!("deliberately poisoned lock");
+            });
+            let _ = thread.join();
+        });
+    }));
+    assert!(lock.lock().is_err(), "the lock is poisoned");
+}
+
+#[test]
+fn a_poisoned_memory_store_and_operation_lock_recover() {
+    let store = MemoryStore::default();
+    store.set("kept", "secret").unwrap();
+    poison_lock(&store.0);
+    assert_eq!(store.get("kept").unwrap().as_deref(), Some("secret"));
+    store.set("next", "secret2").unwrap();
+    assert_eq!(store.get("next").unwrap().as_deref(), Some("secret2"));
+    store.delete("kept").unwrap();
+    assert!(store.get("kept").unwrap().is_none());
+    // The operation lock carries no state of its own: a poisoned one is taken again
+    // instead of failing every later account operation until the launcher restarts.
+    poison_lock(&store.1);
+    drop(session::lock(&store).unwrap());
+    assert!(session::lock_within(&store, Some(std::time::Duration::ZERO)).is_ok());
 }
 
 #[test]

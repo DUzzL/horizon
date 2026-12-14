@@ -49,6 +49,7 @@
     "horizon-antidupe": "platform",
     "horizon-chat-filter": "platform",
     "horizon-chunk-codec": "platform",
+    "horizon-chunk-native": "platform",
     "horizon-chunk-store": "platform",
     "horizon-dualsense": "platform",
     "horizon-hdr": "platform",
@@ -149,12 +150,20 @@
       "reason": "The optional `index` feature validates shader packages in the registry index; the portable crates take horizon-mod-package without it."
     }
   ],
+  "independent": [
+    {
+      "crates": [
+        "horizon-gameplay",
+        "horizon-client-gameplay"
+      ],
+      "reason": "Shared logical gameplay and client-only gameplay stay mutually independent (docs/architecture.md)."
+    }
+  ],
   "allowed": [
     "horizon-client -> horizon-anticheat",
     "horizon-client -> horizon-chat-filter",
     "horizon-client -> horizon-dualsense",
     "horizon-client -> horizon-friends",
-    "horizon-client -> horizon-hdr",
     "horizon-client -> horizon-optifine",
     "horizon-client -> horizon-shader-api",
     "horizon-client -> horizon-shaders",

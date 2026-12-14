@@ -150,6 +150,10 @@ impl ModBlockEntity {
     pub fn revision(&self) -> ModRevision {
         self.revision
     }
+    /// Borrow this block entity as a read-only [`BlockEntityDataView`].
+    pub fn data_view(&self) -> BlockEntityDataView<'_> {
+        BlockEntityDataView::from(self)
+    }
     /// A client's copy loads the tag the server sent (`loadWithComponents`
     /// in `ClientPacketListener.handleBlockEntityData`): `tag`'s fields
     /// replace its own of the same names. One it already has as sent is
@@ -212,6 +216,11 @@ pub struct ModContainer {
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
     pub menu: Option<String>,
+}
+
+impl ModContainer {
+    /// Maximum slot count supported by the byte-indexed block-entity `Items` NBT save format.
+    pub const MAX_SLOTS: usize = 256;
 }
 /// The fluid tanks of a mod block's block entity, in the container's shape:
 /// each tank's capacity in millibuckets, the tanks each face reaches, and

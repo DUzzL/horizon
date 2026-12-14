@@ -108,8 +108,9 @@ draw.terrain_model(self.belt, options)?;
 - Faces sample the animated block sprites, cull back faces and write colour and depth like
   opaque terrain. Light is the draw's own, raised by each quad's emission.
 - `material`: `Model` keeps each quad's `render_type` (solid, `cutout`, `cutout_mipped`), and
-  a translucent quad refuses the draw. `Solid`, `Cutout` (alpha under 0.1 discarded, no
-  mipmaps) and `CutoutMipped` (under 0.5, mipmapped) choose one material for all quads.
+  a translucent quad refuses the draw. `Solid`, `Cutout` (alpha under 0.1 discarded) and
+  `CutoutMipped` (under 0.5) choose one material for all quads; all three sample the block
+  atlas with mipmaps enabled (linear minification, nearest magnification).
 - `shade`: `Model` follows each quad's `shade` flag, `Off` turns directional shading off, and
   `Entity` shades every quad by the level's entity light directions. Full-bright light never
   turns shading off.
@@ -313,7 +314,11 @@ with its styles and the frame's light. Its RGB colour is opaque. Glowing text us
 light; `Some(0)` is a black outline, not an absent outline. `text` and `text_width`
 return the styled advance rounded up, as vanilla `Font.width` does. Use half that width
 to centre a line. Kept text retains its glyphs, including obfuscated glyph choices,
-until it is drawn again. Resource reload invalidates kept geometry.
+until it is drawn again. Kept block-entity geometry (`draw.keep()`) is invalidated
+when the dimension, block state, block entity, light, or font glyph cache changes;
+when resource packs reload, the renderer resets its atlas, or the world is left; or
+when the block entity goes undrawn for 100 game ticks (or game time jumps backwards)
+and is swept.
 
 Spinning parts use the client's animation clock: level-running texture ticks plus the
 level's partial tick, not the camera's partial tick or the server's day time. Pausing
@@ -340,8 +345,9 @@ water colour, including resource-pack water colormaps; other water indices retur
 A mod that colours things by the player's own textures without drawing them on the GPU
 (a map averaging each block's top, a software renderer) reads them with
 `sprite_pixels(&sprites)`. Find the sprites with `block_sprites` or `texture_sprites`;
-each answer is RGBA8, rows top to bottom, a square the arrays' edge on each side, so
-`rgba.len()` is edge × edge × 4. Resource packs are included. An animated sprite gives
+each answer is RGBA8, rows top to bottom, square (`rgba.len()` is edge × edge × 4):
+at the sprite's own native edge when it exceeded the arrays' chosen edge, and at the
+arrays' edge otherwise. Resource packs are included. An animated sprite gives
 the frame it starts on. A sprite past the arrays' layers gives `None`, and so does every
 sprite on a client that loaded no pixels.
 

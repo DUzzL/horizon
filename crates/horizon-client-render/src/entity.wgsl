@@ -356,7 +356,15 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         // clouds.fsh: alpha fades out towards the cloud fog end.
         return vec4(color.rgb, color.a * (1.0 - linear_fog(in.fog_distance.x, 0.0, globals.fog_ends.y)));
     }
-    if color.a < 0.1 || (in.cull != 0u && !front) { discard; }
+    // entity.fsh/item.fsh's ALPHA_CUTOUT tests the texel before the tint multiplies in,
+    // so a tint with alpha 0 (a bare-RGB dye default, #22148) never discards a cutout
+    // quad. Text (35, 39, 40), crumbling (11, 12), the portals (9, 10, whose colour
+    // above forced alpha 1) and translucent particles (15) keep the multiplied test
+    // their own shaders use (text.fsh/particle.fsh test color.a after the tint).
+    let cutout_alpha = select(texel.a, color.a,
+        in.overlay == 35u || in.overlay == 39u || in.overlay == 40u || in.overlay == 15u
+            || in.overlay == 11u || in.overlay == 12u || in.overlay == 9u || in.overlay == 10u);
+    if cutout_alpha < 0.1 || (in.cull != 0u && !front) { discard; }
     // entity.fsh calculateFinalColor: the overlay (hurt red, TNT white) over the
     // lit texture, then the lightmap, then the glint and fog.
     color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
@@ -424,8 +432,9 @@ fn celestial_color(in: Out) -> vec4<f32> {
     }
     let color = textureSample(atlas, atlas_sampler, in.uv) * in.color * in.light_color;
     if in.overlay == 45u {
-        // A Polytone custom particle drawn additively: the fog over its colour, as vanilla's
-        // particle.fsh, under the additive blend (no alpha cutout: its faint texels add up).
+        // An additive particle (mod `ParticleBlend::Additive` or Polytone `additive_translucent`):
+        // the fog over its colour, as vanilla's particle.fsh, under the additive blend (no alpha
+        // cutout: its faint texels add up).
         let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
                     linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
         return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);

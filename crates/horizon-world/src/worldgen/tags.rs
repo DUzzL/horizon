@@ -116,15 +116,11 @@ pub struct BuiltTags<T> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagBuildError {
-    TooManyTags,
-    DependencyDepth,
     HashTreeBucket,
 }
 impl std::fmt::Display for TagBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::TooManyTags => "tag definitions exceed 8192 entries",
-            Self::DependencyDepth => "tag dependency depth exceeds 256",
             Self::HashTreeBucket => "tag identifiers require an unsupported Java hash tree bucket",
         })
     }
@@ -185,9 +181,6 @@ impl TagDefinitions {
         &self,
         mut lookup: impl FnMut(&str, bool) -> Option<T>,
     ) -> Result<BuiltTags<T>, TagBuildError> {
-        if self.entries.len() > 8192 {
-            return Err(TagBuildError::TooManyTags);
-        }
         // DependencySorter owns a fresh default-sized HashMap. Required edges
         // are inserted for every tag before any optional edge is considered.
         // The resource loader creates keys with HashMap.computeIfAbsent,
@@ -215,11 +208,7 @@ impl TagDefinitions {
             .into_iter()
             .map(|(key, children)| Ok((key, java_bucket_order(children, 4)?)))
             .collect::<Result<BTreeMap<_, _>, TagBuildError>>()?;
-        let mut visited = BTreeSet::new();
-        let mut sorted = Vec::new();
-        for name in order {
-            visit(name, &edges, &mut visited, &mut sorted, 0)?;
-        }
+        let sorted = visit(order, &edges);
         let mut result: BuiltTags<T> = BuiltTags {
             tags: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -287,25 +276,41 @@ fn reaches<'a>(edges: &HashMap<&'a str, Vec<&'a str>>, from: &'a str, target: &s
     false
 }
 fn visit<'a>(
-    name: &'a str,
+    roots: impl IntoIterator<Item = &'a str>,
     edges: &BTreeMap<&'a str, Vec<&'a str>>,
-    visited: &mut BTreeSet<&'a str>,
-    sorted: &mut Vec<&'a str>,
-    depth: usize,
-) -> Result<(), TagBuildError> {
-    if !visited.insert(name) {
-        return Ok(());
+) -> Vec<&'a str> {
+    enum Step<'a> {
+        Enter(&'a str),
+        Exit(&'a str),
     }
-    if depth > 256 {
-        return Err(TagBuildError::DependencyDepth);
-    }
-    if let Some(children) = edges.get(name) {
-        for child in children {
-            visit(child, edges, visited, sorted, depth + 1)?;
+    let mut visited = HashSet::new();
+    let mut sorted = Vec::new();
+    let mut stack = Vec::new();
+    for root in roots {
+        if visited.contains(root) {
+            continue;
+        }
+        stack.push(Step::Enter(root));
+        while let Some(step) = stack.pop() {
+            #[cfg(test)]
+            crate::tag_layers::work_budget::check_step();
+            match step {
+                Step::Enter(name) if visited.insert(name) => {
+                    stack.push(Step::Exit(name));
+                    if let Some(children) = edges.get(name) {
+                        for &child in children.iter().rev() {
+                            if !visited.contains(child) {
+                                stack.push(Step::Enter(child));
+                            }
+                        }
+                    }
+                }
+                Step::Exit(name) => sorted.push(name),
+                Step::Enter(_) => {}
+            }
         }
     }
-    sorted.push(name);
-    Ok(())
+    sorted
 }
 fn hash(name: &str) -> u32 {
     let (namespace, path) = name.split_once(':').expect("canonical tag identifier");
@@ -314,32 +319,45 @@ fn hash(name: &str) -> u32 {
         .wrapping_add(java_string_hash(path.encode_utf16())) as u32;
     raw ^ (raw >> 16)
 }
+fn bucket_counts(hashes: &[u32], capacity: usize) -> Vec<u32> {
+    let mut counts = vec![0; capacity];
+    for &hash in hashes {
+        counts[hash as usize & (capacity - 1)] += 1;
+    }
+    counts
+}
 fn java_bucket_order<'a>(
     names: impl IntoIterator<Item = &'a str>,
     initial: usize,
 ) -> Result<Vec<&'a str>, TagBuildError> {
     let names: Vec<_> = names.into_iter().collect();
+    let hashes: Vec<u32> = names.iter().map(|name| hash(name)).collect();
     let mut capacity = initial;
-    for count in 1..=names.len() {
-        let bucket = hash(names[count - 1]) as usize & (capacity - 1);
-        let collisions = names[..count]
-            .iter()
-            .filter(|name| hash(name) as usize & (capacity - 1) == bucket)
-            .count();
-        if collisions >= 9 {
+    // Bucket occupancy of the prefix processed so far at the current
+    // capacity, rebuilt only when a doubling changes the capacity. This
+    // keeps the simulation of HashMap's resizing and treeify threshold
+    // linear instead of rescanning the prefix for every entry.
+    let mut counts = vec![0; capacity];
+    for (index, &entry_hash) in hashes.iter().enumerate() {
+        let count = index + 1;
+        let bucket = entry_hash as usize & (capacity - 1);
+        counts[bucket] += 1;
+        if counts[bucket] >= 9 {
             if capacity < 64 {
                 capacity *= 2;
+                counts = bucket_counts(&hashes[..count], capacity);
             } else {
                 return Err(TagBuildError::HashTreeBucket);
             }
         }
         if count > capacity * 3 / 4 {
             capacity *= 2;
+            counts = bucket_counts(&hashes[..count], capacity);
         }
     }
-    let mut ordered = names;
-    ordered.sort_by_key(|name| hash(name) as usize & (capacity - 1));
-    Ok(ordered)
+    let mut ordered: Vec<_> = names.into_iter().zip(hashes).collect();
+    ordered.sort_by_key(|&(_, entry_hash)| entry_hash as usize & (capacity - 1));
+    Ok(ordered.into_iter().map(|(name, _)| name).collect())
 }
 
 #[cfg(test)]
@@ -472,5 +490,132 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["minecraft:absent", "minecraft:also_absent"]
         );
+    }
+
+    #[test]
+    fn builds_more_than_8192_block_tag_definitions_in_full() {
+        let mut definitions = TagDefinitions::default();
+        for index in 0..8193 {
+            definitions
+                .apply_json(
+                    &format!("test:block_tag/{index}"),
+                    "fixture",
+                    &format!(r##"{{"values":["test:block/{index}"]}}"##),
+                )
+                .unwrap();
+        }
+        let built = definitions.build(|id, _| Some(id.to_owned())).unwrap();
+        assert_eq!(built.tags.len(), 8193);
+        assert!(built.missing.is_empty());
+        assert_eq!(built.tags["test:block_tag/0"], ["test:block/0"]);
+        assert_eq!(built.tags["test:block_tag/8192"], ["test:block/8192"]);
+    }
+
+    #[test]
+    fn builds_more_than_8192_fluid_tag_definitions_in_full() {
+        let mut definitions = TagDefinitions::default();
+        for index in 0..8193 {
+            definitions
+                .apply_json(
+                    &format!("test:fluid_tag/{index}"),
+                    "fixture",
+                    &format!(r##"{{"values":["test:fluid/{index}"]}}"##),
+                )
+                .unwrap();
+        }
+        let built = definitions
+            .build(|id, _| {
+                id.rsplit('/')
+                    .next()
+                    .and_then(|suffix| suffix.parse::<u32>().ok())
+            })
+            .unwrap();
+        assert_eq!(built.tags.len(), 8193);
+        assert!(built.missing.is_empty());
+        assert_eq!(built.tags["test:fluid_tag/0"], [0]);
+        assert_eq!(built.tags["test:fluid_tag/8192"], [8192]);
+    }
+
+    #[test]
+    fn builds_deep_tag_chain_in_large_bundle_preserving_order_and_missing_refusals() {
+        const CHAIN_LEN: usize = 300;
+        const TOTAL_TAGS: usize = 8193;
+
+        let mut definitions = TagDefinitions::default();
+        for index in 0..CHAIN_LEN {
+            let values = if index + 1 < CHAIN_LEN {
+                json!([
+                    format!("#test:chain/{}", index + 1),
+                    format!("test:item/{index}")
+                ])
+            } else {
+                json!([format!("test:item/{index}")])
+            };
+            definitions
+                .apply_json(
+                    &format!("test:chain/{index}"),
+                    "fixture",
+                    &json!({"values": values}).to_string(),
+                )
+                .unwrap();
+        }
+        definitions
+            .apply_json(
+                "test:broken_chain",
+                "fixture",
+                &json!({"values": ["#test:chain/0", "test:absent"]}).to_string(),
+            )
+            .unwrap();
+        definitions
+            .apply_json(
+                "test:depends_on_broken",
+                "fixture",
+                &json!({"values": ["#test:broken_chain", "test:item/ok"]}).to_string(),
+            )
+            .unwrap();
+        definitions
+            .apply_json(
+                "test:optional_on_broken",
+                "fixture",
+                &json!({"values": [{"id": "#test:broken_chain", "required": false}, "test:item/ok"]})
+                    .to_string(),
+            )
+            .unwrap();
+        for index in (CHAIN_LEN + 3)..TOTAL_TAGS {
+            definitions
+                .apply_json(
+                    &format!("test:extra/{index}"),
+                    "fixture",
+                    &json!({"values": [format!("test:item/extra/{index}")]}).to_string(),
+                )
+                .unwrap();
+        }
+
+        let built = definitions
+            .build(|id, _| (id != "test:absent").then(|| id.to_owned()))
+            .unwrap();
+        let expected_chain: Vec<String> = (0..CHAIN_LEN)
+            .rev()
+            .map(|index| format!("test:item/{index}"))
+            .collect();
+        assert_eq!(built.tags["test:chain/0"], expected_chain);
+        assert_eq!(built.tags["test:optional_on_broken"], ["test:item/ok"]);
+        assert!(!built.tags.contains_key("test:broken_chain"));
+        assert!(!built.tags.contains_key("test:depends_on_broken"));
+        assert_eq!(
+            built.missing["test:broken_chain"]
+                .iter()
+                .map(|entry| entry.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["test:absent"]
+        );
+        assert_eq!(
+            built.missing["test:depends_on_broken"]
+                .iter()
+                .map(|entry| entry.entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["test:broken_chain"]
+        );
+        assert_eq!(built.tags.len() + built.missing.len(), TOTAL_TAGS);
     }
 }

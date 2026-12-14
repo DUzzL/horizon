@@ -50,6 +50,19 @@ pub enum GuiDraw {
         tex: [i32; 2],
         color: u32,
     },
+    /// `blit(RenderPipelines.GUI_TEXTURED, id, x, y, uv[0], uv[1], w, h, src[0], src[1], tex[0], tex[1], color)`
+    /// for a standalone texture outside the GUI atlas (`assets/<namespace>/<path>`).
+    Texture {
+        id: mod_api::Identifier,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
     /// `fill(x0, y0, x1, y1, color)` with the corners sorted.
     Fill {
         x0: i32,
@@ -133,6 +146,7 @@ pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
+            | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
             | GuiDraw::Item { y, .. } => Some(y),
             GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
@@ -994,15 +1008,12 @@ fn paint_translated_with_scratch(
                 h,
                 color,
             } => {
-                batch.sprite_scaled(
-                    atlas,
-                    sprite,
-                    *x as f32,
-                    *y as f32,
-                    *w as f32,
-                    *h as f32,
-                    abgr(*color),
-                );
+                // A sprite the atlas lacks (a pack's portal particle
+                // texture that does not exist) draws as the missing
+                // sprite, as a stitched atlas answers, not nothing.
+                if let Some(r) = atlas.sprite_or_missing(sprite) {
+                    batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                }
             }
             GuiDraw::Blit {
                 texture,
@@ -1029,6 +1040,27 @@ fn paint_translated_with_scratch(
                 batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
+            GuiDraw::Texture {
+                id,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => {
+                batch.standalone_texture(
+                    atlas,
+                    id,
+                    [*x as f32, *y as f32, *w as f32, *h as f32],
+                    *uv,
+                    [src[0] as f32, src[1] as f32],
+                    [tex[0] as f32, tex[1] as f32],
+                    abgr(*color),
+                );
+            }
             GuiDraw::Fill {
                 x0,
                 y0,
@@ -1753,6 +1785,44 @@ mod tests {
             bytemuck::cast_slice::<HudVertex, u8>(&batch.vertices),
             bytemuck::cast_slice::<HudVertex, u8>(&expected.vertices),
         );
+    }
+
+    #[test]
+    fn an_atlas_sprite_the_atlas_lacks_draws_as_missing() {
+        let mut atlas = test_atlas();
+        let rect = |u0: f32| crate::hud::Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        atlas
+            .sprites
+            .insert("block/portal_known".into(), rect(0.25));
+        atlas
+            .sprites
+            .insert(crate::hud::MISSING_SPRITE.into(), rect(0.5));
+        let draw = |name: &str| GuiDraw::AtlasSprite {
+            sprite: Cow::Owned(name.to_owned()),
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            color: 0xFFFF_FFFF,
+        };
+        // A sprite the atlas has draws unchanged.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/portal_known")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.25, 0.0]);
+        // One it lacks (a pack's portal particle texture that does not
+        // exist) draws as the missing sprite, not nothing.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/does_not_exist")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.5, 0.0]);
     }
 
     #[test]

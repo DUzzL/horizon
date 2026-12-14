@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,8 +32,9 @@ POSIX_BASH = BASH is not None and not (
     os.name == "nt" and os.path.basename(os.path.dirname(os.path.normcase(BASH))) in ("system32", "windowsapps"))
 
 
-def args(host="local", quick=False, harnesses=False):
-    return argparse.Namespace(host=host, quick=quick, harnesses=harnesses)
+def args(host="local", quick=False, harnesses=False, serial_python_tests=False):
+    return argparse.Namespace(host=host, quick=quick, harnesses=harnesses,
+                              serial_python_tests=serial_python_tests)
 
 
 # The fake cargo: `cargo metadata` answers an empty workspace, anything else prints its arguments.
@@ -64,6 +67,27 @@ class GitChangedPathsTests(unittest.TestCase):
     def commit(self):
         self.git("add", ".")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+
+    def test_review_step_runs_checker_and_rejects_uncommitted_then_invalid_records(self):
+        self.write("source.rs", "fn fixture() {}\n")
+        checker = pr_ready.__file__.replace("pr_ready.py", "check_security_review.py")
+        self.write("tools/check_security_review.py", Path(checker).read_text(encoding="utf-8"))
+        self.commit()
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("docs/security-reviews/invalid.json", "{}\n")
+        steps = pr_ready.plan(args(quick=True), "unrelated-moving-ref", {"docs/security-reviews/invalid.json"},
+                              {}, set(), {}, review_base=base)
+        step = next(step for step in steps if step.name == "Scoped review records")
+        self.assertEqual(step.where, "here")
+        self.assertIsNone(step.skip)
+        for committed, message in ((False, "uncommitted review records"), (True, "expected fields")):
+            with self.subTest(committed=committed):
+                if committed:
+                    self.commit()
+                command = [sys.executable, *shlex.split(step.command)[1:]]
+                result = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks and FIFO")
     def test_revision_snapshot_never_reads_symlink_targets_or_nonregular_files(self):
@@ -874,6 +898,115 @@ class PrReadyTests(unittest.TestCase):
         with mock.patch.object(pr_ready, "run_script", run_script):
             pr_ready.run_checks(steps, "local", verbose=True)
         self.assertEqual(runs[0], ("python", False))
+
+    def test_unittest_passed_aggregates_multiple_worker_results(self):
+        multi = (
+            "Ran 3 tests in 0.1s\n\nOK (skipped=1)\n"
+            "Ran 4 tests in 0.2s\n\nFAILED (failures=1, expected failures=1)\n"
+        )
+        self.assertEqual(
+            pr_ready.unittest_passed(multi),
+            "7 run, FAILED (failures=1, skipped=1, expected failures=1)",
+        )
+        combined = (
+            "=== FAIL: tests/test_bad.py ===\n"
+            "Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n\n"
+            "Ran 10 tests across 3 files in 0.4s\n\n"
+            "FAILED (failures=1, skipped=2)\n"
+            "Failed files: tests/test_bad.py\n"
+        )
+        self.assertEqual(
+            pr_ready.unittest_passed(combined),
+            "10 run, FAILED (failures=1, skipped=2); failed: tests/test_bad.py",
+        )
+
+    def test_parallel_python_tests_aggregates_counts_and_names_failing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tests_dir = Path(directory) / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_alpha.py").write_text(
+                "import unittest\n"
+                "class Alpha(unittest.TestCase):\n"
+                "    def test_one(self): self.assertTrue(True)\n"
+                "    def test_two(self): self.assertTrue(True)\n"
+                "    @unittest.skip('n/a')\n"
+                "    def test_three(self): pass\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "test_beta.py").write_text(
+                "import unittest\n"
+                "class Beta(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "test_empty.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            step = pr_ready.Step("Python tests", "python3 -m unittest discover -s tests",
+                                 where="here", summary=pr_ready.unittest_passed)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                pr_ready.run_python_tests(step, verbose=False, tests_dir=tests_dir, max_workers=2)
+            self.assertEqual(step.status, "pass")
+            self.assertEqual(step.detail, "4 run, OK (skipped=1)")
+
+            (tests_dir / "test_gamma.py").write_text(
+                "import unittest\n"
+                "class Gamma(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertTrue(True)\n"
+                "    def test_boom(self): self.fail('expected boom')\n",
+                encoding="utf-8",
+            )
+            failing = pr_ready.Step("Python tests", "python3 -m unittest discover -s tests",
+                                    where="here", summary=pr_ready.unittest_passed)
+            verbose_stderr = io.StringIO()
+            with contextlib.redirect_stderr(verbose_stderr):
+                pr_ready.run_python_tests(failing, verbose=True, tests_dir=tests_dir, max_workers=2)
+            self.assertEqual(failing.status, "fail")
+            self.assertIn("6 run, FAILED (failures=1, skipped=1)", failing.detail)
+            self.assertIn("tests/test_gamma.py", failing.detail)
+            self.assertIn("=== FAIL: tests/test_gamma.py ===", failing.output)
+            self.assertIn("=== tests/test_alpha.py ===", verbose_stderr.getvalue())
+            self.assertIn("Failed files: tests/test_gamma.py", verbose_stderr.getvalue())
+
+    def test_serial_python_tests_flag_uses_single_process_discovery(self):
+        with mock.patch.object(pr_ready, "affected_here", return_value=[]):
+            parallel_steps = pr_ready.plan(args(), "origin/main", {"README.md"}, PACKAGES, LIBRARIES, DEPENDENCIES)
+            serial_steps = pr_ready.plan(args(serial_python_tests=True), "origin/main", {"README.md"},
+                                         PACKAGES, LIBRARIES, DEPENDENCIES)
+        parallel_step = {step.name: step for step in parallel_steps}["Python tests"]
+        serial_step = {step.name: step for step in serial_steps}["Python tests"]
+        self.assertFalse(parallel_step.serial)
+        self.assertTrue(serial_step.serial)
+
+        parallel_calls = []
+        with mock.patch.object(pr_ready, "run_python_tests",
+                               side_effect=lambda step, verbose, env=None: parallel_calls.append(step.name)):
+            pr_ready.run_script([parallel_step], "local", verbose=False)
+        self.assertEqual(parallel_calls, ["Python tests"])
+
+        # Serial fallback on Windows dispatches to single-process unittest discover instead of parallel workers.
+        seen_commands = []
+
+        class FakeProcess:
+            returncode = 0
+            stdout = iter(["Ran 2 tests in 0.01s\n", "\n", "OK\n"])
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+
+        def fake_popen(command, **kwargs):
+            seen_commands.append(command)
+            return FakeProcess()
+
+        with mock.patch.object(pr_ready, "run_python_tests",
+                               side_effect=AssertionError("serial fallback must not use parallel workers")), \
+                mock.patch.object(pr_ready.process_tree, "popen", side_effect=fake_popen), \
+                mock.patch.object(pr_ready.process_tree, "wait"), \
+                mock.patch.object(pr_ready.process_tree, "ended"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            pr_ready.run_windows([serial_step], verbose=False)
+        self.assertEqual(seen_commands, [[pr_ready.sys.executable, "-m", "unittest", "discover", "-s", "tests"]])
+        self.assertEqual(serial_step.status, "pass")
+        self.assertEqual(serial_step.detail, "2 passed")
 
 
 if __name__ == "__main__":
