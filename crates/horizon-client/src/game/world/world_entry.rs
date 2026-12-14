@@ -132,6 +132,7 @@ impl Game<'_> {
             }
             Some(PendingWorldEntry::Server {
                 address,
+                server_name,
                 name,
                 cookies,
                 lan,
@@ -141,7 +142,14 @@ impl Game<'_> {
                 if quick_play {
                     self.connect_quick_play(&address, &name)?;
                 } else {
-                    self.connect_server_with_options(&address, &name, cookies, lan, realm)?;
+                    self.connect_server_with_options(
+                        &address,
+                        &name,
+                        cookies,
+                        lan,
+                        realm,
+                        server_name.as_deref(),
+                    )?;
                 }
             }
             Some(PendingWorldEntry::StudioReplay(path)) => {
@@ -358,6 +366,14 @@ impl Game<'_> {
             .get(horizon_client::mobs::ai::CAN_BREATHE_UNDER_WATER)
             .is_some_and(|members| members.contains("minecraft:player"))
     }
+    /// `EntityType.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)` for a player: a
+    /// kinetic spear's stab does not dismount it. Vanilla's tag doesn't list
+    /// `minecraft:player`; a data pack can add it.
+    pub(in crate::game) fn player_cannot_be_dismounted_by_item_usage(&self) -> bool {
+        self.entity_type_tags()
+            .get("minecraft:cannot_be_dismounted_by_item_usage")
+            .is_some_and(|members| members.contains("minecraft:player"))
+    }
     pub(super) fn recipes(&self) -> &Recipes {
         match &self.world_tables {
             Some(t) => &t.recipes,
@@ -390,7 +406,7 @@ impl Game<'_> {
         reload: bool,
         root: &std::path::Path,
     ) -> Result<(
-        Option<WorldTables>,
+        Option<Arc<WorldTables>>,
         horizon_client::health::HealthResources,
         Option<mod_api::DatapackRegistrySet>,
     )> {
@@ -625,7 +641,7 @@ impl Game<'_> {
         drop(registries);
         conditions.check_errors()?;
         Ok((
-            Some(WorldTables {
+            Some(Arc::new(WorldTables {
                 conditions,
                 movement,
                 climbing,
@@ -638,7 +654,7 @@ impl Game<'_> {
                 reload_sources,
                 data_maps,
                 pack_tags,
-            }),
+            })),
             health,
             datapack_registries,
         ))

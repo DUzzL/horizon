@@ -637,8 +637,20 @@ fn server_inventory_operations_take_a_server_host(
 #[allow(dead_code)]
 fn delayed_tasks_take_a_server_host(
     host: &mut dyn ServerHost,
-) -> (Result<TaskId, ScheduleError>, bool) {
-    (host.schedule_task(20, 7), host.cancel_task(TaskId(1)))
+    entity: EntityRef,
+    chunk: ChunkRef,
+) -> (
+    Result<TaskId, ScheduleError>,
+    Result<Option<TaskId>, ScheduleError>,
+    Result<TaskId, ScheduleError>,
+    bool,
+) {
+    (
+        host.schedule_task(20, 7),
+        host.schedule_entity_task(entity, 20, 8),
+        host.schedule_chunk_task(chunk, 20, 9),
+        host.cancel_task(TaskId(1)),
+    )
 }
 
 /// Compile-only: a mod reads a level's dimension type, and registers a dimension with its own.
@@ -685,10 +697,12 @@ fn client_heights_take_a_client_host(host: &dyn ClientHost) -> Result<Vec<Option
     host.client_surface_heights(&[(0, 0), (16, -16)], Heightmap::MotionBlocking)
 }
 
-/// Compile-only: a corner HUD asks whether F3 takes its corner.
+/// Compile-only: a corner HUD asks whether F3 takes its corner or whether the debug overlay draws,
+/// and decodes a packed map pixel to shaded RGBA bytes on any host.
 #[allow(dead_code)]
-fn corner_hud_asks_for_its_corner(host: &dyn ClientHost) -> bool {
-    host.native_corner_shown(Corner::TopLeft)
+fn corner_hud_asks_for_its_corner(host: &dyn ClientHost, any: &dyn Host, packed: u8) -> bool {
+    let _: Option<[u8; 4]> = any.block_states().map_color_rgba(packed);
+    host.native_corner_shown(Corner::TopLeft) && !host.debug_overlay_visible()
 }
 
 /// Compile-only: an official extra's port reads its old `horizon-extras.txt` settings.
@@ -706,13 +720,17 @@ fn camera_entity_takes_a_client_host(host: &mut dyn ClientHost, mob: EntityRef) 
     moved && own.is_some()
 }
 
-/// Compile-only: a client mod reads the open inventory screen's slot boxes through its menu handle.
+/// Compile-only: a client mod reads the open inventory screen's slot boxes and creative catalog
+/// cells through its menu handle.
 #[allow(dead_code)]
 fn menu_slot_boxes_take_a_client_host(
     host: &dyn ClientHost,
     menu: MenuRef,
-) -> Option<Vec<Option<[f32; 4]>>> {
-    menu.slot_boxes(host)
+) -> (
+    Option<Vec<Option<[f32; 4]>>>,
+    Option<Vec<([f32; 4], Option<ItemStack>)>>,
+) {
+    (menu.slot_boxes(host), menu.creative_catalog(host))
 }
 
 /// Compile-only: the world data, tick, sky and sight queries as a mod calls them, the reads on any
@@ -786,6 +804,7 @@ fn entity_queries_take_a_shared_host(read: &dyn Host, entity: EntityRef) {
     let _: Option<ClipHit> = entity.pick(read, 4.5);
     let _: Option<bool> = entity.is_multipart(read);
     let _: Option<Vec<EntityRef>> = entity.parts(read);
+    let _: Option<ItemStack> = entity.pick_result(read);
 }
 
 /// Compile-only: what a spawn-control mod's rules read, the entity type's class, the sky from

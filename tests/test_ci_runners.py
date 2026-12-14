@@ -910,18 +910,20 @@ class VerifyGateTests(unittest.TestCase):
                                                "MOD_API": "${{ steps.rust.outputs.mod_api }}",
                                                "WINDOWS_WASM_CACHE": "${{ steps.rust.outputs.windows_wasm_cache }}"})
 
-    def test_windows_cache_tests_run_natively_only_on_selected_pull_requests(self):
+    def test_windows_cache_and_store_tests_run_natively_only_on_selected_pull_requests(self):
         job = self.jobs[WINDOWS_WASM_JOB]
         self.assertEqual(job["needs"], "verify-scope")
         self.assertEqual(job["if"],
                          "github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'")
         self.assertEqual(job["runs-on"], "windows-latest")
         self.assertEqual(job["permissions"], {"contents": "read"})
-        checkout, version, toolchain, test = job["steps"]
+        checkout, version, toolchain, test, store_test = job["steps"]
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertIn("tools/ci/rust-version", version["run"])
         self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc")
         self.assertEqual(test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache")
+        self.assertEqual(store_test["env"]["CARGO_PROFILE_TEST_OPT_LEVEL"], "2")
+        self.assertEqual(store_test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support")
 
     def test_verify_requires_the_windows_cache_result_only_on_selected_pull_requests(self):
         for event in ("push", "merge_group", "workflow_dispatch"):
@@ -1084,6 +1086,23 @@ class InstallRustTests(unittest.TestCase):
         # The bound runs as root, so it can stop apt-get and the dpkg it starts, not only sudo.
         self.assertIn("sudo timeout -k 30 300 apt-get update", result.stdout)
         self.assertIn(f"sudo timeout -k 30 300 {install}", result.stdout)
+
+    def test_update_fetches_only_binary_indexes(self):
+        # #20384: translations, AppStream Components, command-not-found and deb-src Sources are not inputs to the
+        # binary install, so the bounded update switches each off; the install invocation itself stays unchanged.
+        result = self.install("libudev-dev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        updates = [line for line in lines if "apt-get update" in line]
+        installs = [line for line in lines if "apt-get install" in line]
+        self.assertTrue(updates, result.stdout)
+        self.assertTrue(installs, result.stdout)
+        for option in ("-o Acquire::Languages=none",
+                       "-o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false"):
+            self.assertTrue(all(option in line for line in updates), updates)
+            self.assertTrue(all(option not in line for line in installs), installs)
 
     def test_a_rustup_failure_still_reaps_apt_and_shows_it(self):
         result = self.install("libudev-dev", FAKE_RUSTUP="3", FAKE_APT_SLEEP="1")

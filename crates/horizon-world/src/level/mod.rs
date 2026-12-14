@@ -423,8 +423,8 @@ pub enum LevelEvent {
     /// hatched into tadpoles; the block is already destroyed), `"portal_spawn"`
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
-    /// `"golem"` (a carved pumpkin was placed; the caller builds the golem
-    /// its blocks complete).
+    /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
+    /// the caller builds the golem its blocks complete).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -493,12 +493,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         vanilla
     }
-
     /// `WorldBorder.isWithinBounds(BlockPos)` for block movement.
     fn within_world_border(&self, _pos: BlockPos) -> bool {
         true
     }
-
     /// Whether a hopper may pick up this dropped item stack. The default allows.
     fn allow_hopper_pickup_item(&self, _pos: BlockPos, _item: &str, _count: u32) -> bool {
         true
@@ -749,6 +747,21 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _handled: &mut bool,
     ) {
     }
+    /// `BlockBehaviour.onPlace` from `LevelChunk.setBlockState` on a server, before the placed
+    /// block's own `onPlace` runs. The level may change blocks (`Behaviours::set_block` with
+    /// `ticks`); setting `handled` skips the block's own `onPlace`. A level that changed the block
+    /// without setting `handled` must put the block's state as it is now in `state`: the block's
+    /// own `onPlace` then runs only if it is still the placed block. The default does nothing.
+    fn before_on_place(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: &mut BlockStateId,
+        _old: BlockStateId,
+        _moved: bool,
+        _handled: &mut bool,
+    ) {
+    }
     /// `BlockState.tick` from `ServerLevel.tickBlock` (a due scheduled tick
     /// whose block is still there), before the block handles it. The level
     /// may change the block (`Behaviours::set_block` with `ticks`); setting
@@ -963,6 +976,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn before_smoke_source(&self, _state: BlockStateId, _smoke: &mut Option<bool>) {}
     /// `getBlockState`. Unloaded or out-of-bounds positions read as air.
     fn block_state(&self, pos: BlockPos) -> BlockStateId;
+    /// The six cardinal neighbour block states of `pos` in [`Direction::ALL`] order.
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        Direction::ALL.map(|d| self.block_state(update::rel(pos, d)))
+    }
     /// Storage write (`LevelChunkSection.setBlockState`). Returns the previous
     /// state, or None when nothing could be stored (unloaded chunk).
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId>;
@@ -1026,6 +1043,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     }
     /// `DimensionType.infiniburn` resolved once for this level; None lets the fire tick resolve the tag from the bundle.
     fn infiniburn(&self) -> Option<&data::BlockSet> {
+        None
+    }
+    /// `#horizon:golem_heads` resolved once for this level; `None` leaves vanilla carved pumpkins as the only heads.
+    fn golem_heads(&self) -> Option<&data::BlockSet> {
         None
     }
     /// The level's dimension type.
@@ -1387,6 +1408,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn day_time(&self) -> i64 {
         6000
     }
+    /// `EnvironmentAttributes.EYEBLOSSOM_OPEN` at `pos`
+    /// (`EyeblossomBlock.tryChangingState`, `FlowerPotBlock.randomTick`):
+    /// `Some(true)` opens, `Some(false)` closes, `None` (`TriState.DEFAULT`,
+    /// outside the day timeline) leaves the flower as it is. The default is
+    /// the built-in `minecraft:day` timeline's window (12600..23401); a level
+    /// sampling its own environment attributes — a data pack's timeline,
+    /// biome or dimension layer included — overrides it.
+    fn eyeblossom_open(&self, _pos: BlockPos) -> Option<bool> {
+        eyeblossom_open_window(self.dimension_type(), self.day_time())
+    }
+}
+
+/// The built-in `minecraft:day` timeline's `EYEBLOSSOM_OPEN` window (open
+/// from 12600 to 23400), `None` where the timeline is absent: the answer
+/// [`LevelAccess::eyeblossom_open`]'s default gives.
+pub(crate) fn eyeblossom_open_window(facts: &DimensionFacts, day_time: i64) -> Option<bool> {
+    facts
+        .has_timeline("minecraft:day")
+        .then(|| (12600..23401).contains(&day_time.rem_euclid(24000)))
 }
 
 /// Raw brightness as `Level.getRawBrightness(pos, skyDarken)`.
@@ -2200,8 +2240,6 @@ mod dimension_key_tests {
         assert_eq!(vanilla_sea_level(custom), 63);
     }
 }
-
 #[cfg(test)]
 mod block_entity_neighbor_tests;
-
 mod piston_reactions;

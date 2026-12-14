@@ -54,6 +54,22 @@ impl GuestStation {
     }
 }
 
+#[cfg(test)]
+impl GuestStation {
+    /// A loom's menu open in `window`, for tests that only ask which windows are open.
+    pub(super) fn open_for_test(window: i32) -> Self {
+        Self {
+            window,
+            state: 0,
+            kind: StationKind::Loom,
+            pos: [0, 64, 0],
+            menu: Box::new(Menu::new(Kind::Loom)),
+            sent_data: Vec::new(),
+            last_sound: 0,
+        }
+    }
+}
+
 /// A guest's open lectern: `LecternMenu` over the block entity, made on the
 /// menu engine for each click (`Game::lectern_menu`).
 pub(super) struct GuestLectern {
@@ -62,6 +78,19 @@ pub(super) struct GuestLectern {
     pub(super) key: (i32, i32, i32),
     /// The book and page the client was last sent (`broadcastChanges`).
     sent: Option<(Option<ItemStack>, i32)>,
+}
+
+#[cfg(test)]
+impl GuestLectern {
+    /// A lectern open in `window`, for tests that only ask which windows are open.
+    pub(super) fn open_for_test(window: i32) -> Self {
+        Self {
+            window,
+            state: 0,
+            key: (0, 64, 0),
+            sent: None,
+        }
+    }
 }
 
 /// The `MenuType`, the engine's menu and the input slots
@@ -122,22 +151,14 @@ impl Game<'_> {
         // Likewise GrindstoneMenu's result onTake.
         menu.grind_hook = kind == Kind::Grindstone && hooked;
         menu.item_smithed_hook = kind == Kind::Smithing && hooked;
-        if kind == Kind::Enchanting {
-            // Player.enchantmentSeed, made when first needed.
-            let needs_seed = self
+        if kind == Kind::Enchanting
+            && let Some(seed) = self
                 .lan
                 .as_ref()
-                .and_then(|host| host.hub.guests.iter().find(|g| g.conn == conn))
-                .is_some_and(|g| g.xp_seed == 0);
-            let drawn = needs_seed.then(|| self.world.random.next_int());
-            if let Some(host) = self.lan.as_mut() {
-                let _ = host.hub.update_guest(conn, |g| {
-                    if let Some(drawn) = drawn {
-                        g.xp_seed = drawn;
-                    }
-                    menu.data[3] = g.xp_seed;
-                });
-            }
+                .and_then(|host| host.hub.guest(conn))
+                .map(|g| g.xp_seed)
+        {
+            menu.data[3] = seed;
         }
         if kind == Kind::Beacon {
             menu.data = self.beacon_data(pos).to_vec();
@@ -733,21 +754,25 @@ impl Game<'_> {
             )
         });
         // Player.onEnchantmentPerformed, and EnchantmentMenu's awardStat(ENCHANT_ITEM).
-        self.as_guest(conn, |game| {
+        // A refused turn (the guest is gone, or already active in a nested one)
+        // rolls the enchant back entirely: nothing above has mutated the menu,
+        // the guest's seed, or the items, so return before the seed draw, the
+        // lapis debit, the item replacement, and the offer refresh below.
+        let Some(new_seed) = self.as_guest(conn, |game| {
             game.enchantment_performed(need);
+            let seed = game.next_enchantment_seed();
             game.award_custom_stat("enchant_item", 1);
             if let Some(given) = &given {
                 game.native_player_enchant_item(uuid, entity_id, &enchanted, given);
             }
             // CriteriaTriggers.ENCHANTED_ITEM, with the levels it cost.
             game.trigger_enchanted_item(&enchanted, need);
-        });
-        let new_seed = self.world.random.next_int();
+            seed
+        }) else {
+            return;
+        };
         if let Some(host) = self.lan.as_mut() {
-            {
-                let value = new_seed;
-                host.hub.guests.update(gi, |guest| guest.xp_seed = value);
-            }
+            host.hub.guests.update(gi, |guest| guest.xp_seed = new_seed);
         }
         let env = self.menu_env();
         let lapis = gs.menu.slot(1).cloned().filter(|_| !creative).map(|mut l| {
@@ -1311,7 +1336,7 @@ impl Game<'_> {
         if select_sound {
             self.beacon_sound(pos, "minecraft:block.beacon.power_select");
         }
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
 
     /// `ServerPlayer.doTick`'s `stillValid`: a guest's station closes once its
@@ -1590,6 +1615,9 @@ mod quarantine_tests {
 #[cfg(test)]
 #[path = "lan_stations/portable_anvil_tests.rs"]
 mod portable_anvil_tests;
+#[cfg(test)]
+#[path = "lan_stations/refused_enchant_tests.rs"]
+mod refused_enchant_tests;
 #[cfg(test)]
 #[path = "lan_stations/stonecutter_stand_in_tests.rs"]
 mod stonecutter_stand_in_tests;

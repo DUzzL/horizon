@@ -11,6 +11,9 @@ use horizon_core::nbt::Tag;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[path = "scoreboard_sync.rs"]
+pub mod sync;
+
 /// A text component in its JSON form (what `ComponentSerialization` holds).
 pub type Comp = Value;
 
@@ -576,9 +579,18 @@ pub fn teams_allied(own: Option<&Team>, other: Option<&Team>) -> bool {
 /// `Entity.doTeamsAllowDamage`: an entity may hurt another unless they are
 /// allies on a team without friendly fire (also `Player.canHarmPlayer`).
 pub fn teams_allow_damage(own: Option<&Team>, other: Option<&Team>) -> bool {
+    team_names_allow_damage(
+        own.map(|t| (t.name.as_str(), t.allow_friendly_fire)),
+        other.map(|t| (t.name.as_str(), t.allow_friendly_fire)),
+    )
+}
+
+/// [`teams_allow_damage`] over (team name, `allowFriendlyFire`) pairs, for a
+/// caller that carries only those two facts about each side's team.
+pub fn team_names_allow_damage(own: Option<(&str, bool)>, other: Option<(&str, bool)>) -> bool {
     match own {
         None => true,
-        Some(t) => !teams_allied(own, other) || t.allow_friendly_fire,
+        Some((name, friendly)) => !matches!(other, Some((other, _)) if other == name) || friendly,
     }
 }
 /// `EntitySelector.pushableBy(entity).test(input)` on the server (or for the
@@ -850,7 +862,11 @@ impl Default for Scoreboard {
     }
 }
 fn ranked<T>(items: &mut [T], order: &OpenOrder, name: impl Fn(&T) -> &str) {
-    let rank: BTreeMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    let rank: BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
     items.sort_by_key(|t| rank.get(name(t)).copied().unwrap_or(usize::MAX));
 }
 impl Scoreboard {
@@ -1097,7 +1113,7 @@ impl Scoreboard {
     }
     /// `getTrackedPlayers` (`playerScores.keySet().stream()`).
     pub fn tracked(&self) -> Vec<String> {
-        self.holder_order.stream().map(str::to_owned).collect()
+        self.holder_order.stream().cloned().collect()
     }
     /// Every holder on a team (`teamsByPlayer.keySet()`).
     pub fn team_members(&self) -> impl Iterator<Item = &str> {
@@ -1229,7 +1245,7 @@ impl Scoreboard {
             })
             .collect();
         let mut scores = Vec::new();
-        for owner in self.holder_order.stream() {
+        for owner in self.holder_order.stream().map(String::as_str) {
             let Some(per) = self.scores.get(owner) else {
                 continue;
             };

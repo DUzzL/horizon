@@ -71,6 +71,9 @@ impl OrderedTicks {
 /// The batches of the other kinds, in the order they tick.
 #[derive(Clone, Copy)]
 pub(super) enum Batch {
+    /// The stands tick at this batch, except the ones an earlier shulker
+    /// can reach, which tick after the mobs instead, behind its lid push
+    /// (`late_armor_stand_joins` in `tick_world`).
     ArmorStands,
     Boats,
     Carts,

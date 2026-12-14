@@ -90,6 +90,32 @@ fn same_levels(a: &Levels, b: &Levels) -> bool {
     a.len() == b.len() && a.iter().all(|entry| b.contains(entry))
 }
 
+/// A writable page's filtered text in a filtered list: an empty or short
+/// list (or a `None` entry) has none for that page.
+fn writable_filtered_at(filtered: &[Option<String>], i: usize) -> Option<&str> {
+    filtered.get(i).and_then(Option::as_deref)
+}
+/// `Filterable` equality for writable pages: the raw pages are compared by
+/// the caller, and their filtered halves page by page, so two books whose
+/// pages differ only in filtered text are not equal (vanilla's record
+/// `Filterable` equality), while an empty filtered list equals an all-`None`
+/// one of the same length.
+fn same_writable_filtered(a: &[Option<String>], b: &[Option<String>], pages: usize) -> bool {
+    (0..pages).all(|i| writable_filtered_at(a, i) == writable_filtered_at(b, i))
+}
+/// The stored form of a decoded filtered list: empty when no page has
+/// filtered text, otherwise one entry per page.
+fn normalized_writable_filtered(
+    mut filtered: Vec<Option<String>>,
+    pages: usize,
+) -> Vec<Option<String>> {
+    filtered.truncate(pages);
+    if filtered.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    filtered.resize_with(pages, || None);
+    filtered
+}
 /// A hash agreeing with [`same_levels`]: in no particular order for a list of distinct ids,
 /// as the list is for one repeating an id.
 fn hash_levels<H: Hasher>(levels: &Levels, state: &mut H) {
@@ -146,8 +172,14 @@ pub struct StackData {
     pub fireworks: Option<(u8, Vec<crate::firework::FireworkExplosion>)>,
     /// `minecraft:map_id` (filled maps).
     pub map_id: Option<i32>,
-    /// `minecraft:writable_book_content` pages.
+    /// `minecraft:writable_book_content` pages: each page's raw text (the
+    /// `Filterable<String>` half a writable book shows when editing).
     pub writable_pages: Vec<String>,
+    /// Each writable page's filtered text (`Filterable::filtered`), one per
+    /// page, or empty when no page has one. Kept apart from the raw pages so
+    /// a server's filtered wording survives a round trip, as in vanilla's
+    /// `WritableBookContent(List<Filterable<String>>)`.
+    writable_filtered: Vec<Option<String>>,
     /// `minecraft:written_book_content`.
     pub written: Option<WrittenBook>,
     /// `minecraft:banner_patterns` (banners and shields).
@@ -200,6 +232,7 @@ impl PartialEq for StackData {
             fireworks,
             map_id,
             writable_pages,
+            writable_filtered,
             written,
             banner_patterns,
             base_color,
@@ -232,6 +265,11 @@ impl PartialEq for StackData {
             && *fireworks == rhs.fireworks
             && *map_id == rhs.map_id
             && *writable_pages == rhs.writable_pages
+            && same_writable_filtered(
+                writable_filtered,
+                &rhs.writable_filtered,
+                writable_pages.len(),
+            )
             && *written == rhs.written
             && *banner_patterns == rhs.banner_patterns
             && *base_color == rhs.base_color
@@ -268,6 +306,7 @@ impl Hash for StackData {
             fireworks,
             map_id,
             writable_pages,
+            writable_filtered,
             written,
             banner_patterns,
             base_color,
@@ -305,6 +344,14 @@ impl Hash for StackData {
         fireworks.hash(state);
         map_id.hash(state);
         writable_pages.hash(state);
+        // The filtered half, per page, so the hash agrees with the equality
+        // above whatever form (empty, short, padded) the list is in.
+        for i in 0..writable_pages.len() {
+            writable_filtered
+                .get(i)
+                .and_then(Option::as_deref)
+                .hash(state);
+        }
         written.hash(state);
         banner_patterns.hash(state);
         base_color.hash(state);
@@ -413,6 +460,27 @@ impl StackData {
     /// The saved kinetic component and its decoded rendering timing.
     pub fn kinetic_weapon(&self) -> Option<&crate::kinetic_weapon::KineticComponent> {
         self.kinetic_weapon.as_ref()
+    }
+    /// Each writable page's filtered text, one per page of
+    /// [`Self::writable_pages`], or empty when no page has one.
+    pub fn writable_filtered(&self) -> &[Option<String>] {
+        &self.writable_filtered
+    }
+    /// Replace the writable pages with fresh, unfiltered ones: editing a
+    /// book (or signing it away) sets new pages, so no filtered wording from
+    /// the pages they replace survives (`ServerGamePacketListenerImpl`'s
+    /// `updateBookContents`/`signBook` build new `Filterable` values).
+    pub fn set_writable_pages(&mut self, pages: Vec<String>) {
+        self.writable_pages = pages;
+        self.writable_filtered = Vec::new();
+    }
+    /// Whether two stacks' writable pages carry the same filtered text.
+    pub(crate) fn writable_filtered_matches(&self, other: &Self) -> bool {
+        same_writable_filtered(
+            &self.writable_filtered,
+            &other.writable_filtered,
+            self.writable_pages.len(),
+        )
     }
     /// A preserved component's saved value.
     pub fn other(&self, id: &str) -> Option<&Tag> {
@@ -714,16 +782,21 @@ impl ItemStack {
     }
     /// `ItemStack.get(DataComponents.TOOLTIP_STYLE)`: the `Identifier` naming
     /// the tooltip background and frame sprites (`tooltip/<path>_background`
-    /// and `_frame`); None when absent or removed.
-    pub fn tooltip_style(&self) -> Option<String> {
-        let data = self.data()?;
-        if data.other("!minecraft:tooltip_style").is_some() {
-            return None;
+    /// and `_frame`), from the stack's own patch first and then its item
+    /// definition's default; None when absent or removed (`!minecraft:tooltip_style`).
+    pub fn tooltip_style(&self, info: Option<&ItemInfo>) -> Option<String> {
+        if let Some(data) = self.data() {
+            if data.other("!minecraft:tooltip_style").is_some() {
+                return None;
+            }
+            if let Some(value) = data.other("minecraft:tooltip_style") {
+                return match value {
+                    Tag::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                };
+            }
         }
-        match data.other("minecraft:tooltip_style")? {
-            Tag::String(s) => Some(s.to_string_lossy()),
-            _ => None,
-        }
+        info.and_then(|info| info.tooltip_style.clone())
     }
     /// Whether the stack carries component `id`: its own data sets it, or its item has it by
     /// default and the stack's changes don't remove it (a `!id` entry). Reads the live
@@ -1026,7 +1099,8 @@ impl ItemStack {
         self.data().and_then(|d| d.potion.as_deref())
     }
     /// `PotionContents.customEffects` as saved: (id, duration, amplifier). Both
-    /// default to 0 like `MobEffectInstance.CODEC`.
+    /// default to 0 like `MobEffectInstance.CODEC`. The amplifier is the
+    /// codec's unsigned byte: a saved byte of -1 reads as 255, not 0.
     pub fn custom_potion_effects(&self) -> Vec<(String, i32, i32)> {
         let Some((_, Tag::List(list))) = self
             .data()
@@ -1039,7 +1113,9 @@ impl ItemStack {
                 Some((
                     string(e.get("id")?)?,
                     e.get("duration").and_then(int).unwrap_or(0) as i32,
-                    e.get("amplifier").and_then(int).unwrap_or(0).clamp(0, 255) as i32,
+                    e.get("amplifier")
+                        .and_then(horizon_world::datafix::dynamic::as_number)
+                        .map_or(0, |n| i32::from(n.byte_value() as u8)),
                 ))
             })
             .collect()
@@ -1371,6 +1447,28 @@ fn filterable_text(t: &Tag) -> Option<String> {
         Some(raw) => read_text(raw),
         None => read_text(t),
     }
+}
+/// `WritableBookContent`'s pages from its component: every `Filterable`
+/// page's raw text and its filtered variant when it has one (a plain string
+/// page, or `{raw: ..}` with no `filtered`, has none). Pages with no raw
+/// text are dropped, with their filtered half.
+fn writable_pages_from_tag(b: &Tag) -> (Vec<String>, Vec<Option<String>>) {
+    let Some(Tag::List(pages)) = b.get("pages") else {
+        return (Vec::new(), Vec::new());
+    };
+    let pairs: Vec<(String, Option<String>)> = pages
+        .iter()
+        .filter_map(|p| {
+            let raw = filterable_text(p)?;
+            let filtered = p.get("filtered").and_then(read_text);
+            Some((raw, filtered))
+        })
+        .collect();
+    let filtered = normalized_writable_filtered(
+        pairs.iter().map(|(_, filtered)| filtered.clone()).collect(),
+        pairs.len(),
+    );
+    (pairs.into_iter().map(|(raw, _)| raw).collect(), filtered)
 }
 fn read_text(t: &Tag) -> Option<String> {
     match t {
@@ -1749,6 +1847,11 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
         }
     }
     data.potion_extra.sort_by(|a, b| a.0.cmp(&b.0));
+    // A caller that set the raw pages directly may have left a filtered list
+    // for other pages: keep one entry per page, none when all are unfiltered.
+    let writable_pages = data.writable_pages.len();
+    data.writable_filtered =
+        normalized_writable_filtered(std::mem::take(&mut data.writable_filtered), writable_pages);
     if let Some(book) = &mut data.written {
         if book.page_tags.is_empty() {
             book.page_tags = book
@@ -1901,13 +2004,24 @@ fn components_tag_inner(
         if let Some(color) = &d.base_color {
             entries.push(("minecraft:base_color", Tag::String((&**color).into())));
         }
-        // Filterable values are saved as {raw: ..}.
+        // Filterable values are saved as {raw: ..}, with the filtered half
+        // alongside when a page has one (`Filterable.codec`'s record form).
         let raw = |t: Tag| Tag::compound([("raw", t)]);
         if !d.writable_pages.is_empty() {
             let pages = d
                 .writable_pages
                 .iter()
-                .map(|p| raw(Tag::String(p.as_str().into())))
+                .enumerate()
+                .map(|(i, p)| {
+                    let raw = raw(Tag::String(p.as_str().into()));
+                    match writable_filtered_at(&d.writable_filtered, i) {
+                        Some(filtered) => Tag::compound([
+                            ("raw", Tag::String(p.as_str().into())),
+                            ("filtered", Tag::String(filtered.into())),
+                        ]),
+                        None => raw,
+                    }
+                })
                 .collect();
             entries.push((
                 "minecraft:writable_book_content",
@@ -2147,6 +2261,9 @@ fn decode_component_patch(
             .collect(),
         _ => Vec::new(),
     };
+    let (writable_pages, writable_filtered) = seen
+        .writable_book_content
+        .map_or_else(|| (Vec::new(), Vec::new()), writable_pages_from_tag);
     let mut data = StackData {
         damage_set: damage == 0 && c.get("minecraft:damage").is_some(),
         enchantments: read_levels(c.get("minecraft:enchantments")),
@@ -2187,10 +2304,8 @@ fn decode_component_patch(
             .get("minecraft:base_color")
             .and_then(string)
             .map(|s| Arc::from(s.as_str())),
-        writable_pages: match seen.writable_book_content.and_then(|b| b.get("pages")) {
-            Some(Tag::List(pages)) => pages.iter().filter_map(filterable_text).collect(),
-            _ => Vec::new(),
-        },
+        writable_pages,
+        writable_filtered,
         written: seen.written_book_content.map(written_book_from_tag),
         fireworks: seen.fireworks.map(|f| {
             let flight = f
@@ -4021,6 +4136,47 @@ mod tests {
         assert_eq!(swift.potion(), None);
     }
 
+    /// `MobEffectInstance.Details` stores `amplifier` as an unsigned byte:
+    /// a saved byte of -1 (255) or -56 (200) must not clamp to 0, matching
+    /// active-effect loading. Other numeric tags go through
+    /// `Number.byteValue` first, as the codec does.
+    #[test]
+    fn saved_custom_potion_amplifier_decodes_as_an_unsigned_byte() {
+        let cases = [
+            (None, 0),
+            (Some(Tag::Byte(0)), 0),
+            (Some(Tag::Byte(3)), 3),
+            (Some(Tag::Byte(127)), 127),
+            (Some(Tag::Byte(-128)), 128),
+            (Some(Tag::Byte(-56)), 200),
+            (Some(Tag::Byte(-1)), 255),
+            (Some(Tag::Int(256)), 0),
+            (Some(Tag::Int(-1)), 255),
+            (Some(Tag::Long(9007199254740993)), 1),
+            (Some(Tag::Float(1.75f32.to_bits())), 1),
+            (Some(Tag::Double((-1.75f64).to_bits())), 255),
+        ];
+        for (value, expected) in cases {
+            let mut effect = vec![
+                ("id", Tag::String("minecraft:resistance".into())),
+                ("duration", Tag::Int(1800)),
+            ];
+            if let Some(value) = value.clone() {
+                effect.push(("amplifier", value));
+            }
+            let mut stack = ItemStack::new("minecraft:potion", 1);
+            stack.data_mut().potion_extra.push((
+                "custom_effects".into(),
+                Tag::List(vec![Tag::compound(effect)]),
+            ));
+            assert_eq!(
+                stack.custom_potion_effects(),
+                [("minecraft:resistance".to_owned(), 1800, expected)],
+                "{value:?}"
+            );
+        }
+    }
+
     #[test]
     fn written_book_pages_may_be_component_lists() {
         // A page as Hypixel sends it through ViaVersion: a list, not a compound.
@@ -4065,36 +4221,6 @@ mod tests {
         let extra = extra.expect("data");
         assert_eq!(extra.base_color.as_deref(), Some("red"));
         assert_eq!(extra.banner_patterns, stack.data().unwrap().banner_patterns);
-    }
-
-    #[test]
-    fn tooltip_style_round_trips() {
-        let components = Tag::compound([(
-            "minecraft:tooltip_style",
-            Tag::String("sunfall:rare".into()),
-        )]);
-        let (_, extra) = decode_components(Some(&components));
-        let mut stack = ItemStack::new("minecraft:stone", 1);
-        stack.extra = extra;
-        assert_eq!(stack.tooltip_style().as_deref(), Some("sunfall:rare"));
-        let encoded = encode_components(&stack).expect("the style is saved");
-        assert_eq!(
-            encoded.get("minecraft:tooltip_style"),
-            Some(&Tag::String("sunfall:rare".into()))
-        );
-
-        // A removal marker wins over a style the prototype may have.
-        let removed = Tag::compound([
-            (
-                "minecraft:tooltip_style",
-                Tag::String("sunfall:rare".into()),
-            ),
-            ("!minecraft:tooltip_style", Tag::String("".into())),
-        ]);
-        let (_, extra) = decode_components(Some(&removed));
-        let mut stack = ItemStack::new("minecraft:stone", 1);
-        stack.extra = extra;
-        assert_eq!(stack.tooltip_style(), None);
     }
 
     #[test]
@@ -4254,6 +4380,9 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         };
+        let (writable_pages, writable_filtered) = c
+            .get("minecraft:writable_book_content")
+            .map_or_else(|| (Vec::new(), Vec::new()), writable_pages_from_tag);
         let mut data = StackData {
             damage_set: damage == 0 && c.get("minecraft:damage").is_some(),
             death_protection: c
@@ -4297,13 +4426,8 @@ mod tests {
                 .get("minecraft:base_color")
                 .and_then(string)
                 .map(|s| Arc::from(s.as_str())),
-            writable_pages: match c
-                .get("minecraft:writable_book_content")
-                .and_then(|b| b.get("pages"))
-            {
-                Some(Tag::List(pages)) => pages.iter().filter_map(filterable_text).collect(),
-                _ => Vec::new(),
-            },
+            writable_pages,
+            writable_filtered,
             written: c
                 .get("minecraft:written_book_content")
                 .map(written_book_from_tag),
@@ -4432,7 +4556,7 @@ mod tests {
                         "minecraft:map_id": 12,
                         "minecraft:banner_patterns": [{pattern:"minecraft:border",color:"blue"}],
                         "minecraft:base_color": "red",
-                        "minecraft:writable_book_content": {pages:[{raw:"one"},{raw:"two"}]},
+                        "minecraft:writable_book_content": {pages:[{raw:"one"},{raw:"two",filtered:"2"}]},
                         "minecraft:written_book_content": {title:{raw:"T"},author:"A",generation:1,pages:[{raw:"p"}]},
                         "minecraft:fireworks": {flight_duration:2,explosions:[{shape:"large_ball",colors:[I;16711680],has_twinkle:true}]},
                         "minecraft:firework_explosion": {shape:"star",colors:[I;255]},
@@ -4930,3 +5054,80 @@ mod written_book_tests {
         assert!(!ItemStack::new("minecraft:stone", 1).is_empty());
     }
 }
+
+#[cfg(test)]
+mod writable_book_tests {
+    use super::*;
+
+    fn data_with_pages(pages: &str) -> Arc<StackData> {
+        let patch = Tag::compound([(
+            "minecraft:writable_book_content",
+            horizon_core::nbt::parse_snbt(&format!("{{pages:[{pages}]}}"))
+                .unwrap()
+                .0,
+        )]);
+        decode_components(Some(&patch)).1.expect("a writable book")
+    }
+
+    /// `Filterable.codec` reads a plain string, `{raw: ..}` and
+    /// `{raw: .., filtered: ..}` as the same page shape, and encodes always
+    /// in the record form, `filtered` added only when a page has one.
+    #[test]
+    fn writable_pages_round_trip_their_filtered_text() {
+        let data = data_with_pages(r#""plain",{raw:"raw"},{raw:"hi",filtered:"**"}"#);
+        assert_eq!(data.writable_pages, ["plain", "raw", "hi"]);
+        assert_eq!(
+            data.writable_filtered(),
+            [None, None, Some("**".to_string())].as_slice()
+        );
+        let saved = components_tag(0, Some(&data)).expect("saved components");
+        let pages = saved
+            .get("minecraft:writable_book_content")
+            .and_then(|b| b.get("pages"))
+            .cloned();
+        assert_eq!(
+            pages,
+            Some(Tag::List(vec![
+                Tag::compound([("raw", Tag::String("plain".into()))]),
+                Tag::compound([("raw", Tag::String("raw".into()))]),
+                Tag::compound([
+                    ("raw", Tag::String("hi".into())),
+                    ("filtered", Tag::String("**".into())),
+                ]),
+            ]))
+        );
+        // And the saved form loads back to the same data.
+        assert_eq!(decode_components(Some(&saved)).1, Some(data));
+    }
+
+    /// `Filterable` is a record: pages differing only in filtered text are
+    /// different books, so they do not compare (or stack) equal.
+    #[test]
+    fn writable_books_differing_only_in_filtered_text_are_not_equal() {
+        let filtered = data_with_pages(r#"{raw:"hi",filtered:"**"}"#);
+        let plain = data_with_pages(r#""hi""#);
+        assert_eq!(plain.writable_pages, filtered.writable_pages);
+        assert_ne!(plain, filtered);
+        // The same book in the other two page shapes still compares equal.
+        assert_eq!(plain, data_with_pages(r#"{raw:"hi"}"#));
+        assert_eq!(filtered, data_with_pages(r#"{raw:"hi",filtered:"**"}"#));
+    }
+
+    /// Editing a writable book sets fresh pages: the filtered wording of the
+    /// pages they replace does not survive.
+    #[test]
+    fn setting_new_writable_pages_clears_the_filtered_text() {
+        let mut data = Arc::unwrap_or_clone(data_with_pages(r#"{raw:"hi",filtered:"**"}"#));
+        data.set_writable_pages(vec!["hi".into(), "again".into()]);
+        assert_eq!(data.writable_pages, ["hi", "again"]);
+        assert!(data.writable_filtered().is_empty(), "no filtered text");
+        assert_eq!(
+            data,
+            Arc::unwrap_or_clone(data_with_pages(r#""hi","again""#))
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "item_data/tooltip_style_tests.rs"]
+mod tooltip_style_tests;

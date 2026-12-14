@@ -6,13 +6,20 @@
 //! first-person view and maps in item frames.
 use super::Game;
 use horizon_client::{
-    blocks::{Fluid, MAP_COLORS},
+    blocks::Fluid,
     hud::{HudBatch, MAP_SLOTS, Rect, map_slot_sprite},
     items::ItemStack,
     mesher::Vertex,
 };
-use horizon_core::nbt::{JavaString, Tag};
-use std::collections::HashMap;
+use horizon_core::{
+    nbt::{JavaString, Tag},
+    position::BlockPos,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+mod part_color;
+mod store;
 
 /// What a decoration is filed under in `MapItemSavedData.decorations` (a
 /// `LinkedHashMap<String, MapDecoration>`): a player's marker by their
@@ -172,6 +179,7 @@ const PLAYER_OFF_LIMITS: &str = "map/decorations/player_off_limits";
 /// A player carrying a map, or seeing it framed
 /// (`MapItemSavedData.HoldingPlayer`): the column sweep's step, and what
 /// changed since the last `ClientboundMapItemDataPacket` it was sent.
+#[derive(Clone)]
 struct Holder {
     who: u32,
     /// The last tick it carried the map, and saw it framed.
@@ -181,6 +189,8 @@ struct Holder {
     /// The changed pixels' box (min x, min y, max x, max y).
     dirty: Option<[i32; 4]>,
     decorations: bool,
+    /// Whether per-map mod data changed since the last `horizon:map_custom_data` payload.
+    custom_data_dirty: bool,
     tick: u32,
     /// Wore map invisibility gear on its last tick
     /// (`MapItemSavedData.hasMapInvisibilityItemEquipped`).
@@ -195,6 +205,7 @@ impl Holder {
             step: 0,
             dirty: Some([0, 0, 127, 127]),
             decorations: true,
+            custom_data_dirty: true,
             tick: 0,
             invisible: false,
         }
@@ -204,6 +215,7 @@ impl Holder {
         self.carried + 1 >= now || self.framed + 10 >= now
     }
 }
+#[derive(Clone)]
 pub(super) struct MapData {
     pub center: [i32; 2],
     pub scale: u8,
@@ -216,6 +228,8 @@ pub(super) struct MapData {
     /// `bannerMarkers` and `frameMarkers` (`banners`, `frames` when saved).
     pub banners: Vec<MapBanner>,
     frames: Vec<MapFrame>,
+    /// Per-map mod data persisted under `horizon_mod_data` and synced to holders.
+    pub custom_data: std::collections::BTreeMap<String, horizon_core::nbt::Compound>,
     holders: Vec<Holder>,
     /// Changed since the last save / texture upload.
     dirty: bool,
@@ -241,6 +255,7 @@ impl MapData {
             decorations: Vec::new(),
             banners: Vec::new(),
             frames: Vec::new(),
+            custom_data: std::collections::BTreeMap::new(),
             holders: Vec::new(),
             dirty: true,
             texture_dirty: true,
@@ -253,6 +268,78 @@ impl MapData {
             self.locked = locked;
             self.dirty = true;
         }
+    }
+    /// Sets or removes a per-map mod data entry, marking the map dirty for save and holder sync.
+    /// Refused, with nothing written, when a new key would exceed the synced entry limit or the
+    /// encoded snapshot would exceed the clientbound payload cap: returns false.
+    pub(super) fn set_custom_data(
+        &mut self,
+        key: &str,
+        data: Option<horizon_core::nbt::Compound>,
+    ) -> bool {
+        let previous = self.custom_data.get(key).cloned();
+        let changed = match data {
+            Some(compound) => {
+                if previous.is_none()
+                    && self.custom_data.len() >= horizon_protocol::map_custom_data::MAX_ENTRIES
+                {
+                    return false;
+                }
+                let same = previous.as_ref() == Some(&compound);
+                self.custom_data.insert(key.to_owned(), compound);
+                // i32::MIN has the widest map-id varint, so the check covers every id.
+                let snapshot = horizon_protocol::map_custom_data::MapCustomData {
+                    map_id: i32::MIN,
+                    entries: self
+                        .custom_data
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                };
+                if horizon_protocol::map_custom_data::encode(&snapshot).len()
+                    > horizon_protocol::map_custom_data::MAX_PAYLOAD_BYTES
+                {
+                    match previous {
+                        Some(prev) => {
+                            self.custom_data.insert(key.to_owned(), prev);
+                        }
+                        None => {
+                            self.custom_data.remove(key);
+                        }
+                    }
+                    return false;
+                }
+                !same
+            }
+            None => self.custom_data.remove(key).is_some(),
+        };
+        if changed {
+            self.dirty = true;
+            for h in &mut self.holders {
+                h.custom_data_dirty = true;
+            }
+        }
+        true
+    }
+    /// Builds a `horizon:map_custom_data` payload for `who` if their per-map mod store is dirty.
+    fn custom_data_update(
+        &mut self,
+        id: i32,
+        who: u32,
+    ) -> Option<horizon_protocol::map_custom_data::MapCustomData> {
+        let h = self.holders.iter_mut().find(|h| h.who == who)?;
+        if !h.custom_data_dirty {
+            return None;
+        }
+        h.custom_data_dirty = false;
+        Some(horizon_protocol::map_custom_data::MapCustomData {
+            map_id: id,
+            entries: self
+                .custom_data
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
     }
     /// `MapItemSavedData.setColor` for every pixel of `colors` (128 by 128, row by row): each
     /// changed one marks the map to save, redraw and send. Whether one changed; None for
@@ -617,6 +704,13 @@ impl MapData {
                 Tag::List(self.frames.iter().copied().map(MapFrame::to_nbt).collect()),
             ));
         }
+        if !self.custom_data.is_empty() {
+            let mut mod_store = horizon_core::nbt::Compound::new();
+            for (k, v) in &self.custom_data {
+                mod_store.insert(JavaString::from(k.as_str()), Tag::Compound(v.clone()));
+            }
+            data.push(("horizon_mod_data", Tag::Compound(mod_store)));
+        }
         Tag::compound([
             ("data", Tag::compound(data)),
             ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
@@ -659,6 +753,16 @@ impl MapData {
                 .iter()
                 .filter_map(MapFrame::from_nbt)
                 .collect(),
+            custom_data: match d.get("horizon_mod_data") {
+                Some(Tag::Compound(c)) => c
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        Tag::Compound(entry) => Some((k.to_string_lossy(), entry.clone())),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => std::collections::BTreeMap::new(),
+            },
             holders: Vec::new(),
             dirty: false,
             texture_dirty: true,
@@ -688,33 +792,37 @@ fn map_read<T>(
     }
 }
 pub(super) struct Maps {
-    pub data: HashMap<i32, MapData>,
+    /// Each map's data behind its own lock: the level's table, shared with the region games (`store.rs`).
+    pub data: store::MapStore,
     /// The highest map id handed out (`maps/last_id.dat`), loaded on first use.
     last_id: Option<i32>,
+    /// The last id handed out, shared with the region games while the server lends them its players: one
+    /// counter for every thread, so two regions never give the same id.
+    pool: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
+    /// The last id when this region game was lent: the maps it made have higher ids.
+    lent_base: i32,
     /// The atlas slots holding map textures.
     pub slots: super::atlas_slots::AtlasSlots<i32>,
-    missing: std::collections::HashSet<i32>,
+    missing: HashSet<i32>,
+    /// Block names already warned for an out-of-range `BlockPart::map_color` answer.
+    bad_color_warned: HashSet<Arc<str>>,
 }
 impl Default for Maps {
     fn default() -> Self {
         Self {
-            data: HashMap::new(),
+            data: store::MapStore::default(),
             last_id: None,
+            pool: None,
+            lent_base: -1,
             slots: super::atlas_slots::AtlasSlots::new(MAP_SLOTS),
             missing: Default::default(),
+            bad_color_warned: HashSet::new(),
         }
     }
 }
 /// `MapColor.getColorFromPackedId` as RGBA bytes (NONE is transparent).
 fn packed_rgba(packed: u8) -> [u8; 4] {
-    let id = usize::from(packed >> 2);
-    if id == 0 || id >= MAP_COLORS.len() {
-        return [0; 4];
-    }
-    let modifier = [180u32, 220, 255, 135][usize::from(packed & 3)];
-    let col = MAP_COLORS[id];
-    let ch = |s: u32| ((col >> s & 255) * modifier / 255) as u8;
-    [ch(16), ch(8), ch(0), 255]
+    horizon_client::blocks::map_color_rgba(packed)
 }
 /// `get(DataComponents.MAP_ID)`: the map id any stack carries. Filled maps
 /// (explorer maps included) carry one; a command can give it to any item.
@@ -920,21 +1028,21 @@ impl Game<'_> {
     /// read needs no `&mut`. None for a map id nothing made.
     pub(super) fn with_map<R>(&self, id: i32, f: impl FnOnce(&MapData) -> R) -> Option<R> {
         map_read(
-            self.maps.data.get(&id),
+            self.maps.data.get(id).as_deref(),
             || {
                 if self.maps.missing.contains(&id) {
                     return None;
                 }
-                horizon_client::save::read_dat(&self.map_path(&format!("{id}.dat")))
+                horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
                     .and_then(|saved| MapData::from_nbt(&saved))
             },
             f,
         )
     }
     /// The map's data, loaded from `data/minecraft/maps/<id>.dat` on first use.
-    pub(super) fn map(&mut self, id: i32) -> Option<&mut MapData> {
-        if !self.maps.data.contains_key(&id) && !self.maps.missing.contains(&id) {
-            let loaded = horizon_client::save::read_dat(&self.map_path(&format!("{id}.dat")))
+    pub(super) fn map(&mut self, id: i32) -> Option<std::sync::MutexGuard<'_, MapData>> {
+        if !self.maps.missing.contains(&id) && !self.maps.data.contains_key(id) {
+            let loaded = horizon_client::save::read_saved_dat(&self.map_path(&format!("{id}.dat")))
                 .and_then(|t| MapData::from_nbt(&t));
             match loaded {
                 Some(m) => {
@@ -945,7 +1053,7 @@ impl Game<'_> {
                 }
             }
         }
-        self.maps.data.get_mut(&id)
+        self.maps.data.get_mut(id)
     }
     /// `ClientboundMapItemDataPacket.handle`: the server's colours and
     /// decorations for a map (one carried or framed on a server).
@@ -972,11 +1080,13 @@ impl Game<'_> {
                 .collect()
         });
         let dimension = self.dimension_id();
-        let map = self
-            .maps
-            .data
-            .entry(p.map_id)
-            .or_insert_with(|| MapData::fresh(0.0, 0.0, p.scale.max(0) as u8, dimension));
+        if !self.maps.data.contains_key(p.map_id) {
+            let fresh = MapData::fresh(0.0, 0.0, p.scale.max(0) as u8, dimension);
+            self.maps.data.insert(p.map_id, fresh);
+        }
+        let Some(mut map) = self.maps.data.get_mut(p.map_id) else {
+            return;
+        };
         map.locked = p.locked;
         if let Some(decorations) = decorations {
             map.decorations = decorations;
@@ -999,23 +1109,99 @@ impl Game<'_> {
         // The server owns a remote map: only the texture has to change.
         map.dirty = false;
     }
-    fn next_map_id(&mut self) -> i32 {
-        let last = *self.maps.last_id.get_or_insert_with(|| {
-            horizon_client::save::read_dat(&self.world_root.join("data/minecraft/maps/last_id.dat"))
+    /// Applies a `horizon:map_custom_data` payload from the server into the cached remote map.
+    pub(super) fn remote_map_custom_data(&mut self, bytes: &[u8]) {
+        let Ok(payload) = horizon_protocol::map_custom_data::decode(bytes) else {
+            return;
+        };
+        let dimension = self.dimension_id();
+        if !self.maps.data.contains_key(payload.map_id) {
+            self.maps
+                .data
+                .insert(payload.map_id, MapData::fresh(0.0, 0.0, 0, dimension));
+        }
+        let Some(mut map) = self.maps.data.get_mut(payload.map_id) else {
+            return;
+        };
+        map.custom_data.clear();
+        for (k, v) in payload.entries {
+            map.custom_data.insert(k, v);
+        }
+        map.dirty = false;
+    }
+    fn loaded_last_id(&mut self) -> i32 {
+        *self.maps.last_id.get_or_insert_with(|| {
+            horizon_client::save::read_saved_dat(&self.world_root.join("data/minecraft/maps/last_id.dat"))
                 .and_then(|t| match t.get("data")?.get("map")? {
                     Tag::Int(v) => Some(*v),
                     _ => None,
                 })
                 .unwrap_or(-1)
-        });
-        self.maps.last_id = Some(last + 1);
-        last + 1
+        })
+    }
+    fn next_map_id(&mut self) -> i32 {
+        let last = self.loaded_last_id();
+        let id = match &self.maps.pool {
+            Some(pool) => pool.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            None => last + 1,
+        };
+        self.maps.last_id = Some(id);
+        id
     }
     /// The id the next new map gets, without taking it.
     pub(super) fn peek_map_id(&mut self) -> i32 {
-        let id = self.next_map_id();
-        self.maps.last_id = Some(id - 1);
-        id
+        let last = self.loaded_last_id();
+        match &self.maps.pool {
+            Some(pool) => pool.load(std::sync::atomic::Ordering::SeqCst) + 1,
+            None => last + 1,
+        }
+    }
+    /// Lends the map id counter to region game `w`: the server owns the ids, so a map a region's player makes
+    /// (`use_empty_map`) gets an id no other region and no server step hands out. [`Game::take_maps_back`]
+    /// brings the new maps home.
+    pub(super) fn lend_maps(&mut self, w: &mut Game<'_>) {
+        let last = self.loaded_last_id();
+        let pool = self
+            .maps
+            .pool
+            .get_or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicI32::new(last)))
+            .clone();
+        let base = pool
+            .fetch_max(last, std::sync::atomic::Ordering::SeqCst)
+            .max(last);
+        w.maps.pool = Some(pool);
+        w.maps.last_id = Some(base);
+        w.maps.lent_base = base;
+        // The maps' data is one table for every game of the server: a region reads and paints the server's maps
+        // under each map's own lock, and a map one of its players makes is in the table at once.
+        let table = self.maps.data.table();
+        w.maps.data.share(table);
+        w.maps.missing.clear();
+    }
+    /// What region game `w` used of the maps while it was lent (their data is the server's to save) and its ids.
+    pub(super) fn take_maps_back(&mut self, w: &mut Game<'_>) {
+        // The maps it made are in the shared table already ([`Game::lend_maps`]): only its own view of them goes.
+        w.maps.data.forget_local();
+        self.maps.missing.clear();
+        w.maps.lent_base = w
+            .maps
+            .pool
+            .as_ref()
+            .map_or(-1, |p| p.load(std::sync::atomic::Ordering::SeqCst));
+        self.sync_map_ids();
+    }
+    /// The highest map id this game knows was handed out, without loading it from disk:
+    /// what a save would write for `last_id` once the shared counter is synced into it.
+    #[cfg(test)]
+    pub(super) fn known_last_map_id(&self) -> i32 {
+        self.maps.last_id.unwrap_or(-1)
+    }
+    /// The saved last id follows the shared counter.
+    pub(super) fn sync_map_ids(&mut self) {
+        if let Some(pool) = &self.maps.pool {
+            let shared = pool.load(std::sync::atomic::Ordering::SeqCst);
+            self.maps.last_id = Some(self.maps.last_id.unwrap_or(-1).max(shared));
+        }
     }
     /// Maps made by exploration map trades: (id, target, zoom, decoration).
     pub(super) fn register_exploration_maps(&mut self, made: Vec<(i32, [i32; 3], u8, String)>) {
@@ -1027,6 +1213,9 @@ impl Game<'_> {
             self.maps.data.insert(id, data);
             let last = self.maps.last_id.unwrap_or(-1).max(id);
             self.maps.last_id = Some(last);
+            if let Some(pool) = &self.maps.pool {
+                pool.fetch_max(id, std::sync::atomic::Ordering::SeqCst);
+            }
             self.render_biome_preview(id);
         }
     }
@@ -1119,7 +1308,7 @@ impl Game<'_> {
             .tag_entries("worldgen/biome", "minecraft:water_on_map_outlines")
             .into_iter()
             .collect();
-        let Some(m) = self.maps.data.get(&id) else {
+        let Some(m) = self.maps.data.get(id) else {
             return;
         };
         if m.dimension != dim {
@@ -1128,6 +1317,7 @@ impl Game<'_> {
         let scale = 1i32 << m.scale;
         let start_x = i64::from(m.center[0] / scale) - 64;
         let start_z = i64::from(m.center[1] / scale) - 64;
+        drop(m);
         let sea_level = crate::game::Dim::sea_level_of_id(dim);
         let quarts: Vec<[i32; 3]> = (0..128i32)
             .flat_map(|row| {
@@ -1153,7 +1343,7 @@ impl Game<'_> {
         const NORMAL: u8 = 1;
         const HIGH: u8 = 2;
         const LOWEST: u8 = 3;
-        let Some(m) = self.maps.data.get_mut(&id) else {
+        let Some(mut m) = self.maps.data.get_mut(id) else {
             return;
         };
         for mx in 1..127 {
@@ -1242,7 +1432,7 @@ impl Game<'_> {
         let Some(id) = frame.item.as_ref().and_then(map_id) else {
             return;
         };
-        if let Some(m) = self.map(id) {
+        if let Some(mut m) = self.map(id) {
             m.removed_from_frame(frame.pos, frame.id as i32);
         }
     }
@@ -1270,7 +1460,7 @@ impl Game<'_> {
         let game_time = self.world.game_time;
         let failed = self
             .map(id)
-            .is_some_and(|m| !m.toggle_banner(hit.pos, current, game_time));
+            .is_some_and(|mut m| !m.toggle_banner(hit.pos, current, game_time));
         if failed {
             return true;
         }
@@ -1409,7 +1599,7 @@ impl Game<'_> {
         // The guest whose turn it is, else the host.
         let me = self.lan_acting.unwrap_or(HOST);
         for (id, targets) in carried {
-            let Some(m) = self.map(id) else { continue };
+            let Some(mut m) = self.map(id) else { continue };
             let h = m.holder(me);
             h.carried = game_time;
             h.invisible = invisible;
@@ -1444,7 +1634,7 @@ impl Game<'_> {
             .flatten()
             .filter_map(map_id)
             .filter_map(|id| {
-                let m = self.maps.data.get(&id)?;
+                let m = self.maps.data.get(id)?;
                 Some(serde_json::json!({
                     "id": id,
                     "pixels": m.colors.iter().filter(|&&c| c != 0).count(),
@@ -1500,7 +1690,7 @@ impl Game<'_> {
                 .collect();
             let invisible = self.map_invisibility_worn(&g.armor);
             for (id, frame, carries) in framed {
-                if let Some(m) = self.map(id) {
+                if let Some(mut m) = self.map(id) {
                     m.tick_framed(conn, now, carries, invisible, frame);
                     ids.push(id);
                 }
@@ -1520,16 +1710,31 @@ impl Game<'_> {
                 &format!("minecraft:{name}"),
             )
         };
+        // Only a Horizon client reads the mod store payload: gate before building
+        // (and before the holder's dirty flag is cleared).
+        let horizon = g.is_horizon();
         for id in ids {
-            if let Some(p) = self
-                .maps
-                .data
-                .get_mut(&id)
-                .and_then(|m| m.update_packet(id, conn, kind))
-            {
+            let (packet, custom_payload) = match self.maps.data.get_mut(id) {
+                Some(mut m) => (
+                    m.update_packet(id, conn, kind),
+                    horizon.then(|| m.custom_data_update(id, conn)).flatten(),
+                ),
+                None => (None, None),
+            };
+            if let Some(p) = packet {
                 g.send(&horizon_protocol::packets::play::Clientbound::MapItemData(
                     p,
                 ));
+            }
+            if let Some(custom) = custom_payload {
+                g.send(
+                    &horizon_protocol::packets::play::Clientbound::CustomPayload(
+                        horizon_protocol::packets::configuration::CustomPayload {
+                            channel: horizon_protocol::map_custom_data::CHANNEL.into(),
+                            data: horizon_protocol::map_custom_data::encode(&custom),
+                        },
+                    ),
+                );
             }
         }
     }
@@ -1537,7 +1742,7 @@ impl Game<'_> {
     /// that `MapItem.update` is reading.
     fn check_banners(&mut self, id: i32, x: i32, z: i32) {
         let (world, res) = (&self.world, &self.res);
-        let Some(m) = self.maps.data.get_mut(&id) else {
+        let Some(mut m) = self.maps.data.get_mut(id) else {
             return;
         };
         if m.banners.is_empty() {
@@ -1559,7 +1764,7 @@ impl Game<'_> {
             return;
         };
         let has_ceiling = self.world.shape.has_ceiling;
-        let Some(m) = self.maps.data.get_mut(&id) else {
+        let Some(mut m) = self.maps.data.get_mut(id) else {
             return;
         };
         if m.locked || m.dimension != dim {
@@ -1576,6 +1781,7 @@ impl Game<'_> {
         let h = m.holder(self.lan_acting.unwrap_or(HOST));
         h.step += 1;
         let step = h.step;
+        drop(m);
         let mut changes: Vec<(i32, i32, u8)> = Vec::new();
         let mut consecutive = false;
         for img_x in px - radius + 1..px + radius {
@@ -1618,9 +1824,15 @@ impl Game<'_> {
                         .wrapping_add(noise.wrapping_mul(11));
                     // Dirt (10) or stone (11) noise under a ceiling.
                     if noise >> 20 & 1 == 0 {
-                        add(10, 10);
+                        add(
+                            self.default_map_color("minecraft:dirt", BlockPos::new(0, 0, 0), 10),
+                            10,
+                        );
                     } else {
-                        add(11, 100);
+                        add(
+                            self.default_map_color("minecraft:stone", BlockPos::new(0, 0, 0), 11),
+                            100,
+                        );
                     }
                     height = 100.0;
                 } else {
@@ -1629,19 +1841,24 @@ impl Game<'_> {
                             let (x, z) = (min_x + dx, min_z + dz);
                             let mut y = self.world_surface(x, z);
                             let min_y = self.world.bottom_y();
-                            let mut color;
-                            if y <= min_y {
-                                color = 11;
+                            let color = if y <= min_y {
+                                self.default_map_color(
+                                    "minecraft:bedrock",
+                                    BlockPos::new(x, 0, z),
+                                    11,
+                                )
                             } else {
+                                let mut state;
                                 loop {
                                     y -= 1;
-                                    color =
-                                        self.res.facts().get(self.world.block(x, y, z)).map_color;
-                                    if color != 0 || y <= min_y {
+                                    state = self.world.block(x, y, z);
+                                    if self.map_color_at(state, BlockPos::new(x, y, z)) != 0
+                                        || y <= min_y
+                                    {
                                         break;
                                     }
                                 }
-                                let f = self.res.facts().get(self.world.block(x, y, z));
+                                let f = self.res.facts().get(state);
                                 if y > min_y && f.fluid != Fluid::None {
                                     let mut solid = y - 1;
                                     loop {
@@ -1655,10 +1872,12 @@ impl Game<'_> {
                                     }
                                     // getCorrectStateForFluidBlock: the fluid unless sturdy on top.
                                     if f.sturdy_full >> 1 & 1 == 0 {
-                                        color = if f.fluid == Fluid::Lava { 4 } else { 12 };
+                                        let fluid = self.res.behaviours().fluid(state);
+                                        state = self.res.behaviours().legacy_block(fluid);
                                     }
                                 }
-                            }
+                                self.map_color_at(state, BlockPos::new(x, y, z))
+                            };
                             self.check_banners(id, x, z);
                             height += f64::from(y) / f64::from(scale * scale);
                             add(color, 1);
@@ -1701,7 +1920,7 @@ impl Game<'_> {
                     changes.push((img_x, img_y, best << 2 | brightness));
                 }
             }
-            if let Some(m) = self.maps.data.get_mut(&id) {
+            if let Some(mut m) = self.maps.data.get_mut(id) {
                 for (x, y, c) in changes.drain(..) {
                     consecutive |= m.update_color(x, y, c);
                 }
@@ -1710,17 +1929,17 @@ impl Game<'_> {
     }
     /// Writes changed maps and the id counter (`MapItemSavedData`, `MapIndex`).
     pub(super) fn save_maps(&mut self) {
-        for (id, m) in &mut self.maps.data {
+        // The level's every map, the ones region games use included: the table is the server's to save.
+        let folder = self.world_root.join("data/minecraft/maps");
+        self.maps.data.for_each(|id, m| {
             if m.dirty {
-                let path = self
-                    .world_root
-                    .join("data/minecraft/maps")
-                    .join(format!("{id}.dat"));
+                let path = folder.join(format!("{id}.dat"));
                 if horizon_client::save::write_dat(&path, m.to_nbt()).is_ok() {
                     m.dirty = false;
                 }
             }
-        }
+        });
+        self.sync_map_ids();
         if let Some(last) = self.maps.last_id {
             let tag = Tag::compound([
                 ("data", Tag::compound([("map", Tag::Int(last))])),
@@ -1736,12 +1955,12 @@ impl Game<'_> {
     }
     /// The atlas slot showing map `id`, its texture uploaded when it changed.
     pub(super) fn map_texture(&mut self, id: i32) -> Option<Rect> {
-        self.map(id)?;
+        drop(self.map(id)?);
         let slot = match self.maps.slots.show(&id) {
             Some(slot) => slot,
             None => {
                 let (slot, _) = self.maps.slots.claim(id)?;
-                if let Some(m) = self.maps.data.get_mut(&id) {
+                if let Some(mut m) = self.maps.data.get_mut(id) {
                     m.texture_dirty = true;
                 }
                 slot
@@ -1753,7 +1972,7 @@ impl Game<'_> {
             .sprites
             .get(map_slot_sprite(slot)?)
             .copied()?;
-        let m = self.maps.data.get_mut(&id)?;
+        let mut m = self.maps.data.get_mut(id)?;
         if m.texture_dirty {
             m.texture_dirty = false;
             let rgba: Vec<u8> = m.colors.iter().flat_map(|&c| packed_rgba(c)).collect();
@@ -1813,9 +2032,14 @@ impl Game<'_> {
             ],
             out,
         );
-        let decorations = self.maps.data.get(&id).map_or(&[][..], |m| &m.decorations);
+        let decorations = self
+            .maps
+            .data
+            .get(id)
+            .map(|m| m.decorations.clone())
+            .unwrap_or_default();
         let mut count = 0;
-        for d in decorations {
+        for d in &decorations {
             if show_only_frame && !shown_on_frame(d.sprite) {
                 continue;
             }
@@ -1901,6 +2125,41 @@ impl Game<'_> {
                     glint_uv: [0.0, 0.0],
                 });
             }
+            if let Some(name) = &d.name
+                && let Ok(text) = horizon_client::api_text::to_engine(name)
+            {
+                let f = self.gui.atlas.font.width_text(&text);
+                if f > 0.0 {
+                    let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
+                    let mut text_batch = HudBatch::scratch([1, 1]);
+                    let behind =
+                        text_batch.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
+                    self.map_patches.append(&mut text_batch.patches);
+                    let tm = glam::Mat4::from_translation(glam::Vec3::new(
+                        f32::from(d.x) / 2.0 + 64.0,
+                        f32::from(d.y) / 2.0 + 64.0 + 4.0,
+                        -0.125,
+                    )) * glam::Mat4::from_scale(glam::Vec3::new(f1, f1, 1.0));
+                    for (i, quad) in text_batch.vertices.as_chunks::<6>().0.iter().enumerate() {
+                        let z_shift = if i * 6 < behind { 0.0005 } else { -0.0005 };
+                        for v in [quad[5], quad[2], quad[1], quad[0]] {
+                            out.push(Vertex {
+                                normal: [0; 4],
+                                pos: m
+                                    .transform_point3(tm.transform_point3(glam::Vec3::new(
+                                        v.pos[0], v.pos[1], z_shift,
+                                    )))
+                                    .to_array(),
+                                uv: v.uv,
+                                layer: 0,
+                                color: v.color,
+                                light,
+                                glint_uv: [0.0, 0.0],
+                            });
+                        }
+                    }
+                }
+            }
             count += 1;
         }
     }
@@ -1908,7 +2167,7 @@ impl Game<'_> {
     /// (`frame`: in an item frame or on a screen, which show only what
     /// `shown_on_frame` allows).
     pub(super) fn mod_map_decorations(&self, id: i32, frame: bool) -> Vec<mod_api::MapDecoration> {
-        let Some(map) = self.maps.data.get(&id) else {
+        let Some(map) = self.maps.data.get(id) else {
             return Vec::new();
         };
         let info = mod_api::MapInfo {
@@ -2233,6 +2492,64 @@ mod tests {
         // Second use toggles the marker off.
         assert!(game.use_map_on_banner(&hit, &stack, &stack));
         assert!(game.map(map_id).unwrap().banners.is_empty());
+    }
+
+    #[test]
+    fn custom_data_round_trips_through_nbt_and_marks_holders_dirty() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        map.holder(1).custom_data_dirty = false;
+        assert!(map.custom_data_update(7, 1).is_none());
+
+        let mut station = horizon_core::nbt::Compound::new();
+        station.insert(
+            JavaString::from("name"),
+            Tag::String("North Station".into()),
+        );
+        map.set_custom_data("create:stations", Some(station.clone()));
+        assert!(map.dirty);
+
+        let update = map.custom_data_update(7, 1).expect("holder marked dirty");
+        assert_eq!(update.map_id, 7);
+        assert_eq!(
+            update.entries,
+            vec![("create:stations".to_owned(), station.clone())]
+        );
+        assert!(map.custom_data_update(7, 1).is_none());
+
+        let reloaded = MapData::from_nbt(&map.to_nbt()).expect("round-trip nbt");
+        assert_eq!(reloaded.custom_data.get("create:stations"), Some(&station));
+
+        map.set_custom_data("create:stations", None);
+        let cleared = map.custom_data_update(7, 1).expect("removal marks dirty");
+        assert!(cleared.entries.is_empty());
+    }
+
+    /// A session's start (a new connection or level) forgets the previous
+    /// server's per-map mod data before that server's packets arrive.
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_session_leaves_no_previous_servers_map_mod_data() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        with_client_game(|game| {
+            let mut store = horizon_core::nbt::Compound::new();
+            store.insert(JavaString::from("gate"), Tag::Byte(1));
+            let payload = horizon_protocol::map_custom_data::MapCustomData {
+                map_id: 3,
+                entries: vec![("create:stations".to_owned(), store.clone())],
+            };
+            game.remote_map_custom_data(&horizon_protocol::map_custom_data::encode(&payload));
+            {
+                let map = game.maps.data.get(3).expect("cached map");
+                assert_eq!(map.custom_data.get("create:stations"), Some(&store));
+            }
+
+            game.clear_remote_objects();
+            let map = game.maps.data.get(3).expect("the map itself is kept");
+            assert!(
+                map.custom_data.is_empty(),
+                "the previous server's mod data is gone"
+            );
+        });
     }
 }
 

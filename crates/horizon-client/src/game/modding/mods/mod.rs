@@ -592,6 +592,7 @@ pub(super) fn register_client_presentations(role: ExecutionRole) {
     register_dimension_transition_screens(role);
     register_entity_spectator_shaders(role);
     register_render_pipelines(role);
+    register_entity_render_state_modifiers(role);
     register_entity_renderers(role);
     register_world_warp(role);
 }
@@ -690,6 +691,12 @@ fn add_section_geometry(role: ExecutionRole) {
     let mut registry = mod_api::SectionGeometryRegistry::default();
     Game::native_add_section_geometry(&RegistrationContext::new(), &mut registry);
     horizon_client::mesher::register_section_geometry(registry.into_renderers());
+}
+/// The native mods' entity render-state modifiers, kept once at start, before resources load.
+fn register_entity_render_state_modifiers(role: ExecutionRole) {
+    if role.is_client() {
+        super::native_entity_render_state_modifiers::register_from_mods();
+    }
 }
 /// The native mods' skin processors (`native_register_skin_processors`), kept once at start, before
 /// resources load; every skin the game refuses is offered to them.
@@ -1112,7 +1119,7 @@ pub(super) fn content_root(
             .iter()
             .map(|m| (m.id.as_str(), &m.content.namespaces[..])),
     );
-    register_mob_effects(&overlay.mods);
+    register_mob_effects(overlay.root.prepared(), &overlay.mods)?;
     resolve_particle_providers(overlay.root.source())?;
     mod_api::__private::resolve_effects(
         horizon_client_core::potions::all_effects()
@@ -1212,7 +1219,17 @@ fn register_block_entity_types(
         }
     }
     for block in mods.iter().flat_map(|m| &m.content.blocks) {
-        if let Some(kind) = horizon_client::lan::chunks::block_entity_type(&block.template) {
+        // A copper chest template has no `block_entity_type` arm of its own
+        // (its entity is the chest kind), so fall back to the stock item
+        // container type: without a registered template the stock container
+        // resolver cannot see what this block was templated on.
+        if let Some(kind) =
+            horizon_client::lan::chunks::block_entity_type(&block.template).or_else(|| {
+                horizon_client::containers::BlockEntity::builtin_item_container_type(
+                    &block.template,
+                )
+            })
+        {
             types.template(block.id.clone(), block.template.clone(), kind.to_owned());
             // A template whose vanilla block holds items holds them here too, so a
             // content mod's chest opens as a chest.
@@ -1339,32 +1356,121 @@ fn announced_entry(
     }
 }
 
+/// Reads the known attribute ids from `attributes.json` under `prepared`, plus
+/// any code-mod attributes already declared in `mod_api`.
+fn known_attribute_ids(
+    prepared: &std::path::Path,
+) -> horizon_client::Result<std::collections::HashSet<String>> {
+    let json: serde_json::Value =
+        horizon_world::json_file::read(&prepared.join("attributes.json"))?;
+    let mut ids: std::collections::HashSet<String> = json["attributes"]
+        .as_array()
+        .ok_or("attributes.json: missing attributes array")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    for declared in mod_api::__private::attribute_declarations() {
+        ids.insert(declared.id.clone());
+    }
+    Ok(ids)
+}
+
+/// Validates every declared attribute modifier on the mods' mob effects against
+/// `known_attributes`, valid operations, finite amounts, and per-effect
+/// modifier id uniqueness.
+fn validate_mob_effect_modifiers(
+    effects: &[(&str, &horizon_mod_package::content::MobEffect)],
+    known_attributes: &std::collections::HashSet<String>,
+) -> horizon_client::Result<()> {
+    use horizon_mod_package::content::{ATTRIBUTE_MODIFIER_OPERATIONS, namespaced_id};
+    for (_, e) in effects {
+        let mut seen_ids = std::collections::HashSet::new();
+        for m in &e.attribute_modifiers {
+            if !known_attributes.contains(&m.attribute) {
+                return Err(format!(
+                    "mob effect {}: unknown attribute {}",
+                    e.id, m.attribute
+                )
+                .into());
+            }
+            if !namespaced_id(&m.id) {
+                return Err(format!(
+                    "mob effect {}: invalid attribute modifier id {}",
+                    e.id, m.id
+                )
+                .into());
+            }
+            if !m.amount.is_finite() {
+                return Err(format!(
+                    "mob effect {}: attribute modifier {} amount must be finite",
+                    e.id, m.id
+                )
+                .into());
+            }
+            if !ATTRIBUTE_MODIFIER_OPERATIONS.contains(&m.operation.as_str()) {
+                return Err(format!(
+                    "mob effect {}: unknown attribute modifier operation {}",
+                    e.id, m.operation
+                )
+                .into());
+            }
+            if !seen_ids.insert(m.id.as_str()) {
+                return Err(format!(
+                    "mob effect {}: duplicate attribute modifier id {}",
+                    e.id, m.id
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The mods' mob effects join vanilla's (`brewing::effect`), once the root
 /// holding their network ids is built. The first root that declares effects
 /// sets them, until restart: a pack reload after a Mods switch builds a root
 /// with others. A root declaring none freezes nothing, and a game without
 /// mob effects reads the same empty list either way.
-fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
-    use horizon_client::brewing::{self, Category};
+fn register_mob_effects(
+    prepared: &std::path::Path,
+    mods: &[horizon_client::mod_content::ContentMod],
+) -> horizon_client::Result<()> {
+    use horizon_client::brewing::{
+        self, Category, ModEffectModifier, ModEffectRegistration,
+    };
     use horizon_mod_package::content::EffectCategory;
     let effects = horizon_client::mod_content::mob_effects_with_owners(mods);
     if effects.is_empty() {
-        return;
+        return Ok(());
+    }
+    if effects.iter().any(|(_, e)| !e.attribute_modifiers.is_empty()) {
+        let known = known_attribute_ids(prepared)?;
+        validate_mob_effect_modifiers(&effects, &known)?;
     }
     let ids: Vec<String> = effects.iter().map(|(_, e)| e.id.clone()).collect();
-    let set = brewing::register_mod_effects_owned(effects.into_iter().map(|(owner, e)| {
+    let set = brewing::register_mod_effects_full(effects.into_iter().map(|(owner, e)| {
         let category = match e.category {
             EffectCategory::Beneficial => Category::Beneficial,
             EffectCategory::Harmful => Category::Harmful,
             EffectCategory::Neutral => Category::Neutral,
         };
-        (
-            owner.to_owned(),
-            e.id.clone(),
-            e.color,
+        ModEffectRegistration {
+            owner: Some(owner.to_owned()),
+            id: e.id.clone(),
+            color: e.color,
             category,
-            e.sort_order,
-        )
+            sort_order: e.sort_order,
+            attribute_modifiers: e
+                .attribute_modifiers
+                .iter()
+                .map(|m| ModEffectModifier {
+                    attribute: m.attribute.clone(),
+                    id: m.id.clone(),
+                    amount: m.amount,
+                    operation: m.operation.clone(),
+                })
+                .collect(),
+        }
     }));
     if !set
         && brewing::mod_effects()
@@ -1374,6 +1480,7 @@ fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
     {
         log::warn!("Horizon: the mods' mob effects changed; restart the game to use them");
     }
+    Ok(())
 }
 
 /// the mods' entity types' templates, which the tracker reads their settings
@@ -1879,21 +1986,28 @@ impl Game<'_> {
         self.instance_groups
             .borrow_mut()
             .retire_disabled(&self.settings.mods.disabled);
+        self.toast_holds
+            .retire_disabled(&self.settings.mods.disabled);
         self.mods.apply_code_switches(&self.settings.mods.disabled);
     }
 }
 
 /// Mob types loaded from a scratch root whose `entity-types.json` has a
-/// zombie, a villager, a wandering trader, a wolf, a cat and a parrot, and the
-/// rows a content root writes for a mod's types (`mod_content`): `ruby:ghoul`
-/// (a zombie with 40 health), `ruby:settler` (a villager as it is),
-/// `ruby:merchant` (a wandering trader), the tameable `ruby:hound`,
-/// `ruby:tabby` and `ruby:macaw` (a wolf, a cat and a parrot) and `ruby:bolt`
-/// (a thrown snowball, not a mob).
+/// zombie, a skeleton, a drowned, a villager, a wandering trader, a wolf, a
+/// cat and a parrot, and the rows a content root writes for a mod's types
+/// (`mod_content`): `ruby:ghoul` (a zombie with 40 health), `ruby:archer` (a
+/// skeleton with 30 health), `ruby:kelpie` (a drowned with 26 health),
+/// `ruby:settler` (a villager as it is), `ruby:merchant` (a wandering trader),
+/// the tameable `ruby:hound`, `ruby:tabby` and `ruby:macaw` (a wolf, a cat and
+/// a parrot) and `ruby:bolt` (a thrown snowball, not a mob).
 #[cfg(test)]
 pub(super) fn living_mod_types()
 -> std::collections::HashMap<String, std::sync::Arc<horizon_client::mobs::MobType>> {
     let zombie =
+        r#""width":0.6,"height":1.95,"eye_height":1.74,"category":"monster","fire_immune":false"#;
+    let skeleton =
+        r#""width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","fire_immune":false"#;
+    let drowned =
         r#""width":0.6,"height":1.95,"eye_height":1.74,"category":"monster","fire_immune":false"#;
     let villager =
         r#""width":0.6,"height":1.95,"eye_height":1.62,"category":"misc","fire_immune":false"#;
@@ -1907,6 +2021,8 @@ pub(super) fn living_mod_types()
         r#""width":0.5,"height":0.9,"eye_height":0.54,"category":"creature","fire_immune":false"#;
     let table = format!(
         r#"{{"minecraft:zombie":{{{zombie},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.23000000417232513}}}},
+        "minecraft:skeleton":{{{skeleton},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.25}}}},
+        "minecraft:drowned":{{{drowned},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.23000000417232513}}}},
         "minecraft:villager":{{{villager},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.5}}}},
         "minecraft:wandering_trader":{{{trader},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.7}}}},
         "minecraft:wolf":{{{wolf},"attributes":{{"minecraft:max_health":8.0,"minecraft:movement_speed":0.30000001192092896}}}},
@@ -1914,6 +2030,8 @@ pub(super) fn living_mod_types()
         "minecraft:parrot":{{{parrot},"attributes":{{"minecraft:max_health":6.0,"minecraft:movement_speed":0.20000000298023224}}}},
         "minecraft:snowball":{{"width":0.25,"height":0.25,"eye_height":0.0,"category":"misc","fire_immune":false}},
         "ruby:ghoul":{{{zombie},"attributes":{{"minecraft:max_health":40.0,"minecraft:movement_speed":0.23000000417232513}},"template":"minecraft:zombie"}},
+        "ruby:archer":{{{skeleton},"attributes":{{"minecraft:max_health":30.0,"minecraft:movement_speed":0.25}},"template":"minecraft:skeleton"}},
+        "ruby:kelpie":{{{drowned},"attributes":{{"minecraft:max_health":26.0,"minecraft:movement_speed":0.23000000417232513}},"template":"minecraft:drowned"}},
         "ruby:settler":{{{villager},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.5}},"template":"minecraft:villager"}},
         "ruby:merchant":{{{trader},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.7}},"template":"minecraft:wandering_trader"}},
         "ruby:hound":{{{wolf},"attributes":{{"minecraft:max_health":8.0,"minecraft:movement_speed":0.30000001192092896}},"template":"minecraft:wolf"}},
@@ -2284,6 +2402,58 @@ mod tests {
             death_loot_table(&zombie, true).as_deref(),
             Some("minecraft:entities/zombie")
         );
+
+        for (id, template, species, expected_health, expected_keys) in [
+            (
+                "ruby:archer",
+                "minecraft:skeleton",
+                Species::Skeleton,
+                30.0,
+                &["StrayConversionTime", "FreezingTime"][..],
+            ),
+            (
+                "ruby:kelpie",
+                "minecraft:drowned",
+                Species::Drowned,
+                26.0,
+                &[
+                    "IsBaby",
+                    "CanBreakDoors",
+                    "DrownedConversionTime",
+                    "InWaterTime",
+                ][..],
+            ),
+        ] {
+            let (base, custom) = (&types[template], &types[id]);
+            assert_eq!(custom.species, species, "{id}");
+            assert_eq!(custom.class_id(), template, "{id}");
+            assert_eq!(custom.max_health, expected_health, "{id}");
+            assert_eq!(custom.speed.to_bits(), base.speed.to_bits(), "{id}");
+            assert_eq!(
+                (custom.sounds, custom.texture.as_str()),
+                (base.sounds, base.texture.as_str()),
+                "{id}"
+            );
+            let base_mob = Mob::new(4, base.clone(), at, 0.0);
+            let custom_mob = Mob::new(5, custom.clone(), at, 0.0);
+            assert_eq!(custom_mob.health, expected_health, "{id}");
+            let (base_tag, custom_tag) = (saved(&base_mob), saved(&custom_mob));
+            assert_eq!(keys(&custom_tag), keys(&base_tag), "{id}");
+            for key in expected_keys {
+                assert!(keys(&custom_tag).iter().any(|k| k == key), "{id}: {key}");
+            }
+            let loaded = horizon_client::entity_nbt::mob_from_nbt(&custom_tag, &types, 6, None)
+                .expect("it loads back");
+            assert_eq!(
+                (loaded.kind.id.as_str(), loaded.health),
+                (id, expected_health)
+            );
+            let expected_loot = format!("ruby:entities/{}", id.strip_prefix("ruby:").unwrap());
+            assert_eq!(
+                death_loot_table(&custom_mob, true).as_deref(),
+                Some(expected_loot.as_str())
+            );
+        }
     }
 
     /// A content mod's tameable type (arismoko/horizon#4031) is its template's mob: a wolf, a
@@ -3298,7 +3468,7 @@ mod tests {
             content: horizon_mod_package::content::Content::read(&f.0, &package.manifest).unwrap(),
             jars: Vec::new(),
         };
-        register_mob_effects(&[plain]);
+        register_mob_effects(f.0.as_path(), &[plain]).unwrap();
         // The list `potions::tests` registers, so it holds whichever test runs first.
         assert!(brewing::register_mod_effects([(
             "test:effect".to_owned(),
@@ -3306,6 +3476,75 @@ mod tests {
             brewing::Category::Neutral,
             None
         )]));
+    }
+
+    #[test]
+    fn mob_effect_attribute_modifier_validation_refuses_unknown_attribute_and_duplicates() {
+        use horizon_mod_package::content::{
+            EffectAttributeModifier, EffectCategory, MobEffect,
+        };
+        let known: std::collections::HashSet<String> = [
+            "minecraft:movement_speed".to_owned(),
+            "minecraft:attack_damage".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let make = |modifiers: Vec<EffectAttributeModifier>| MobEffect {
+            id: "ruby:bind".to_owned(),
+            category: EffectCategory::Harmful,
+            color: 0x333333,
+            sort_order: None,
+            attribute_modifiers: modifiers,
+        };
+
+        let ok = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:movement_speed".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "add_multiplied_total".to_owned(),
+        }]);
+        assert!(validate_mob_effect_modifiers(&[("ruby", &ok)], &known).is_ok());
+
+        let unknown_attr = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:not_a_real_attribute".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "add_multiplied_total".to_owned(),
+        }]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &unknown_attr)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown attribute"), "{err}");
+
+        let bad_op = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:movement_speed".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "multiply_all".to_owned(),
+        }]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &bad_op)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown attribute modifier operation"), "{err}");
+
+        let dup_id = make(vec![
+            EffectAttributeModifier {
+                attribute: "minecraft:movement_speed".to_owned(),
+                id: "ruby:effect.dup".to_owned(),
+                amount: -0.2,
+                operation: "add_multiplied_total".to_owned(),
+            },
+            EffectAttributeModifier {
+                attribute: "minecraft:attack_damage".to_owned(),
+                id: "ruby:effect.dup".to_owned(),
+                amount: -1.0,
+                operation: "add_value".to_owned(),
+            },
+        ]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &dup_id)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate attribute modifier id"), "{err}");
     }
 }
 

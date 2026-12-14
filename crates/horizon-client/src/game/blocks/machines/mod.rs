@@ -523,10 +523,7 @@ impl Containers<'_> {
                 2 => false,
                 1 => {
                     &*stack.item == "minecraft:bucket"
-                        || self
-                            .items
-                            .get(&stack.item)
-                            .is_some_and(|i| i.fuel.is_some())
+                        || horizon_client::providers::cooking_fuel(self.items, stack).is_some()
                 }
                 _ => true,
             },
@@ -535,7 +532,7 @@ impl Containers<'_> {
     }
     /// `Container.canPlaceItem` (+ `canPlaceItemThroughFace` for furnaces): `accepts`, and what
     /// the slot holds now. The slots of one item (a jukebox's, a chiseled bookshelf's, a brewing
-    /// stand's bottles) take one only when empty, a furnace's fuel slot no bucket onto a
+    /// stand's bottles) take one only when empty, a furnace's fuel slot no plain bucket onto a
     /// bucket, and a crafter fills its smallest stack first.
     fn can_place(&self, view: &View, slot: usize, stack: &ItemStack) -> bool {
         if !self.accepts(view, slot, stack) {
@@ -547,7 +544,14 @@ impl Containers<'_> {
             _ if view.container.is_some() => true,
             Kind::Jukebox | Kind::Bookshelf => held.is_none(),
             Kind::Brewing => slot >= 3 || held.is_none(),
-            Kind::Furnace => slot != 1 || !is_bucket(stack) || !held.is_some_and(is_bucket),
+            Kind::Furnace => {
+                slot != 1
+                    // Vanilla's `has(COOKING_FUEL)` comes first: a bucket carrying
+                    // fuel is fuel, so it may go onto a bucket already there.
+                    || horizon_client::providers::cooking_fuel(self.items, stack).is_some()
+                    || !is_bucket(stack)
+                    || !held.is_some_and(is_bucket)
+            }
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => {
                     // The slot's own stack sets the limit (`slotStack.getMaxStackSize`).
@@ -923,23 +927,31 @@ impl Game<'_> {
             let at = BlockPos::new(pos.0, pos.1, pos.2);
             self.native_contents_changed(level, at, self.world.block(pos.0, pos.1, pos.2));
         }
-        self.chiseled_bookshelf_synced(pos);
-        if matches!(
-            self.world.block_entities.get(&pos),
-            Some(BlockEntity::Shelf(_))
-        ) {
-            self.mark_block_entity_updated(pos);
+        let entity = self.world.block_entities.get(&pos);
+        // A double chest's halves are 27-slot chest block entities. A hopper (5), dropper (9)
+        // or another container cannot pair; a missing entity is left to `chest_partner` as
+        // before, so a chest state without its entity still notifies the other half.
+        let possible_half = !matches!(entity, Some(e) if e.slots().len() != 27);
+        match entity {
+            Some(BlockEntity::ChiseledBookshelf(_)) => self.chiseled_bookshelf_synced(pos),
+            Some(BlockEntity::Shelf(_)) => self.mark_block_entity_updated(pos),
+            _ => {}
         }
-        // A double chest's other half changes with it.
-        let halves: Vec<Pos> = std::iter::once(pos)
-            .chain(self.chest_other_half(pos))
-            .collect();
-        for pos in halves {
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
-            self.with_level(|b, level, ticks| {
-                b.container_changed(level, ticks, BlockPos::new(pos.0, pos.1, pos.2))
-            });
+        // A double chest's other half changes with it. Most containers have none, so the
+        // common case does not build a list for the one position it changes.
+        let other = possible_half.then(|| self.chest_other_half(pos)).flatten();
+        self.container_changed_at(pos);
+        if let Some(other) = other {
+            self.container_changed_at(other);
         }
+    }
+    /// [`Self::container_changed`] at one position: the chunk is modified and the
+    /// container's comparators re-read it.
+    fn container_changed_at(&mut self, pos: Pos) {
+        self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
+        self.with_level(|b, level, ticks| {
+            b.container_changed(level, ticks, BlockPos::new(pos.0, pos.1, pos.2))
+        });
     }
     /// `HopperBlockEntity.tryMoveInItem`.
     fn try_move_in_item(
@@ -1766,7 +1778,7 @@ impl Game<'_> {
             self.with_level(|b, level, ticks| b.composter_empty(level, ticks, at));
             let moved = self.add_item(None, hopper, bone_meal, None).is_none();
             self.with_level(|b, level, ticks| b.composter_empty(level, ticks, at));
-            self.world.modified.insert((above.0 >> 4, above.2 >> 4));
+            self.world.mark_dirty((above.0 >> 4, above.2 >> 4));
             return Some(moved);
         }
         let source_hopper = (source.kind == Kind::Hopper).then_some(above);
@@ -2913,6 +2925,139 @@ mod brewing_fuel_transfer_tests {
                 assert_eq!(
                     containers.get(&stand, 4).map(|s| s.count),
                     accepted.then_some(1)
+                );
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod furnace_fuel_transfer_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_game;
+
+    #[test]
+    #[ignore = "daily"]
+    fn hopper_furnace_fuel_transfer_respects_stack_components() {
+        with_game(|game| {
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let hopper_pos = (8, 64, 8);
+            let furnace_pos = (9, 64, 8);
+            for (pos, block) in [
+                (hopper_pos, "minecraft:hopper"),
+                (furnace_pos, "minecraft:furnace"),
+            ] {
+                let state = game.pack.assets.registry.default_state(block).unwrap();
+                game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+            }
+            let fresh_furnace = || {
+                BlockEntity::Furnace(crate::containers::Furnace {
+                    kind: crate::containers::FurnaceKind::Furnace,
+                    items: [None, None, None],
+                    lit_remaining: 0,
+                    lit_total: 0,
+                    cooking_timer: 0,
+                    cooking_total: 200,
+                    speed: 1.0,
+                    recipes_used: Default::default(),
+                })
+            };
+            let default = ItemStack::new("minecraft:coal", 2);
+            let mut custom = ItemStack::new("minecraft:stone", 2);
+            custom.data_mut().set_loot_component(
+                "minecraft:cooking_fuel",
+                &Some(
+                    horizon_core::json_nbt::json_to_tag(
+                        &serde_json::json!({"burn_time": 20, "speed_multiplier": 1.0}),
+                    )
+                    .unwrap(),
+                ),
+            );
+            let mut removed = default.clone();
+            removed.data_mut().set_other(
+                "!minecraft:cooking_fuel",
+                Some(horizon_core::nbt::Tag::Compound(Default::default())),
+            );
+            for (stack, accepted) in [
+                (default, true),
+                (custom, true),
+                (removed, false),
+                (ItemStack::new("minecraft:stone", 2), false),
+            ] {
+                game.world
+                    .block_entities
+                    .insert(hopper_pos, BlockEntity::Chest(vec![Some(stack); 5]));
+                game.world
+                    .block_entities
+                    .insert(furnace_pos, fresh_furnace());
+                let containers = game.containers();
+                let hopper = containers.view(hopper_pos, false).unwrap();
+                let furnace = containers.view(furnace_pos, false).unwrap();
+                let fuel = containers.get(&hopper, 0).unwrap();
+                assert_eq!(containers.can_place(&furnace, 1, fuel), accepted);
+                assert_eq!(
+                    game.eject_into(hopper_pos, &hopper, &furnace, Direction::West),
+                    accepted
+                );
+                let containers = game.containers();
+                assert_eq!(
+                    containers.get(&hopper, 0).unwrap().count,
+                    if accepted { 1 } else { 2 }
+                );
+                assert_eq!(
+                    containers.get(&furnace, 1).map(|s| s.count),
+                    accepted.then_some(1)
+                );
+            }
+            // A bucket carrying cooking_fuel is fuel first (vanilla's
+            // `has(COOKING_FUEL)` comes before the bucket clause): it may go
+            // onto a bucket already in the fuel slot; a plain bucket may not.
+            let mut fuel_bucket = ItemStack::new("minecraft:bucket", 1);
+            fuel_bucket.data_mut().set_loot_component(
+                "minecraft:cooking_fuel",
+                &Some(
+                    horizon_core::json_nbt::json_to_tag(
+                        &serde_json::json!({"burn_time": 20, "speed_multiplier": 1.0}),
+                    )
+                    .unwrap(),
+                ),
+            );
+            for (stack, accepted) in [
+                (fuel_bucket, true),
+                (ItemStack::new("minecraft:bucket", 1), false),
+            ] {
+                game.world.block_entities.insert(
+                    hopper_pos,
+                    BlockEntity::Chest(vec![Some(stack.clone()); 5]),
+                );
+                game.world.block_entities.insert(
+                    furnace_pos,
+                    BlockEntity::Furnace(crate::containers::Furnace {
+                        kind: crate::containers::FurnaceKind::Furnace,
+                        items: [
+                            None,
+                            Some(ItemStack::new("minecraft:bucket", 1)),
+                            None,
+                        ],
+                        lit_remaining: 0,
+                        lit_total: 0,
+                        cooking_timer: 0,
+                        cooking_total: 200,
+                        speed: 1.0,
+                        recipes_used: Default::default(),
+                    }),
+                );
+                let containers = game.containers();
+                let hopper = containers.view(hopper_pos, false).unwrap();
+                let furnace = containers.view(furnace_pos, false).unwrap();
+                let offered = containers.get(&hopper, 0).unwrap();
+                assert_eq!(
+                    containers.can_place(&furnace, 1, offered),
+                    accepted,
+                    "{stack:?}"
                 );
             }
         });
@@ -4560,7 +4705,8 @@ mod stack_size_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         let chest = (2, 4, 3);
         let state = game
             .pack
@@ -4640,7 +4786,8 @@ mod stack_size_tests {
                 // Parts first: the game resolves its own parts table when it is made, and
                 // dispatch reads that table, not one installed after it.
                 install_parts(&mods).unwrap();
-                let mut game = server_game();
+                let mut resources = None;
+                let mut game = server_game(&mut resources);
                 let pos = (2, 4, 3);
                 let state = game
                     .pack

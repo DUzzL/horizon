@@ -97,6 +97,14 @@ const BUTTONS: [(Status, &str, u32); 3] = [
 ];
 
 impl Game<'_> {
+    /// `DebugScreenOverlay.showDebugScreen`: whether the debug overlay will draw this frame,
+    /// accounting for enabled debug entries (including always-on entries while F3 is off) and
+    /// HUD visibility (`hide_gui` hides it unless a screen or the title is open).
+    pub(in crate::game) fn debug_overlay_visible(&self) -> bool {
+        let screen_open = self.title.is_some() || self.screen != Screen::Playing;
+        let reduced = self.reduced_debug_info();
+        self.debug_entries.any_enabled(self.debug, reduced) && !(self.ui.hide_gui && !screen_open)
+    }
     /// `KeyboardHandler`'s F3+F6: closes the screen if it is open, else opens
     /// it over whatever screen yields (`canInterruptScreen`), closing that
     /// screen first.
@@ -139,7 +147,12 @@ impl Game<'_> {
                 self.set_screen(Screen::Playing);
                 self.capture(true);
             }
-            Screen::Mod => self.close_mod_screen(),
+            Screen::Mod => {
+                if self.mod_screen_menu().is_some() {
+                    self.close_container();
+                }
+                self.close_mod_screen();
+            }
             _ => {}
         }
     }
@@ -291,7 +304,8 @@ impl Game<'_> {
         batch.text_styled(atlas, &title, title_x, header_top + 5.0, u32::MAX, true);
         s.search.x = title_x + atlas.font.width_text(&title) + 8.0;
         s.search.y = header_top;
-        s.search.draw(batch, atlas, None);
+        let hovered = s.search.hovered_at(self.cursor);
+        s.search.draw_hovered(batch, atlas, None, hovered);
         if s.search.value.is_empty() {
             let hint = Text::translate("debug.options.search", &[])
                 .with_color(HINT)
@@ -671,16 +685,20 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn title_debug_overlay_draws_without_a_level() {
+        use horizon_client::debug_entries::Status;
         use horizon_client::debug_keys::KeyAction;
+        use mod_api::prelude::ClientViewClientHost;
         let mut resources = None;
         let mut game = title_game(&mut resources);
         assert!(game.player.is_none() && game.renderer.is_none() && game.integrated.is_none());
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(
             game.debug,
             "the ordinary F3 toggle already reaches the title"
         );
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut overlay = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut overlay, [1280, 720]);
         assert!(
@@ -690,12 +708,22 @@ mod tests {
         assert!(game.title.is_some());
         // Gui treats the title as an open screen even when F1 hides the HUD.
         game.ui.hide_gui = true;
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut hidden_hud = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut hidden_hud, [1280, 720]);
         assert!(!hidden_hud.vertices.is_empty());
+        // With F1 hiding the HUD and no screen open, the debug overlay does not draw.
+        let saved_title = game.title.take();
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        game.title = saved_title;
+        game.ui.hide_gui = false;
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(!game.debug);
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        // An always-on debug entry keeps the overlay visible even with F3 off.
+        game.debug_entries.set_status("fps", Status::AlwaysOn);
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
     }
 
     #[test]

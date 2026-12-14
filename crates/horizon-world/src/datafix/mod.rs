@@ -61,6 +61,14 @@ pub fn identifier(id: &str) -> Option<(String, String)> {
     (ns_ok && path_ok).then(|| (ns.to_owned(), path.to_owned()))
 }
 
+/// `UUID.fromString` as `(getMostSignificantBits, getLeastSignificantBits)`: the
+/// conversion `AbstractUUIDFix.createUUIDFromString` and `EntityStringUuidFix`
+/// share, so both fixes split a UUID string identically.
+fn uuid_from_string(s: &str) -> Option<(i64, i64)> {
+    let uuid = horizon_core::text::parse_java_uuid(s)?;
+    Some(((uuid >> 64) as u64 as i64, uuid as u64 as i64))
+}
+
 /// What a fix works on: the root value, its type and the fix's key.
 pub struct Cx<'a> {
     root: Ty,
@@ -396,9 +404,11 @@ pub fn saved_data_type(relative: &str) -> Option<Ty> {
     if name.ends_with("/command_storage") {
         return Some(Ty::SavedCommandStorage);
     }
+    // `MapId.key()` is `"maps/" + id` for any int, negative ids included.
     if let Some(n) = name.strip_prefix("minecraft/maps/")
-        && !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
+        && let Some(digits) = n.strip_prefix('-').or(Some(n))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
     {
         return Some(Ty::SavedMapData);
     }

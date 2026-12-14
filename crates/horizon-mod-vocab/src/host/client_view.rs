@@ -24,6 +24,12 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Whether the debug overlay will draw this frame (`DebugScreenOverlay.showDebugScreen`):
+    /// true when any debug entry is enabled (including always-on entries while F3 is off) and
+    /// either the HUD is not hidden or a screen is open.
+    #[access(ClientSetup)]
+    fn debug_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]
@@ -238,4 +244,11 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// Ticks remaining before the local player's next block begins breaking
+    /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks (or creative's
+    /// instant break), counting down by one per continued-destroy tick, and 0
+    /// outside a world.
+    #[access(ClientSetup)]
+    fn mining_destroy_delay(&self) -> u32;
 }

@@ -5,10 +5,13 @@
 //! versions, corrupt payloads and write failures always use the normal loader.
 //! Snapshots live in the game's own cache folder ([`set_dir`]), never in the
 //! resource folder: that one is shared by worktrees and copied between installed
-//! versions by the launcher. Its key includes a hash of the code that resolves
-//! the tables (this crate, `horizon-core`, their dependencies; see `build.rs`),
-//! so a build that resolves them differently never reads another build's
-//! snapshot, while a rebuild that only touched other crates keeps them.
+//! versions by the launcher. A snapshot's key is its format version plus
+//! digests of exactly the resource files and registry it is resolved from —
+//! never a build or lockfile hash — so unrelated code or dependency edits keep
+//! the snapshots, while changed resources miss. Loader or layout changes must
+//! therefore bump the format version (`VERSION`, `REGISTRY_VERSION`, and the
+//! caller versions of the `shared`/`keyed` snapshots): no build hash catches
+//! them any more, and a forgotten bump would silently reuse a stale snapshot.
 use super::*;
 use crate::registry::snapshot as registry_snapshot;
 use serde::{Deserialize, Serialize};
@@ -24,11 +27,11 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 4;
-const FILE_NAME: &str = "behaviours-v4.bin";
+const VERSION: u32 = 6;
+const FILE_NAME: &str = "behaviours-v6.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
-const REGISTRY_VERSION: u32 = 1;
-const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
+const REGISTRY_VERSION: u32 = 2;
+const REGISTRY_FILE_NAME: &str = "registry-v2.bin";
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
@@ -127,13 +130,11 @@ struct Block {
     feature: Option<String>,
     grow_probability: f64,
     growth_direction: u8,
-    #[serde(default)]
     growing_plant_head: Option<u16>,
-    #[serde(default)]
     growing_plant_body: Option<u16>,
-    #[serde(default)]
     growing_plant_kelp: bool,
     schedule_fluid_ticks: bool,
+    declared_waterlogged: bool,
     weather: u8,
     ignite_odds: i32,
     burn_odds: i32,
@@ -151,33 +152,23 @@ struct Item {
     game_master: bool,
 }
 
-/// The build that resolves the tables: a hash of this crate's and
-/// `horizon-core`'s sources, `Cargo.lock` and the profile (`build.rs`). The
-/// version constant alone misses loader changes that keep a snapshot's layout.
-fn hash_build(hasher: &mut Sha256) {
-    hash_str(hasher, env!("HORIZON_WORLD_SOURCES"));
-}
-
 fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
-    keyed_fingerprint(b"horizon resolved behaviours 2", &[], registry, root)
+    keyed_fingerprint(b"horizon resolved behaviours 2", VERSION, registry, root)
 }
 
-/// A snapshot key over `label`, this build ([`hash_build`]), `extra_build`
-/// (the code of a crate above this one that resolves its own snapshot), the
-/// block-table sources ([`sources_digest`]) and `registry`.
+/// A snapshot key over `label`, the snapshot format `version`, the block-table
+/// sources ([`sources_digest`]) and `registry`. Nothing about the build — no
+/// source, manifest, profile or lockfile hash — so only a format-version bump
+/// or a change to the resources or registry moves a key.
 fn keyed_fingerprint(
     label: &[u8],
-    extra_build: &[&str],
+    version: u32,
     registry: &BlockRegistry,
     root: &Path,
 ) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(label);
-    // The build that resolved the tables.
-    hash_build(&mut hasher);
-    for extra in extra_build {
-        hash_str(&mut hasher, extra);
-    }
+    hasher.update(version.to_le_bytes());
     hasher.update(sources_digest(root)?);
     // The registry argument may be modified independently of facts.json.
     hasher.update((registry.len() as u64).to_le_bytes());
@@ -223,7 +214,7 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
 
 /// The files [`sources_digest`] hashes: the block-table sources under `root`
 /// and every fluid tag beside them.
-fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = [
         "facts.json",
         "block-behaviours.json",
@@ -234,11 +225,7 @@ fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     .iter()
     .map(|relative| root.join(relative))
     .collect();
-    let mut fluids: Vec<PathBuf> = fs::read_dir(root.join("data/minecraft/tags/fluid"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
-    fluids.sort();
-    paths.extend(fluids);
+    paths.extend(crate::tag_layers::paths(root, "fluid")?);
     // The item tags the loader resolves (nested tag files included), like
     // the fluid ones. A root without them resolves none, so a missing
     // folder contributes no files instead of failing the digest.
@@ -614,6 +601,7 @@ impl Snapshot {
                 growing_plant_body: block.growing_plant_body.map(|v| v.0),
                 growing_plant_kelp: block.growing_plant_kelp,
                 schedule_fluid_ticks: block.schedule_fluid_ticks,
+                declared_waterlogged: block.declared_waterlogged,
                 weather: block.weather,
                 ignite_odds: block.ignite_odds,
                 burn_odds: block.burn_odds,
@@ -779,6 +767,7 @@ impl Snapshot {
                     growing_plant_body: wire.growing_plant_body.map(BlockId),
                     growing_plant_kelp: wire.growing_plant_kelp,
                     schedule_fluid_ticks: wire.schedule_fluid_ticks,
+                    declared_waterlogged: wire.declared_waterlogged,
                     weather: wire.weather,
                     ignite_odds: wire.ignite_odds,
                     burn_odds: wire.burn_odds,
@@ -925,8 +914,9 @@ fn write_snapshot(
 
 /// Snapshots of other tables this crate resolves from the prepared resources
 /// (the world generator's block tables, `worldgen::generator_blocks`): the
-/// same folder ([`set_dir`]), format, checks and build hash as the behaviour
-/// snapshot. Every miss or error is `None` or a skipped write.
+/// same folder ([`set_dir`]), format and checks as the behaviour snapshot,
+/// keyed the same way (format version plus resource and registry digests).
+/// Every miss or error is `None` or a skipped write.
 pub(crate) mod keyed {
     use super::*;
     pub(crate) use super::{Shape, shape_from_wire, shape_wire};
@@ -947,17 +937,20 @@ pub(crate) mod keyed {
     }
 
     /// The key of a snapshot resolved from `registry` and the `files` under
-    /// `root` (the resource root): `label` (the table and its layout), this
-    /// build and the behaviour key ([`fingerprint`]: the block sources and
-    /// every registry state), and the files' contents.
+    /// `root` (the resource root): `label` (the table and its layout), the
+    /// snapshot format `version`, the behaviour key ([`fingerprint`]: the
+    /// behaviour format version, the block sources and every registry state),
+    /// and the files' contents.
     pub(crate) fn key(
         label: &str,
+        version: u32,
         registry: &BlockRegistry,
         root: &Path,
         files: &[PathBuf],
     ) -> io::Result<[u8; 32]> {
         let mut hasher = Sha256::new();
         hash_str(&mut hasher, label);
+        hasher.update(version.to_le_bytes());
         hasher.update(fingerprint(registry, root)?);
         hasher.update(paths_digest(root, files)?);
         Ok(hasher.finalize().into())
@@ -1020,11 +1013,12 @@ fn write(
     write_snapshot(dir, FILE_NAME, MAGIC, VERSION, &fingerprint, &serialized)
 }
 
-/// `facts.json` is the registry's only source.
+/// `facts.json` is the registry's only source: the key is the registry
+/// format version plus that file's digest.
 fn registry_fingerprint(root: &Path) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"horizon block registry 1");
-    hash_build(&mut hasher);
+    hasher.update(b"horizon block registry 2");
+    hasher.update(REGISTRY_VERSION.to_le_bytes());
     hasher.update(paths_digest(root, &[root.join("facts.json")])?);
     Ok(hasher.finalize().into())
 }
@@ -1088,15 +1082,16 @@ pub mod shared {
     }
 
     /// The key of a snapshot resolved from `registry` and the block sources
-    /// under `root` by code hashed as `build` (the caller's own build hash; this
-    /// crate's is always included). `label` names the table and its layout.
+    /// under `root`: `label` names the table and its layout, and `version` is
+    /// the snapshot's format version, which the caller must bump whenever its
+    /// loader or layout changes.
     pub fn fingerprint(
         label: &str,
-        build: &[&str],
+        version: u32,
         registry: &BlockRegistry,
         root: &Path,
     ) -> io::Result<[u8; 32]> {
-        keyed_fingerprint(label.as_bytes(), build, registry, root)
+        keyed_fingerprint(label.as_bytes(), version, registry, root)
     }
 
     /// The block sources under `root` as their paths, lengths and
@@ -1408,6 +1403,69 @@ mod tests {
             hasher.update(Sha256::digest(piece));
         }
         assert_eq!(hash_contents(&bytes), <[u8; 32]>::from(hasher.finalize()));
+    }
+
+    /// A snapshot key is the format version plus the resource and registry
+    /// digests: an unrelated `Cargo.lock` edit (not a resolved source) leaves
+    /// both keys alone, while a changed resource file — or, for the behaviour
+    /// key, a different format version — moves them.
+    #[test]
+    fn snapshot_keys_track_resources_and_version_not_the_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-snapshot-key-test-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let root = FixtureDir(dir);
+        fs::create_dir_all(root.0.join("data/minecraft/tags/fluid")).unwrap();
+        for file in [
+            "facts.json",
+            "block-behaviours.json",
+            "gameplay-facts.json",
+            "block-tags.json",
+            "cached-collision.nbt",
+        ] {
+            fs::write(root.0.join(file), file).unwrap();
+        }
+        let registry = BlockRegistry::from_facts_json(
+            &br#"{"states":[
+                ["minecraft:air",true,false,"Block{minecraft:air}",{"id":"minecraft:air"}],
+                ["minecraft:stone",false,false,"Block{minecraft:stone}",{"id":"minecraft:stone"}]
+            ],"defaults":{"minecraft:air":0,"minecraft:stone":1}}"#[..],
+        )
+        .unwrap();
+        fs::write(root.0.join("Cargo.lock"), "one\n").unwrap();
+        let key = fingerprint(&registry, &root.0).unwrap();
+        let registry_key = registry_fingerprint(&root.0).unwrap();
+
+        fs::write(root.0.join("Cargo.lock"), "two, an unrelated edit\n").unwrap();
+        assert_eq!(fingerprint(&registry, &root.0).unwrap(), key);
+        assert_eq!(registry_fingerprint(&root.0).unwrap(), registry_key);
+        assert_ne!(
+            keyed_fingerprint(
+                b"horizon resolved behaviours 2",
+                VERSION + 1,
+                &registry,
+                &root.0
+            )
+            .unwrap(),
+            key
+        );
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.0.join("block-tags.json"))
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_ne!(fingerprint(&registry, &root.0).unwrap(), key);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.0.join("facts.json"))
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_ne!(registry_fingerprint(&root.0).unwrap(), registry_key);
     }
 
     /// `facts.json` alone is a registry fixture's whole resource root.

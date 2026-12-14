@@ -31,6 +31,7 @@ fn world_attachments(
             .block_entities
             .attachments_mut(pos)
             .ok_or(AttachmentError::MissingHolder)?;
+        // The chunk was found above, so its data is loaded for setDirty.
         world.modified.insert((x >> 4, z >> 4));
         return Ok(map);
     }
@@ -38,6 +39,7 @@ fn world_attachments(
         return Err(AttachmentError::MissingHolder);
     };
     let map = world.chunks.attachments_mut(&(x, z))?;
+    // attachments_mut required the chunk, so its data is loaded for setDirty.
     world.modified.insert((x, z));
     Ok(map)
 }
@@ -154,7 +156,7 @@ impl Game<'_> {
 
     /// Bind first-store contents to their real owner, including writes made before
     /// insertion by EntityConstructing listeners. Never invent a temporary owner.
-    pub(super) fn bind_resident_entity_attachments(
+    pub(in crate::game) fn bind_resident_entity_attachments(
         &mut self,
         id: u32,
     ) -> Result<(), mod_api::AttachmentError> {
@@ -723,6 +725,10 @@ impl<'a: 'b, 'b> mod_api::LevelRandomHost for LevelTicks<'b, &mut super::GameLev
 impl<'a: 'b, 'b, L: std::ops::Deref<Target = super::GameLevel<'a>>> mod_api::LevelTicksHost
     for LevelTicks<'b, L>
 {
+    fn game_time(&self) -> Option<i64> {
+        Some(horizon_world::level::LevelAccess::game_time(&*self.level))
+    }
+
     fn schedule_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey, delay: i32) -> bool {
         self.level
             .native_schedule_block_tick(self.ticks, pos, block, delay)
@@ -817,6 +823,26 @@ impl<'a: 'b, 'b> mod_api::LevelWriteHost for LevelTicks<'b, &mut super::GameLeve
 
     fn level_event(&mut self, id: i32, pos: [i32; 3], data: i32) -> bool {
         self.level.native_level_event(id, pos, data)
+    }
+
+    fn update_neighbors(
+        &mut self,
+        pos: [i32; 3],
+        source: mod_api::BlockState,
+        update: mod_api::NeighbourUpdate,
+    ) -> bool {
+        let Ok(source) = source.try_into_engine(&()) else {
+            return false;
+        };
+        self.level
+            .write_update_neighbors(self.ticks, pos, source, update)
+    }
+
+    fn neighbor_changed(&mut self, pos: [i32; 3], source: mod_api::BlockState) -> bool {
+        let Ok(source) = source.try_into_engine(&()) else {
+            return false;
+        };
+        self.level.write_neighbor_changed(self.ticks, pos, source)
     }
 }
 

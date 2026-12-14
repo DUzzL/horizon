@@ -7,7 +7,7 @@ use crate::instances::{self, Instance};
 use crate::rust_toolchain::{self, Toolchain};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -392,9 +392,9 @@ fn lease(progress: &dyn Fn(Step)) -> Result<Result<crate::native_cache::Cache, S
     }
 }
 
-/// The old-build cleanup after an attempt, inside its lease; what it freed and kept is logged.
+/// Stamps shared build caches after an attempt, inside its lease, without evicting.
 fn clean_up(cache: &crate::native_cache::Cache) {
-    crate::storage::eviction::after_build_logged(cache, append_log, log_warning)
+    crate::storage::eviction::after_build_logged(cache, log_warning)
 }
 
 /// [`logged`] with the `cache` [`lease`] gave, handing the result to `deliver` as soon as it is
@@ -531,8 +531,8 @@ fn installed_incoming() -> PathBuf {
 
 /// Warns in the build log of each native mod in `home` in the format from before the SDK, which
 /// [`stage_installed`] left out of the build.
-fn warn_legacy(home: &Path) {
-    for path in installed_files(home) {
+fn warn_legacy(home: &Path) -> Result<(), String> {
+    for path in installed_files(home)? {
         if crate::native_status::legacy_format(&path) {
             log_warning(&crate::i18n::trf(
                 "{file} is a native mod in the old format and is left out of this build: it needs a version made for the new SDK.",
@@ -540,15 +540,27 @@ fn warn_legacy(home: &Path) {
             ));
         }
     }
+    Ok(())
 }
 
-fn installed_files(home: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(home.join(INSTALLED))
-        .map(|dir| dir.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+/// The `.hmod` files installed in `home`. A missing installed-mods folder is the normal
+/// no-mods case and reads as an empty list; any other failure to read it or an entry in it
+/// is an error naming the folder, so a build never stages zero mods for a damaged folder.
+fn installed_files(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let folder = home.join(INSTALLED);
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", folder.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+        paths.push(entry.path());
+    }
     paths.retain(|p| p.extension().is_some_and(|e| e == "hmod"));
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// [`installed_mods`] into `out`, which it empties first. A `.hmod` in the format from before the
@@ -557,7 +569,7 @@ fn installed_files(home: &Path) -> Vec<PathBuf> {
 pub(crate) fn stage_installed(home: &Path, out: PathBuf) -> Result<Option<PathBuf>, String> {
     let _ = fs::remove_dir_all(&out);
     let mut count = 0;
-    for path in installed_files(home) {
+    for path in installed_files(home)? {
         let bundle = match horizon_platform::mod_package::index::native::Bundle::read(&path) {
             Ok(bundle) => bundle,
             Err(_) if crate::native_status::legacy_format(&path) => continue,
@@ -1039,7 +1051,8 @@ pub fn version_for(
         hash.update([0]);
     }
     // bundles() reads folders in path order, which with their manifests decides trait dispatch
-    // order: hashed in that order, a different order is another build.
+    // order: hashed in that order, a different order is another build. The Cargo and mod manifests
+    // contain the feature definitions and requests, so changing either also changes the build.
     for b in bundles {
         hash.update(b.manifest.id.as_bytes());
         hash.update([0]);
@@ -1375,10 +1388,8 @@ fn run_checked(
         let mut tail = std::collections::VecDeque::new();
         let mut errors = Vec::new();
         let mut blocked = false;
-        for text in BufReader::new(child.stderr.take().expect("piped"))
-            .lines()
-            .map_while(Result::ok)
-        {
+        let stderr = BufReader::new(child.stderr.take().expect("piped"));
+        let read_result = diagnostics::for_each_lossy_line(stderr, |text| {
             if let Some(kept) = log_text(&text) {
                 let _ = writeln!(log, "{kept}");
             }
@@ -1391,7 +1402,7 @@ fn run_checked(
                 tail.pop_front();
             }
             tail.push_back(text);
-        }
+        });
         let status = child.wait();
         // Before the watcher's join, which can wait out its 100 ms poll.
         let took = started.elapsed();
@@ -1403,6 +1414,7 @@ fn run_checked(
         }
         let status = status.map_err(|e| ran(e.to_string()))?;
         if status.success() {
+            read_result.map_err(|e| ran(e.to_string()))?;
             // Every command of a native build says how long it took, so the log accounts for
             // the whole build and not only the steps that time themselves. The command's stdout
             // went into this log and may not have ended its last line.
@@ -2523,7 +2535,7 @@ fn pipeline(
         &requested,
     )?;
     let exists = target.directory(&version).join(".installed").is_file();
-    if let Some(reason) = prebuilt::refusal(&projects) {
+    if let Some(reason) = prebuilt::refusal(&projects, &declared) {
         return Err(reason.to_string().into());
     }
     // The steps around the mods' compile, timed like each command (`run_checked`), so the log
@@ -2919,7 +2931,7 @@ pub fn build_then<R>(
     let attempt = |cache: Result<&crate::native_cache::Cache, &str>| {
         // After `logged` empties the log: the player reads it to learn why a mod is missing.
         if installed {
-            warn_legacy(&instance.home);
+            warn_legacy(&instance.home)?;
         }
         let lease = cache.map_err(|error| Failed::Other(error.into()))?;
         let folder = stage()?;
@@ -2968,7 +2980,7 @@ pub fn build_then<R>(
                 meta.version = Some(built.version.clone());
             }
         })?;
-        // logged_then() runs central eviction under the retained build lease.
+        // logged_then() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3059,7 +3071,7 @@ pub fn build_server(
         )
         .map_err(String::from)?;
         export(&Target::Server.directory(&built.version), &output)?;
-        // logged() runs central eviction under the retained build lease.
+        // logged() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3595,6 +3607,38 @@ mod tests {
 
     /// A reinstall that can neither move its new folder in nor put the old one back keeps the old
     /// version whole in its staging folder, and the error names it.
+    #[test]
+    fn a_reinstall_that_fails_to_publish_restores_the_old_version() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_that_fails_to_publish_restores_the_old_version",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.10";
+        install_release(tag, "first").unwrap();
+        on_step(|step| {
+            if step == "publish" {
+                return Err("publish failed".into());
+            }
+            Ok(())
+        });
+        let error = install_release(tag, "second").unwrap_err();
+        on_step(|_| Ok(()));
+        assert!(error.contains("publish failed"), "{error}");
+        assert!(
+            backend::is_installed(tag),
+            "the old version is installed again"
+        );
+        let target = backend::version_dir(tag);
+        for name in FILES {
+            assert_eq!(
+                fs::read_to_string(target.join(name)).unwrap(),
+                "first",
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_reinstall_that_cant_put_the_old_version_back_keeps_it() {
         if !in_own_home(
@@ -4638,7 +4682,7 @@ mod tests {
             .collect();
         assert_eq!(enabled, ["veinminer"], "the old file asks for no build");
         clear_log().unwrap();
-        warn_legacy(&home);
+        warn_legacy(&home).unwrap();
         let log = fs::read_to_string(log_path()).unwrap();
         assert!(
             log.starts_with("warning: ") && log.contains("fps_counter.hmod"),
@@ -4667,6 +4711,46 @@ mod tests {
         let error = installed_mods(&home).unwrap_err();
         assert!(error.contains("No native mod is turned on"), "{error}");
         assert_eq!(fs::read(&legacy).unwrap(), bytes, "left as it was");
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_missing_installed_mods_folder_reads_as_no_mods() {
+        let _guard = scratch_state();
+        let home = dir("no-installed-folder-home");
+        // No `INSTALLED` folder at all: the normal case of a game with no native mods.
+        assert_eq!(installed_files(&home).unwrap(), Vec::<PathBuf>::new());
+        let error = installed_mods(&home).unwrap_err();
+        assert!(
+            error.contains("No native mod is turned on"),
+            "a missing folder is no mods, not a read error: {error}"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn an_unreadable_installed_mods_folder_stops_the_build_switch() {
+        let _guard = scratch_state();
+        let home = dir("installed-folder-is-a-file-home");
+        // A plain file where the installed-mods folder should be: the folder can't be read.
+        let folder = home.join(INSTALLED);
+        fs::write(&folder, b"not a folder").unwrap();
+        let error = installed_files(&home).unwrap_err();
+        assert!(
+            error.contains(&folder.display().to_string()),
+            "the error names the folder: {error}"
+        );
+        // Staging stops with that error, not with the no-mods message a damaged folder
+        // used to produce by reading as an empty list.
+        let error = installed_mods(&home).unwrap_err();
+        assert!(
+            error.contains(&folder.display().to_string()),
+            "the build stops on the read error: {error}"
+        );
+        assert!(
+            !error.contains("No native mod is turned on"),
+            "not mistaken for no mods: {error}"
+        );
         let _ = fs::remove_dir_all(home);
     }
 
@@ -4867,6 +4951,39 @@ mod tests {
             assert!(!seen.contains(&now), "{file} is in the key");
             seen.push(now);
         }
+    }
+
+    #[test]
+    fn native_library_features_change_the_installed_version() {
+        let scratch = tempfile::tempdir().unwrap();
+        let physics = scratch.path().join("physics");
+        let consumer = scratch.path().join("consumer");
+        write_bundle(&physics, "physics", "");
+        write_bundle(&consumer, "consumer", "");
+        let library_cargo = physics.join("Cargo.toml");
+        let cargo = fs::read_to_string(&library_cargo).unwrap();
+        fs::write(&library_cargo, format!("{cargo}\n[features]\nsimd=[]\n")).unwrap();
+        let manifest = consumer.join(NATIVE_MANIFEST);
+        let base = fs::read_to_string(&manifest).unwrap();
+        let version = |spec| {
+            fs::write(
+                &manifest,
+                format!("{base}\n[dependencies]\nphysics={spec}\n"),
+            )
+            .unwrap();
+            version_for(
+                A,
+                B,
+                Profile::Optimized,
+                Target::Client,
+                None,
+                &bundles(scratch.path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let defaults = version("'*'");
+        assert_ne!(defaults, version("{version='*', features=['simd']}"));
+        assert_ne!(defaults, version("{version='*', default-features=false}"));
     }
 
     #[test]

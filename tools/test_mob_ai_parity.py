@@ -134,7 +134,7 @@ def scenarios():
     # An enderman in the rain teleports away again and again (LivingEntity.randomTeleport): it lands
     # on the first #entities_can_teleport_to block below the spot, at the spot's own height less the
     # blocks it went down, never into a liquid, and not onto or into #enderman_does_not_teleport_to.
-    # The open field stops before a teleport lands past the probe's loaded 9x9 chunks.
+    # The open field stops before a teleport lands past the probe's loaded 13x13 chunks.
     add('enderman_rain_teleports', 46, ['mob minecraft:enderman 0.5 -60 0.5 0 351 persistent'], 'rain')
     add('enderman_rain_dangers', 300, [
         'fill -32 -61 -32 -1 -61 32 minecraft:magma_block',
@@ -579,6 +579,20 @@ def scenarios():
             'player 6.5 -60 0.5',
             f'mob minecraft:{species} 0.5 -60 0.5 0 1 persistent noai',
         ], 'difficulty=0 time=18000')
+    # A hurt polar bear chases the player onto a step of sand (#22120, #22173). PolarBearMeleeAttackGoal
+    # rears it up close to the player, but only the client runs the stand animation (PolarBear.tick), so
+    # the server's bear keeps its resting eye height and looks at the player from there. One snow layer
+    # on the step has no collision (SnowLayerBlock.getCollisionShape: layers - 1). With snow layers on
+    # the ground beside a one-block pillar, the bear stays below: PathNavigation.getGroundY reads the
+    # floor of the column at the corner its 1.4-wide body aims at, the snow, so MoveControl never jumps.
+    BEAR = ['player 5.5 -59 0.5', 'hurt 10 0']
+    add('polar_bear_step', 200, ['fill 3 -60 -2 7 -60 2 minecraft:sand',
+                                 'mob minecraft:polar_bear 0.5 -60 0.5 270 187 persistent'] + BEAR)
+    add('polar_bear_step_snow', 200, ['fill 3 -60 -2 7 -60 2 minecraft:sand', 'fill 3 -59 -2 7 -59 2 minecraft:snow',
+                                      'mob minecraft:polar_bear 0.5 -60 0.5 270 188 persistent'] + BEAR)
+    add('polar_bear_pillar_snow_ground', 200, ['fill -8 -60 -8 12 -60 8 minecraft:snow', 'block 5 -60 0 minecraft:sand',
+                                               'block 5 -59 0 minecraft:snow',
+                                               'mob minecraft:polar_bear 0.5 -60 0.5 270 321 persistent'] + BEAR)
 
     return s
 

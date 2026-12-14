@@ -776,7 +776,10 @@ release.
 - Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`, the launcher's
   binary under another name: with no
   arguments it opens the per-user setup (`launcher/src/installer.rs`) instead of Home, and
-  `horizon-launcher.exe uninstall` removes it again. Both files are in the release's signed `SHA256SUMS`.
+  `horizon-launcher.exe uninstall` removes it again. When `SIGNPATH_ORGANIZATION_ID` is configured on a real `main`
+  release, the `sign` job (`release` environment) Authenticode-signs the Windows ZIPs and setup executables via
+  SignPath Foundation before `SHA256SUMS` is generated ([`packaging/windows/README.md`](../packaging/windows/README.md)).
+  Both files are in the release's signed `SHA256SUMS`.
 
 Making a launcher release GitHub's latest instead would break servers: builds of `horizon-server` from before signed
 lists ask for `releases/latest` and expect the game's archives there. A server that
@@ -925,11 +928,13 @@ After approving the current head commit, put `/merge` on the first line of a com
 ### Stale pull requests
 
 `.github/workflows/stale-prs.yml` (`tools/ci/stale_prs.py`, daily) closes pull requests left waiting on their author.
-An open, non-draft pull request to main gets the `stale` label and one comment naming the reason when it conflicts
-with main and saw no push, reopen, or person's comment, review or review-thread reply for 4 days, or when its head is
-still the commit a changes-requested review looked at 7 days later and that reviewer hasn't been asked to look again.
-Any push or person's comment takes the label off; unchanged 3 days after the notice, it is closed with a comment (its
-unfinished checks are cancelled, as `cancel-on-close.yml` would), and reopening it starts again. Drafts, the merge
+An open pull request to main gets the `stale` label and one comment naming the reason when it conflicts with main
+and saw no activity from its author for 4 days, or when its head is still the commit a changes-requested review
+looked at 7 days later and that reviewer hasn't been asked to look again, or when it is a draft and its author has
+done nothing on it for 7 days. A draft is only ever swept for that last reason, however long it has also conflicted
+or waited on a review: the longer window replaces the other two for drafts. Any push or person's comment takes
+the label off, as does marking a draft ready for review; unchanged 3 days after the notice, it is closed with a
+comment (its unfinished checks are cancelled, as `cancel-on-close.yml` would), and reopening it starts again. The merge
 queue, other bases and the labels `keep-open`, `pinned`, `proposal`, `tracker` and `release-now` are never touched, nor
 is a pull request whose mergeable state GitHub hasn't worked out yet; each one is read again right before it is
 labelled or closed. At most 30 actions a run. A dry run by hand: `gh workflow run stale-prs.yml` (its `dry_run` box is
@@ -1061,7 +1066,8 @@ Releases ship often, so nothing they leave behind may grow without bound.
 - **Artifacts:** every upload keeps 3 days (nightly parity logs 7); a release's assets live on the release itself.
 - **Mac runners:** `tools/ci/runner-gc.sh` runs every 30 minutes from launchd (`StartInterval` 1800) on the Mac mini, as a copy taken from main
   (`~/.actions-runners/runner-gc.sh`, plist `dev.horizon.runner-gc`), never from a pull request's checkout. It skips a
-  runner in a job, removes a checkout's cargo build folders past 12 GB (`MAX_TARGET_GB`) and harness work folders
+  runner in a job, removes a checkout's cargo build folders past 25 GB (`MAX_TARGET_GB`, set from parity-main's
+  measured 18.9 GB prebuild folder in runs 49132486978 and 49104579449 on 2026-12-13) and harness work folders
   under `.local/` untouched for 3 days (`STALE_DAYS`), and keeps the 2 newest shared preparations (`KEEP_PREPARED`)
   while no runner works. It also stops harness JVMs (vanilla servers, oracles) left orphaned for 3 hours
   (`ORPHAN_HOURS`): parent gone, command line under a runner's checkout or a worktree's `.local/`. `tools/parity.py`

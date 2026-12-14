@@ -797,12 +797,21 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
             Component::Text(t) | Component::Nbt(t) => t.clone(),
             Component::Ident(v) => Tag::String(v.as_str().into()),
             Component::Lore(lines) => Tag::List(lines.clone()),
-            Component::WritableBook { pages, .. } => Tag::compound([(
+            // `Filterable.codec`'s record form, as `WritableBookContent`
+            // saves: `{raw: ..}`, with `filtered` when the page has one.
+            Component::WritableBook { pages, filtered } => Tag::compound([(
                 "pages",
                 Tag::List(
                     pages
                         .iter()
-                        .map(|p| Tag::String(p.as_str().into()))
+                        .enumerate()
+                        .map(|(i, p)| match filtered.get(i).and_then(Option::as_ref) {
+                            Some(f) => Tag::compound([
+                                ("raw", Tag::String(p.as_str().into())),
+                                ("filtered", Tag::String(f.as_str().into())),
+                            ]),
+                            None => Tag::compound([("raw", Tag::String(p.as_str().into()))]),
+                        })
                         .collect(),
                 ),
             )]),
@@ -847,11 +856,13 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
                 });
                 Tag::compound(levels)
             }
+            // `AttackRange.CODEC`'s six names, in its order (vanilla 26.3):
+            // the middle two are the creative reach, not a momentum.
             Component::AttackRange(v) => Tag::compound([
                 ("min_reach", Tag::Float(v[0].to_bits())),
                 ("max_reach", Tag::Float(v[1].to_bits())),
-                ("min_attack_momentum", Tag::Float(v[2].to_bits())),
-                ("max_attack_momentum", Tag::Float(v[3].to_bits())),
+                ("min_creative_reach", Tag::Float(v[2].to_bits())),
+                ("max_creative_reach", Tag::Float(v[3].to_bits())),
                 ("hitbox_margin", Tag::Float(v[4].to_bits())),
                 ("mob_factor", Tag::Float(v[5].to_bits())),
             ]),
@@ -957,9 +968,12 @@ fn components_tag(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> Option<Tag>
             }
             // A removal the item's own prototype would otherwise provide:
             // `totem_of_undying[!death_protection]` must not keep protecting,
-            // nor `bundle[!bundle_contents]` act as a bundle.
-            if (*id == component::DEATH_PROTECTION || *id == component::BUNDLE_CONTENTS)
-                && let Some(name) = name(*id)
+            // `bundle[!bundle_contents]` must not act as a bundle, and a
+            // removed `tooltip_style` must not fall back to the item's default.
+            if matches!(
+                *id,
+                component::DEATH_PROTECTION | component::BUNDLE_CONTENTS | component::TOOLTIP_STYLE
+            ) && let Some(name) = name(*id)
             {
                 map.insert(
                     format!("!{name}").as_str().into(),
@@ -2182,21 +2196,20 @@ mod tests {
         assert!(emerald.test(&ItemStack::new("minecraft:emerald", 2)));
     }
 
-    /// A stack's tooltip style crosses the wire (`DataComponents.TOOLTIP_STYLE`), so a
-    /// server's client draws the styled sprites.
+    /// An `attack_range` patch keeps vanilla's field names across the wire: the
+    /// creative reach is `min_creative_reach`/`max_creative_reach`, not an
+    /// invented momentum, so predicates and `/data` read what the server sent.
     #[test]
-    fn tooltip_style_crosses_the_wire() {
+    fn an_attack_range_patch_keeps_vanillas_field_names() {
         use horizon_protocol::buf::{Reader, Writer};
-        use horizon_protocol::item::Slot;
-        let mut components = vec![String::new(); component::TOOLTIP_STYLE as usize + 1];
-        components[component::TOOLTIP_STYLE as usize] = "minecraft:tooltip_style".into();
-        let items = ["minecraft:air", "minecraft:stone"];
+        use horizon_protocol::item::{Component, Slot, Stack};
+        let mut components = vec![String::new(); component::ATTACK_RANGE as usize + 1];
+        components[component::ATTACK_RANGE as usize] = "minecraft:attack_range".into();
+        let items = ["minecraft:air", "minecraft:diamond_spear"];
+        let names = |names: &[&str]| Ids::from_names(names.iter().map(|s| s.to_string()).collect());
         let builtin = Builtin {
             registries: [
-                (
-                    "minecraft:item".to_owned(),
-                    Ids::from_names(items.iter().map(|s| s.to_string()).collect()),
-                ),
+                ("minecraft:item".to_owned(), names(&items)),
                 (
                     "minecraft:data_component_type".to_owned(),
                     Ids::from_names(components),
@@ -2204,32 +2217,32 @@ mod tests {
             ]
             .into(),
         };
-        let round_trip = |stack: ItemStack| {
-            let wire = crate::lan::guest::stack_to_network(
-                |name| items.iter().position(|i| *i == name).unwrap_or(0) as i32,
-                |registry, name| builtin.get(registry)?.id(name),
-                &Some(stack),
-            );
-            let mut w = Writer::new();
-            Slot::write(&wire, &mut w);
-            let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
-            from_network(&wire, &builtin, &Dynamic::default())
-        };
-        let mut styled = ItemStack::new("minecraft:stone", 1);
-        styled.data_mut().set_other(
-            "minecraft:tooltip_style",
-            Some(Tag::String("sunfall:rare".into())),
+        let mut wire = Stack::new(1, 1);
+        wire.added.push((
+            component::ATTACK_RANGE,
+            Component::AttackRange([1.0, 6.5, 2.0, 6.0, 0.5, 1.5]),
+        ));
+        let mut w = Writer::new();
+        Slot::write(&Some(wire), &mut w);
+        let wire = Slot::read(&mut Reader::new(&w.data)).unwrap().unwrap();
+        let back = from_network(&wire, &builtin, &Dynamic::default());
+        let tag = back
+            .data()
+            .and_then(|d| d.other("minecraft:attack_range"))
+            .cloned()
+            .expect("the component is kept");
+        let field = |name: &str| tag.get(name).cloned();
+        assert_eq!(
+            field("min_creative_reach"),
+            Some(Tag::Float(2.0f32.to_bits()))
         );
         assert_eq!(
-            round_trip(styled).tooltip_style().as_deref(),
-            Some("sunfall:rare")
+            field("max_creative_reach"),
+            Some(Tag::Float(6.0f32.to_bits()))
         );
-        let mut removed = ItemStack::new("minecraft:stone", 1);
-        removed.data_mut().set_other(
-            "!minecraft:tooltip_style",
-            Some(Tag::Compound(Default::default())),
-        );
-        assert_eq!(round_trip(removed).tooltip_style(), None);
+        assert_eq!(field("hitbox_margin"), Some(Tag::Float(0.5f32.to_bits())));
+        assert_eq!(field("min_attack_momentum"), None);
+        assert_eq!(field("max_attack_momentum"), None);
     }
 
     /// A potion with no type, a colour, a name and a custom effect keeps all
@@ -3784,4 +3797,63 @@ mod tests {
         assert!(allows(&zombies, "minecraft:zombie", Some(&builtin)));
         assert!(!allows(&zombies, "minecraft:player", Some(&builtin)));
     }
+
+    /// A server's writable book keeps each page's filtered text through the
+    /// wire conversion and the saved components: a `Filterable` page saves
+    /// as `{raw: ..}`, with `filtered` when the page has one.
+    #[test]
+    fn a_servers_writable_book_keeps_its_filtered_pages() {
+        let mut components = vec![String::new(); component::WRITABLE_BOOK_CONTENT as usize + 1];
+        components[component::WRITABLE_BOOK_CONTENT as usize] =
+            "minecraft:writable_book_content".into();
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec![
+                        "minecraft:air".into(),
+                        "minecraft:writable_book".into(),
+                    ]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let mut wire = Stack::new(1, 1);
+        wire.added.push((
+            component::WRITABLE_BOOK_CONTENT,
+            Component::WritableBook {
+                pages: vec!["hi".into(), "plain".into()],
+                filtered: vec![Some("**".into()), None],
+            },
+        ));
+        let book = from_network(&wire, &builtin, &Dynamic::default());
+        let data = book.data().expect("writable content");
+        assert_eq!(data.writable_pages, ["hi", "plain"]);
+        assert_eq!(
+            data.writable_filtered(),
+            [Some("**".to_string()), None].as_slice()
+        );
+        let saved = crate::item_data::components_tag(0, Some(data)).expect("saved components");
+        assert_eq!(
+            saved.get("minecraft:writable_book_content"),
+            Some(&Tag::compound([(
+                "pages",
+                Tag::List(vec![
+                    Tag::compound([
+                        ("raw", Tag::String("hi".into())),
+                        ("filtered", Tag::String("**".into())),
+                    ]),
+                    Tag::compound([("raw", Tag::String("plain".into()))]),
+                ]),
+            )])),
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "item_sync/tooltip_style_tests.rs"]
+mod tooltip_style_tests;

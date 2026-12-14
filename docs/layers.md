@@ -99,8 +99,9 @@ public API that mods, desktop-class ports and the Horizon layer build on.
 - **Belongs:** the mod API and mod formats, the native mod host, the shader API and pack formats beyond vanilla
   (OptiFine, Polytone, `shaders/`), HDR, controllers, splitscreen, replay recording and playback, the HUD widget
   framework, UI pages and the settings system, agent control (`horizon-ctl`, MCP), the dedicated server's anticheat and chat
-  filter, native chunk encoding (`horizon-chunk-codec`), modpack porting, the opt-in native chunk store
-  (`horizon-chunk-store`), the design tokens of non-vanilla screens.
+  filter, native chunk encoding (`horizon-chunk-codec`), the opt-in native chunk store (`horizon-chunk-store`),
+  and its SaveDir backend (`horizon-chunk-native`),
+  modpack porting, the design tokens of non-vanilla screens.
 - **Exposes what vanilla already uses.** FOV changes, potion effects, the player's state, screens, rendering
   hooks and so on become public API with stable types (arismoko/horizon#1608's patterns). Then a mod, a port or a
   Horizon feature builds on them instead of editing or copying engine code.
@@ -128,6 +129,11 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
     keys (today `game/pad.rs` calls `gamepad::move_vector` and `Game::look_turn` itself).
   - **Menu focus.** Screens say which widget has focus and take "move focus" and "press" (today the pad's
     cursor drives vanilla's screens through mouse events).
+  - **Glyphs.** Engine widgets, `hud_kit` hints, the settings shell and the on-screen keyboard ask a
+    registered provider (`pad_glyph::GlyphProvider`, through `horizon_hooks::glyphs`) which glyph shows
+    an action and where its picture comes from; with none registered they draw the printed label on a
+    dark key, as a keyboard label shows. Horizon's own provider is registered at startup today and
+    moves to the platform crate with the rest of the controllers.
 
   The last two become a registered input source, a trait in the engine that the platform's pad code implements,
   in M6. Until then the pad code stays in its own modules, so that move is a pure file move.
@@ -311,7 +317,12 @@ build pays nothing.
 
 The hooks today: `started` (once, when someone plays: not a dedicated server, a benchmark or an automated run),
 `published` (the world opened to or closed from LAN or friends, on change), `shutdown` (the window closed, the
-world saved) and `tunnel` (the resolver of `friend:` addresses, Play with Friends') and `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
+world saved), `tunnel` (the resolver of `friend:` addresses, Play with Friends'), `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither) and a multiplayer connection's
+lifecycle: `connecting` (address, player name, LAN), `joined`, `left` (on purpose) and `ended` (reason, its
+translation key, whether the server sent it). `ended` may return a `Reconnect` (address, name, LAN, when, attempt of
+attempts): the engine shows its countdown on the Disconnected screen, with Cancel, and connects when it is due; every
+hook hears the end and the first plan wins. Auto-reconnect is built on them (`reconnect.rs`); the engine keeps the
+last server itself (`last_server.rs`). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
 `horizon_hooks::engine` that the engine calls where vanilla does the matching thing; give it plain data or a type
 the engine owns, never one from above. A hook that needs engine types the platform doesn't expose yet (a draw
 context for HUD and chat overlays, a settings page) comes with that type's platform API (M6). An extension point
@@ -470,6 +481,28 @@ pub trait Layer: Sync {
 - Sprites, items and the player's state come with their platform API (M6). They are not in this first
   version.
 
+### Title screen buttons (`horizon_platform::title`)
+
+Full-width buttons a crate above the engine adds to the main title screen below Minecraft Realms, without the
+engine naming the feature itself (the mod host registers the Mods entry here).
+
+```rust
+#[non_exhaustive]
+pub struct Title { pub mods: usize }
+#[non_exhaustive]
+pub enum Opens { Mods }
+pub trait Button: Sync {
+    fn label(&self) -> &'static str;               // translation key
+    fn shown(&self, title: &Title) -> bool { true }
+    fn opens(&self) -> Opens;
+}
+pub fn register(button: &'static dyn Button) -> Result<(), TooLate>;
+```
+
+- Each shown registered button takes a full-width row below Minecraft Realms; the icon row, Options... and Quit
+  Game move down a row per shown button and lift on short screens so they stay clear of the copyright line.
+- With no button shown, the title screen keeps vanilla's exact layout.
+
 ### Look (`horizon_platform::look`)
 
 What the engine draws differently for a crate above, as plain data: PvP & HUD's knobs today (#14217).
@@ -596,6 +629,8 @@ gives every crate its layer. It fails when:
 - a pull request adds an entry to `allowed` or `optional` for a crate that already had a layer (a crate newly split
   out of another may carry the old crate's exceptions, and an `allowed` entry may move to `optional`);
 - shipped code depends on a tool;
+- two crates listed together in `independent` depend on each other in either direction (e.g. `horizon-gameplay` and
+  `horizon-client-gameplay`);
 - a `portable.pending` crate depends on anything beyond its entry, or a pull request adds to an entry.
 
 Each failure names the section of this page that applies. An `allowed` or `optional` entry that has no dependency

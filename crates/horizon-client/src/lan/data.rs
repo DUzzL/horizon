@@ -107,9 +107,12 @@ pub const CORE_PACK: (&str, &str, &str) = ("minecraft", "core", horizon_protocol
 /// from the prepared resources only.
 /// Item stacks carry enchantments and trim holders by the ids in these registries.
 const PACK_REGISTRIES: &[&str] = &[
+    "minecraft:banner_pattern",
     "minecraft:dialog",
     "minecraft:dimension_type",
     "minecraft:enchantment",
+    "minecraft:instrument",
+    "minecraft:painting_variant",
     "minecraft:trim_material",
     "minecraft:trim_pattern",
 ];
@@ -172,6 +175,9 @@ pub struct SyncData {
     pub dynamic: Dynamic,
     registries: Vec<(String, Entries)>,
     pub tags: UpdateTags,
+    /// The tags made for synced enchantments' resolved sets too large to send as lists
+    /// (`holder_sets::expand_enchantments`): sent with `tags`, kept with `registries`.
+    bound_tags: Vec<holder_sets::BoundTag>,
     pub features: Vec<String>,
     /// Vanilla's command tree (the commands report), when found.
     pub commands: Option<super::commands::CommandTree>,
@@ -210,13 +216,171 @@ fn walk(dir: &Path, out: &mut BTreeMap<String, Value>, enchantment: bool) {
     }
 }
 
+fn valid_resource_id(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((ns, path)) => {
+            horizon_core::level_id::valid_level_namespace(ns)
+                && horizon_core::level_id::valid_level_path(path)
+        }
+        None => horizon_core::level_id::valid_level_path(s),
+    }
+}
+
+fn valid_text_component(value: &Value) -> bool {
+    // Vanilla `ComponentSerialization.CODEC`: a string, a non-empty list of
+    // components, or a contents record (never an empty list or object).
+    match value {
+        Value::String(_) => true,
+        Value::Array(items) => !items.is_empty() && items.iter().all(valid_text_component),
+        Value::Object(map) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+/// A JSON number vanilla's `Codec.INT` accepts: an integer, or a float with
+/// no fractional part (`2.0`).
+fn json_int(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| match value.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 9.0e18 => Some(f as i64),
+            _ => None,
+        })
+}
+
+fn validate_painting_variant(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "painting_variant must be a JSON object".to_owned())?;
+    if !obj
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .is_some_and(valid_resource_id)
+    {
+        return Err("painting_variant requires a valid asset_id".to_owned());
+    }
+    let width = json_int(obj.get("width"))
+        .ok_or_else(|| "painting_variant requires an integer width".to_owned())?;
+    if !(1..=16).contains(&width) {
+        return Err(format!(
+            "painting_variant width {width} out of range 1..=16"
+        ));
+    }
+    let height = json_int(obj.get("height"))
+        .ok_or_else(|| "painting_variant requires an integer height".to_owned())?;
+    if !(1..=16).contains(&height) {
+        return Err(format!(
+            "painting_variant height {height} out of range 1..=16"
+        ));
+    }
+    if let Some(title) = obj.get("title")
+        && !valid_text_component(title)
+    {
+        return Err("painting_variant title must be a text component".to_owned());
+    }
+    if let Some(author) = obj.get("author")
+        && !valid_text_component(author)
+    {
+        return Err("painting_variant author must be a text component".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_instrument(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "instrument must be a JSON object".to_owned())?;
+    match obj.get("sound_event") {
+        Some(Value::String(s)) if valid_resource_id(s) => {}
+        Some(Value::Object(sound)) => {
+            if !sound
+                .get("sound_id")
+                .and_then(Value::as_str)
+                .is_some_and(valid_resource_id)
+            {
+                return Err("instrument sound_event requires a valid sound_id".to_owned());
+            }
+            // Vanilla `SoundEvent.DIRECT_CODEC`: `range` is a lenient optional
+            // float with no positivity bound.
+            if let Some(range) = sound.get("range")
+                && !range.as_f64().is_some_and(|r| r.is_finite())
+            {
+                return Err("instrument sound_event range must be a number".to_owned());
+            }
+        }
+        _ => return Err("instrument requires a valid sound_event".to_owned()),
+    }
+    // Vanilla `Instrument.DIRECT_CODEC`: `use_duration` is NON_NEGATIVE_FLOAT.
+    if !obj
+        .get("use_duration")
+        .and_then(Value::as_f64)
+        .is_some_and(|d| d.is_finite() && d >= 0.0)
+    {
+        return Err("instrument requires a non-negative use_duration".to_owned());
+    }
+    if let Some(damage) = obj.get("durability_damage")
+        && !json_int(Some(damage)).is_some_and(|d| d >= 0)
+    {
+        return Err("instrument durability_damage must be a non-negative integer".to_owned());
+    }
+    if !obj
+        .get("range")
+        .and_then(Value::as_f64)
+        .is_some_and(|r| r.is_finite() && r > 0.0)
+    {
+        return Err("instrument requires a positive range".to_owned());
+    }
+    if !obj.get("description").is_some_and(valid_text_component) {
+        return Err("instrument requires a description text component".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_banner_pattern(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "banner_pattern must be a JSON object".to_owned())?;
+    if !obj
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .is_some_and(valid_resource_id)
+    {
+        return Err("banner_pattern requires a valid asset_id".to_owned());
+    }
+    // Vanilla `BannerPattern.DIRECT_CODEC`: plain `Codec.STRING`, so an
+    // empty translation key is loaded.
+    if obj.get("translation_key").and_then(Value::as_str).is_none() {
+        return Err("banner_pattern requires a translation_key".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_pack_entry(dir: &str, value: &Value) -> Result<(), String> {
+    match dir {
+        "painting_variant" => validate_painting_variant(value),
+        "instrument" => validate_instrument(value),
+        "banner_pattern" => validate_banner_pattern(value),
+        _ => {
+            if !value.is_object() {
+                return Err(format!("{dir} must be a JSON object"));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// A synchronized registry's entries from the world's data packs (`<dir>/`
 /// files, the top pack's for each id) over the game's own. Each entry is
 /// ((namespace, path), JSON, from a pack); `file_order` sorts them.
+/// Broken pack files are collected in `refusals` so callers can report all
+/// registry decode failures together.
 fn pack_entries(
     dir: &str,
     overlay: &horizon_world::loot::PackOverlay,
     entries: &mut Vec<((String, String), Value, bool)>,
+    refusals: &mut Vec<String>,
 ) {
     for (id, files) in overlay.kind(dir) {
         let Some((ns, path)) = id.split_once(':') else {
@@ -226,11 +390,21 @@ fn pack_entries(
         let value = match serde_json::from_slice::<Value>(top) {
             Ok(value) => value,
             Err(e) => {
-                log::warn!("Horizon: data pack {dir} {id} is not read: {e}");
+                refusals.push(format!("{dir} {id}: {e}"));
                 continue;
             }
         };
         let key = (ns.to_owned(), path.to_owned());
+        if !overlay.conditions.allows_id(&value, dir, id) {
+            // The winning pack file is disabled, so the lower definition it
+            // overrides must not resurface.
+            entries.retain(|(k, ..)| *k != key);
+            continue;
+        }
+        if let Err(e) = validate_pack_entry(dir, &value) {
+            refusals.push(format!("{dir} {id}: {e}"));
+            continue;
+        }
         match entries.iter_mut().find(|(k, ..)| *k == key) {
             Some(entry) => {
                 entry.1 = value;
@@ -360,6 +534,7 @@ impl SyncData {
             tags: UpdateTags {
                 registries: Vec::new(),
             },
+            bound_tags: Vec::new(),
             features: Vec::new(),
             commands: None,
             recipes: Vec::new(),
@@ -475,11 +650,6 @@ impl SyncData {
         sources: &crate::crafting::ResolvedSources,
     ) -> Result<Self, String> {
         use crate::spans::startup;
-        // The recipe book, the recipe sync and the advancements read the
-        // recipe folder: held here, they share one read of it.
-        let _recipe_files = startup::time("sync.recipe_folder", || {
-            horizon_world::json_folder::read(&resources.join("data/minecraft/recipe"))
-        });
         let registries_step = startup::step("sync.registries");
         let builtin = with_custom_stats(
             Builtin::find(resources)
@@ -488,10 +658,13 @@ impl SyncData {
         );
         let root: PathBuf = resources.join("data/minecraft");
         let mut registries = Vec::new();
+        let mut pack_refusals = Vec::new();
         let mut dynamic = Dynamic {
             custom_components: horizon_protocol::item::custom::entries().next().is_some(),
             ..Default::default()
         };
+        // The tags made for enchantments' resolved sets: kept with the registries they name.
+        let mut bound_tags = kept.map(|kept| kept.bound_tags.clone()).unwrap_or_default();
         for key in SYNCHRONIZED {
             if let Some(kept) = kept.filter(|_| *key != BIOME_REGISTRY || biomes.is_none()) {
                 if let Some((_, entries)) = kept.registries.iter().find(|(name, _)| name == key) {
@@ -551,21 +724,40 @@ impl SyncData {
                     // parser accepts numbers `Value` refuses (an exhaustion of `1e400` is
                     // infinity, as in vanilla), so the whole file must not go through it.
                     let top: BTreeMap<String, &serde_json::value::RawValue> =
-                        serde_json::from_slice(&bytes)
-                            .map_err(|e| format!("damage type {id}: {e}"))?;
-                    let conditions = top
+                        match serde_json::from_slice(&bytes) {
+                            Ok(top) => top,
+                            Err(e) => {
+                                pack_refusals.push(format!("damage type {id}: {e}"));
+                                continue;
+                            }
+                        };
+                    let conditions = match top
                         .get("neoforge:conditions")
                         .map(|raw| serde_json::from_str::<Value>(raw.get()))
                         .transpose()
-                        .map_err(|e| format!("damage type {id}: {e}"))?;
+                    {
+                        Ok(conditions) => conditions,
+                        Err(e) => {
+                            pack_refusals.push(format!("damage type {id}: {e}"));
+                            continue;
+                        }
+                    };
                     let conditions = serde_json::json!({ "neoforge:conditions": conditions.unwrap_or(Value::Null) });
                     if !overlay.conditions.allows_id(&conditions, path, &id) {
                         continue;
                     }
                     let definition =
-                        horizon_world::damage_source::Definition::from_json(&id, &bytes)
-                            .map_err(|e| format!("damage type {id}: {e}"))?;
-                    let (ns, p) = id.split_once(':').ok_or("invalid damage identifier")?;
+                        match horizon_world::damage_source::Definition::from_json(&id, &bytes) {
+                            Ok(definition) => definition,
+                            Err(e) => {
+                                pack_refusals.push(format!("damage type {id}: {e}"));
+                                continue;
+                            }
+                        };
+                    let Some((ns, p)) = id.split_once(':') else {
+                        pack_refusals.push(format!("damage type {id}: invalid damage identifier"));
+                        continue;
+                    };
                     decoded.push((
                         (ns.into(), p.into()),
                         definition.to_nbt(),
@@ -582,7 +774,7 @@ impl SyncData {
                         &mut entries,
                     );
                 }
-                pack_entries(path, overlay, &mut entries);
+                pack_entries(path, overlay, &mut entries, &mut pack_refusals);
             }
             if *key == BIOME_REGISTRY {
                 // A content mod's own biomes: no client has their files, so their data is sent.
@@ -598,7 +790,8 @@ impl SyncData {
                 path,
             );
             if *key == "minecraft:enchantment" {
-                holder_sets::expand_enchantments(&mut entries, resources, overlay, defaults)?;
+                bound_tags =
+                    holder_sets::expand_enchantments(&mut entries, resources, overlay, defaults)?;
             }
             // A biome the mods' modifiers changed is not the client's own file any more:
             // its data is sent, as a pack's biome is.
@@ -653,6 +846,12 @@ impl SyncData {
             );
             registries.push(((*key).to_owned(), e));
         }
+        if !pack_refusals.is_empty() {
+            return Err(format!(
+                "invalid data pack registry definitions:\n{}",
+                pack_refusals.join("\n")
+            ));
+        }
         // The world's packs' dialogs joined the registry above
         // (`pack_entries`); their tags join the root's here, the dialogs'
         // (the Quick Actions key and `show_dialog`) and every other
@@ -662,6 +861,7 @@ impl SyncData {
         let mut tags = Self::load_tags(&root, &builtin, &dynamic, overlay.conditions);
         Self::merge_pack_tags(&mut tags, &root, overlay, &builtin, &dynamic);
         Self::merge_damage_tags(&mut tags, resources, overlay, &builtin, &dynamic)?;
+        Self::merge_bound_tags(&mut tags, &builtin, &dynamic, &bound_tags);
         drop(tags_step);
         let content_identity = if resources.join(crate::content_identity::MARKER).exists()
             || crate::content_identity::requires_horizon()
@@ -699,6 +899,7 @@ impl SyncData {
             dynamic,
             registries,
             tags,
+            bound_tags,
             features: vec!["minecraft:vanilla".to_owned()],
             commands: startup::time("sync.commands", || {
                 super::commands::CommandTree::load(resources)
@@ -747,9 +948,16 @@ impl SyncData {
     ) {
         self.dynamic = kept.dynamic.clone();
         self.registries = kept.registries.clone();
+        self.bound_tags = kept.bound_tags.clone();
         let root = resources.join("data/minecraft");
         self.tags = Self::load_tags(&root, &self.builtin, &self.dynamic, overlay.conditions);
         Self::merge_pack_tags(&mut self.tags, &root, overlay, &self.builtin, &self.dynamic);
+        Self::merge_bound_tags(
+            &mut self.tags,
+            &self.builtin,
+            &self.dynamic,
+            &self.bound_tags,
+        );
     }
 
     /// Whether a synchronized registry holds an entry from a world's pack.
@@ -881,6 +1089,38 @@ impl SyncData {
         Ok(())
     }
 
+    /// The tags made for synced enchantments' resolved sets join their registries' tags,
+    /// each member by its network id (`TagNetworkSerialization.serializeTagsToNetwork`).
+    fn merge_bound_tags(
+        tags: &mut UpdateTags,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+        bound: &[holder_sets::BoundTag],
+    ) {
+        for (registry, name, members) in bound {
+            let Some(names) = Self::registry_names(builtin, dynamic, registry) else {
+                continue;
+            };
+            let entry = TagEntry {
+                name: name.clone(),
+                ids: members
+                    .iter()
+                    .filter_map(|member| names.get(member.as_str()).copied())
+                    .collect(),
+            };
+            match tags.registries.iter_mut().find(|r| &r.registry == registry) {
+                Some(r) => {
+                    r.tags.retain(|tag| tag.name != entry.name);
+                    r.tags.push(entry);
+                }
+                None => tags.registries.push(RegistryTags {
+                    registry: registry.clone(),
+                    tags: vec![entry],
+                }),
+            }
+        }
+    }
+
     /// The tags the server sends (`TagNetworkSerialization.serializeTagsToNetwork`
     /// reads the registries' tags as `TagLoader` loaded them from the whole
     /// pack stack): every synchronized registry the world's packs have tag
@@ -921,9 +1161,11 @@ impl SyncData {
     /// One registry's tags of the pack stack: the resource root's files, then
     /// each world pack's in order (`TagLoader`: a file adds its values, or
     /// replaces the earlier ones with `"replace": true`), nested tags expanded
-    /// to the registry's ids. A tag missing a required entry, an id the
-    /// registry doesn't have or a `#tag` that didn't load, is sent empty, as
-    /// `TagLoader.build` leaves it (`TagLayers::resolve_all`).
+    /// to the registry's ids. `TagLoader.build` publishes only the tags that
+    /// built, and `TagNetworkSerialization` sends only those, so a tag
+    /// missing a required entry, an id the registry doesn't have or a `#tag`
+    /// that didn't load is absent here, never sent empty; its siblings still
+    /// sync. A tag that built empty is sent, with no ids.
     fn merge_registry_tags(
         tags: &mut UpdateTags,
         root: &Path,
@@ -933,11 +1175,10 @@ impl SyncData {
         key: &str,
         kind: &str,
     ) {
-        use horizon_world::tag_layers::TagLayers;
         let Some(names) = Self::registry_names(builtin, dynamic, key) else {
             return;
         };
-        let mut raw: HashMap<String, TagLayers> = HashMap::new();
+        let mut layers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut own = BTreeMap::new();
         walk(&root.join("tags").join(kind), &mut own, false);
         // A pack's filter hides the game's own tag files.
@@ -945,35 +1186,90 @@ impl SyncData {
         for (name, value) in own {
             let id = qualified(&name);
             if !overlay.hides_id(&folder, &id) {
-                raw.entry(id).or_default().push(&value);
+                layers.entry(id).or_default().push(value);
             }
         }
         for (id, packs) in overlay.tag_kind(kind) {
             for bytes in packs {
                 if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-                    raw.entry(id.clone()).or_default().push(&value);
+                    layers.entry(id.clone()).or_default().push(value);
                 }
             }
         }
-        let resolved: BTreeMap<_, _> = TagLayers::resolve_all(raw, |id| names.contains_key(id))
-            .into_iter()
-            .collect();
-        let entries: Vec<_> = resolved
-            .into_iter()
-            .map(|(name, members)| TagEntry {
-                name,
-                ids: members
-                    .iter()
-                    .filter_map(|member| names.get(member.as_str()).copied())
-                    .collect(),
-            })
-            .collect();
+        let entries = Self::synced_tag_entries(layers, &names);
         tags.registries.retain(|r| r.registry != key);
         if !entries.is_empty() {
             tags.registries.push(RegistryTags {
                 registry: key.into(),
                 tags: entries,
             });
+        }
+    }
+
+    /// `TagLoader.build` over one registry's layered tag files, as network
+    /// ids: the shared binder (`TagDefinitions::build`, Java map order and
+    /// `DependencySorter` cycle pruning, as the damage tags bind), which
+    /// publishes only the tags whose required entries all resolved. The
+    /// binder's depth/size caps exceed vanilla `TagLoader`, which has none,
+    /// so a refusal falls back to the iterative `TagLayers::resolve_all`
+    /// (which also omits failed tags) instead of dropping the registry.
+    fn synced_tag_entries(
+        layers: BTreeMap<String, Vec<Value>>,
+        names: &HashMap<&str, i32>,
+    ) -> Vec<TagEntry> {
+        use horizon_world::tag_layers::TagLayers;
+        use horizon_world::worldgen::tags::TagDefinitions;
+        // ResourceManager lists stacks in Identifier file order (path first,
+        // namespace second); insertion order matters when cycles are pruned.
+        let mut stack: Vec<(String, Vec<Value>)> = layers.into_iter().collect();
+        stack.sort_by_cached_key(|(id, _)| {
+            let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+            (format!("{path}.json"), ns.to_owned())
+        });
+        let mut definitions = TagDefinitions::default();
+        for (id, versions) in &stack {
+            for value in versions {
+                if let Err(e) = definitions.apply_json(id, "pack", &value.to_string()) {
+                    log::warn!("Horizon: tag {id} is not read: {e}");
+                }
+            }
+        }
+        match definitions.build(|id, _| names.get(id).copied()) {
+            Ok(built) => {
+                for (id, missing) in &built.missing {
+                    let missing: Vec<String> =
+                        missing.iter().map(|entry| entry.entry.display()).collect();
+                    log::error!(
+                        "Couldn't load tag {id} as it is missing following references: {}",
+                        missing.join(", ")
+                    );
+                }
+                built
+                    .tags
+                    .into_iter()
+                    .map(|(name, ids)| TagEntry { name, ids })
+                    .collect()
+            }
+            Err(e) => {
+                log::warn!("Horizon: tag binder refused synced tags ({e}); resolving iteratively");
+                let mut raw: HashMap<String, TagLayers> = HashMap::new();
+                for (id, versions) in &stack {
+                    let layers = raw.entry(id.clone()).or_default();
+                    for value in versions {
+                        layers.push(value);
+                    }
+                }
+                TagLayers::resolve_all(raw, |id| names.contains_key(id))
+                    .into_iter()
+                    .map(|(name, members)| TagEntry {
+                        name,
+                        ids: members
+                            .iter()
+                            .filter_map(|member| names.get(member.as_str()).copied())
+                            .collect(),
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -1028,63 +1324,19 @@ impl SyncData {
             let Some(names) = Self::registry_names(builtin, dynamic, &key) else {
                 continue;
             };
-            let mut tags = Vec::new();
-            for name in files.keys() {
-                let mut ids = Vec::new();
-                let mut seen = HashSet::new();
-                Self::expand(&files, name, &names, &mut ids, &mut seen);
-                tags.push(TagEntry {
-                    name: format!("minecraft:{name}"),
-                    ids,
+            let layers: BTreeMap<String, Vec<Value>> = files
+                .into_iter()
+                .map(|(name, value)| (format!("minecraft:{name}"), vec![value]))
+                .collect();
+            let tags = Self::synced_tag_entries(layers, &names);
+            if !tags.is_empty() {
+                registries.push(RegistryTags {
+                    registry: key,
+                    tags,
                 });
             }
-            registries.push(RegistryTags {
-                registry: key,
-                tags,
-            });
         }
         UpdateTags { registries }
-    }
-
-    fn expand(
-        files: &BTreeMap<String, Value>,
-        tag: &str,
-        names: &HashMap<&str, i32>,
-        out: &mut Vec<i32>,
-        seen: &mut HashSet<String>,
-    ) {
-        if !seen.insert(tag.to_owned()) {
-            return;
-        }
-        if let Some(file) = files.get(tag) {
-            let members =
-                horizon_world::tag_layers::TagLayers::from_file(file).build(|reference| {
-                    let mut ids = Vec::new();
-                    Self::expand(
-                        files,
-                        reference.trim_start_matches("minecraft:"),
-                        names,
-                        &mut ids,
-                        seen,
-                    );
-                    ids.into_iter()
-                        .filter_map(|id| {
-                            names
-                                .iter()
-                                .find(|(_, n)| **n == id)
-                                .map(|(name, _)| (*name).to_owned())
-                        })
-                        .collect()
-                });
-            for member in members {
-                if let Some(&id) = names.get(qualified(&member).as_str())
-                    && !out.contains(&id)
-                {
-                    out.push(id);
-                }
-            }
-        }
-        seen.remove(tag);
     }
 }
 
@@ -1161,10 +1413,11 @@ mod tests {
     }
 
     /// #20838 `TagLoader.build`: a pack's block tag naming a block the
-    /// registry doesn't have fails to load and is sent empty, the root's
-    /// stone included; an optional missing block adds nothing.
+    /// registry doesn't have fails to load and is absent from the synced
+    /// tags, the root's stone included; a sibling tag still syncs, and an
+    /// optional missing block adds nothing.
     #[test]
-    fn pack_tag_missing_a_required_block_is_sent_empty() {
+    fn pack_tag_missing_a_required_block_is_not_sent() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("tags/block/mineable")).unwrap();
         std::fs::write(
@@ -1210,13 +1463,12 @@ mod tests {
                 .find(|t| t.name == tag)
                 .map(|t| t.ids.clone())
         };
-        assert_eq!(sent("minecraft:mineable/pickaxe"), Some(vec![]));
+        assert_eq!(sent("minecraft:mineable/pickaxe"), None);
         assert_eq!(sent("minecraft:climbable"), Some(vec![1]));
     }
 
     #[test]
     fn included_child_can_be_removed_again() {
-        let names = HashMap::from([("test:one", 1)]);
         let root = tempfile::tempdir().unwrap();
         let files = vec![
             (
@@ -1256,18 +1508,10 @@ mod tests {
                 .find(|t| t.name == tag)
                 .map(|t| t.ids.clone())
         };
+        // The parent built empty (its child added, then removed), so it is
+        // still sent; only a tag that failed to build is absent.
         assert_eq!(sent("test:parent"), Some(vec![]));
         assert_eq!(sent("test:child"), Some(vec![1]));
-        let mut out = Vec::new();
-        let files = BTreeMap::from([
-            (
-                "parent".into(),
-                serde_json::json!({"values":["#child"], "remove":["#child"]}),
-            ),
-            ("child".into(), serde_json::json!({"values":["test:one"]})),
-        ]);
-        SyncData::expand(&files, "parent", &names, &mut out, &mut HashSet::new());
-        assert!(out.is_empty());
     }
 
     #[test]
@@ -1423,7 +1667,14 @@ mod tests {
             "enchantment/harvestmod:scythe".to_owned(),
             vec![br#"{"max_level":5}"#.to_vec()],
         )];
-        pack_entries("enchantment", &PackOverlay::new(&files), &mut found);
+        let mut refusals = Vec::new();
+        pack_entries(
+            "enchantment",
+            &PackOverlay::new(&files),
+            &mut found,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
         file_order(&mut found);
         let names: Vec<String> = found
             .iter()
@@ -1504,7 +1755,9 @@ mod tests {
             ),
         ];
         let overlay = PackOverlay::new(&files);
-        pack_entries("dialog", &overlay, &mut found);
+        let mut refusals = Vec::new();
+        pack_entries("dialog", &overlay, &mut found, &mut refusals);
+        assert!(refusals.is_empty(), "{refusals:?}");
         file_order(&mut found);
         let names: Vec<String> = found
             .iter()
@@ -1804,7 +2057,14 @@ mod tests {
             "dimension_type/test:packed".to_owned(),
             vec![br#"{"min_y":0,"height":64}"#.to_vec()],
         )];
-        pack_entries("dimension_type", &PackOverlay::new(&files), &mut entries);
+        let mut refusals = Vec::new();
+        pack_entries(
+            "dimension_type",
+            &PackOverlay::new(&files),
+            &mut entries,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
 
         let entry = |path: &str| entries.iter().find(|((_, p), ..)| p == path).unwrap();
         let (_, pocket, sent) = entry("pocket");
@@ -1854,6 +2114,232 @@ mod tests {
             changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels),
             None
         );
+    }
+
+    #[test]
+    fn world_packs_sync_painting_variant_instrument_and_banner_pattern() {
+        use horizon_world::loot::PackOverlay;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("registries.json"), "{}").unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        for (rel, body) in [
+            (
+                "data/minecraft/painting_variant/kebab.json",
+                r#"{"asset_id":"minecraft:kebab","width":1,"height":1}"#,
+            ),
+            (
+                "data/minecraft/instrument/ponder_goat_horn.json",
+                r#"{"sound_event":"minecraft:item.goat_horn.sound.0","use_duration":7.0,"range":256.0,"description":{"translate":"instrument.minecraft.ponder_goat_horn"}}"#,
+            ),
+            (
+                "data/minecraft/banner_pattern/base.json",
+                r#"{"asset_id":"minecraft:base","translation_key":"block.minecraft.banner.base"}"#,
+            ),
+        ] {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let files = vec![
+            (
+                "painting_variant/test:mural".to_owned(),
+                vec![
+                    br#"{"asset_id":"test:mural","width":2,"height":3,"title":"Mural"}"#.to_vec(),
+                ],
+            ),
+            (
+                "instrument/test:war_horn".to_owned(),
+                vec![
+                    br#"{"sound_event":{"sound_id":"test:horn.blast","range":32.0},"use_duration":5.0,"range":128.0,"description":"War Horn"}"#.to_vec(),
+                ],
+            ),
+            (
+                "banner_pattern/test:emblem".to_owned(),
+                vec![
+                    br#"{"asset_id":"test:emblem","translation_key":"block.test.banner.emblem"}"#
+                        .to_vec(),
+                ],
+            ),
+        ];
+        let sync = SyncData::load(
+            root.path(),
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(root.path()).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
+        for (registry, vanilla_id, pack_id) in [
+            (
+                "minecraft:painting_variant",
+                "minecraft:kebab",
+                "test:mural",
+            ),
+            (
+                "minecraft:instrument",
+                "minecraft:ponder_goat_horn",
+                "test:war_horn",
+            ),
+            ("minecraft:banner_pattern", "minecraft:base", "test:emblem"),
+        ] {
+            let vanilla_idx = sync.id(registry, vanilla_id).unwrap() as usize;
+            let pack_idx = sync.id(registry, pack_id).unwrap() as usize;
+            let packet = packets
+                .iter()
+                .find(|p| p.registry == registry)
+                .unwrap_or_else(|| panic!("missing registry packet {registry}"));
+            assert!(
+                packet.entries[vanilla_idx].data.is_none(),
+                "{registry}: known vanilla entry stays data-less"
+            );
+            assert!(
+                packet.entries[pack_idx].data.is_some(),
+                "{registry}: world pack entry sends its data"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_pack_registry_files_return_grouped_refusals() {
+        use horizon_world::loot::PackOverlay;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("registries.json"), "{}").unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let files = vec![
+            (
+                "painting_variant/test:bad_json".to_owned(),
+                vec![b"{".to_vec()],
+            ),
+            (
+                "painting_variant/test:bad_size".to_owned(),
+                vec![br#"{"asset_id":"test:bad_size","width":0,"height":1}"#.to_vec()],
+            ),
+            (
+                "instrument/test:no_desc".to_owned(),
+                vec![
+                    br#"{"sound_event":"minecraft:item.goat_horn.sound.0","use_duration":7.0,"range":256.0}"#.to_vec(),
+                ],
+            ),
+            (
+                "damage_type/test:bad_damage".to_owned(),
+                vec![b"{".to_vec()],
+            ),
+            (
+                "banner_pattern/test:no_key".to_owned(),
+                vec![br#"{"asset_id":"test:no_key"}"#.to_vec()],
+            ),
+        ];
+        let err = SyncData::load(
+            root.path(),
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(root.path()).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .err()
+        .expect("broken pack registry definitions must be refused");
+        for expected in [
+            "painting_variant test:bad_json",
+            "painting_variant test:bad_size",
+            "damage type test:bad_damage",
+            "instrument test:no_desc",
+            "banner_pattern test:no_key",
+        ] {
+            assert!(
+                err.contains(expected),
+                "grouped refusal should mention {expected}; got:\n{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_validators_follow_vanilla_codec_bounds() {
+        // Accepted by vanilla's codecs (`PaintingVariant`, `Instrument`,
+        // `SoundEvent`, `BannerPattern` DIRECT_CODECs in 26.3).
+        for (dir, body) in [
+            (
+                "painting_variant",
+                r#"{"asset_id":"test:p","width":2.0,"height":16}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":{"sound_id":"test:horn","range":0},"use_duration":0.0,"range":1.0,"durability_damage":0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":{"sound_id":"test:horn","range":-2.5},"use_duration":0,"range":1,"description":["Horn"]}"#,
+            ),
+            (
+                "banner_pattern",
+                r#"{"asset_id":"test:b","translation_key":""}"#,
+            ),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                validate_pack_entry(dir, &value).is_ok(),
+                "{dir} should accept vanilla-valid {body}"
+            );
+        }
+        // Refused by vanilla's codecs.
+        for (dir, body) in [
+            (
+                "painting_variant",
+                r#"{"asset_id":"test:p","width":2.5,"height":1}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":-1.0,"range":1.0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":0.0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"durability_damage":-1,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"description":[]}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"description":{}}"#,
+            ),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                validate_pack_entry(dir, &value).is_err(),
+                "{dir} should refuse vanilla-invalid {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn condition_disabled_pack_override_removes_lower_entry_without_refusal() {
+        use horizon_world::loot::PackOverlay;
+        // A broken definition whose load conditions disable it: no refusal,
+        // and the root entry it overrides does not resurface.
+        let mut entries = vec![(
+            ("minecraft".to_owned(), "kebab".to_owned()),
+            serde_json::json!({"asset_id": "minecraft:kebab", "width": 1, "height": 1}),
+            false,
+        )];
+        let files = vec![(
+            "painting_variant/minecraft:kebab".to_owned(),
+            vec![
+                br#"{"asset_id":"minecraft:kebab","width":0,"height":1,"neoforge:conditions":[{"type":"neoforge:false"}]}"#
+                    .to_vec(),
+            ],
+        )];
+        let mut refusals = Vec::new();
+        pack_entries(
+            "painting_variant",
+            &PackOverlay::new(&files),
+            &mut entries,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert!(entries.is_empty(), "{entries:?}");
     }
 }
 

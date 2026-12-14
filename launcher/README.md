@@ -18,7 +18,9 @@ The opening, then Play ([clip](docs/opening.webm)):
   folder, and removes it again. **Import a game build…** takes a `horizon-client` you have (one
   built on your fork's Actions, or the zip holding it) and installs it as `imported-<date>-<sha>`:
   a copy of the selected release or Nightly's folder, game files included, with that program as the
-  game. Imported builds are listed apart as unsigned, and no update replaces them.
+  game. Nothing signed that program, so the launcher asks first and imports it only if you trust it
+  (so does dropping one on the window). Imported builds are listed apart as unsigned, and no update
+  replaces them.
 - **Move data to another drive**: Settings → About → Data folder → Move… copies the launcher's
   installations, downloads and account files, the game's worlds and instances, and managed native
   build data to an empty folder. Close games and servers and wait for active jobs first. The launcher
@@ -352,9 +354,10 @@ to download, make executable and run, with no installation and no `libfuse2` (it
 the image where FUSE 2 is there and unpacks it where it is not). It is the same binary as the
 `.tar.gz`, with the libraries GPUI needs beside it; glibc, the graphics drivers and the session's
 D-Bus stay the machine's, so it needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and
-newer). A launcher running from one replaces the AppImage itself when it updates
-(`$APPIMAGE`), and the menu entry it writes starts the AppImage rather than the copy inside the
-image, which is gone when the launcher exits.
+newer). Subcommands run directly from the AppImage file without unpacking it, for example
+`./horizon-launcher-linux-x86_64.AppImage native-lock <folder>`. A launcher running from one
+replaces the AppImage itself when it updates (`$APPIMAGE`), and the menu entry it writes starts the
+AppImage rather than the copy inside the image, which is gone when the launcher exits.
 
 On Linux a release build that starts writes its applications-menu entry only when there is
 none, or when the program the entry starts (its `TryExec`, else its `Exec`) no longer exists.
@@ -412,7 +415,7 @@ and don't set `%ERRORLEVEL%` / `$LASTEXITCODE`. Scripts that need the exit code 
     horizon-launcher install <tag|latest>
     horizon-launcher remove <tag>
     horizon-launcher import-build <path> [--version <tag>] --trust-unsigned   a game program you have, as its own version
-    horizon-launcher prepare [--minecraft <dir>] [--version <tag>]
+    horizon-launcher prepare [--minecraft <dir> | --download] [--version <tag>]
     horizon-launcher play [--version <tag>] [--instance <name>] [--arg <ARG>]...   start the client; --arg passes an extra argument through (repeatable)
     horizon-launcher server [--dir <dir>] [--version <tag>] [--accept-eula]
     horizon-launcher notes [<tag>]                  patch notes as plain text

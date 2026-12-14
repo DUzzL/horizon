@@ -510,7 +510,9 @@ impl BehaviorCxBackend for GoalCx<'_, '_> {
 
     fn attack_target(&self) -> Option<LivingRef> {
         // The brain's own target read through the engine's path, the handle
-        // resolved in the tick's view.
+        // resolved in the tick's view. This is the raw ATTACK_TARGET memory
+        // (`Brain.getMemory`, raw for every brain mob including the warden);
+        // the validated `Mob.getTarget` is the `target` handle's read.
         let who = mobs::ai::brain_target(self.m)??;
         let host = self.w.goal_host?;
         let epoch = host.epoch()?;
@@ -608,6 +610,10 @@ impl mobs::part_goals::GoalHost for Game<'_> {
             return None;
         }
         Some(self.tags_of(super::commands::Target::Mob(mob.id)))
+    }
+
+    fn mob_known_uuid(&self, id: u32) -> Option<u128> {
+        self.known_mob_uuid(id)
     }
 
     fn mob_name(&self, mob: &Mob, actor: &Mob, world: &MobWorld<'_>) -> String {

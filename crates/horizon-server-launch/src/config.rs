@@ -66,7 +66,7 @@ path = ""                    # the game program; empty: the one installed beside
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true      # start the game again when it crashes
 low_memory = false           # true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time
-parallel_tick = false        # true: the server tick shares its work among helper threads (docs/hosting.md)
+parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
 [backups]
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
@@ -139,6 +139,11 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
 
+# Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
+# (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
+# [regions]
+# enabled = true
+#
 # A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
 # Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
 # [mod_http.some_mod]
@@ -263,6 +268,9 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "Regions::is_default")]
+    pub regions: Regions,
     /// `[mod_http.<mod id>]` (docs/modding/src/how-to/world/http-requests.md): the hosts a mod may reach with
     /// `http_get`; the game enforces it. Written only when a mod has a table.
     #[serde(default, skip_serializing_if = "ModHttp::is_default")]
@@ -271,6 +279,29 @@ pub struct Config {
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+}
+
+/// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
+/// `game/runtime/regions.rs`): players in separate areas of a level are ticked in parallel. Off by default; with it off the
+/// tick is vanilla's serial one. A region stays on its own thread, ticks on its own schedule and splits and merges by
+/// itself: `resident_ticks`, the ticks before it came home, and `deadline_ms`, how long a tick waited for its
+/// regions, are gone, and a file that still has them loads and ignores them. `[engine] parallel_tick` alone never turns it on. The
+/// environment variables `HORIZON_REGIONS=0`, `HORIZON_PARALLEL_TICK=0` and `HORIZON_REGION_THREADS=0` still override it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Regions {
+    pub enabled: bool,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub deadline_ms: Option<u32>,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub resident_ticks: Option<u32>,
+}
+impl Regions {
+    fn is_default(&self) -> bool {
+        self.enabled == Self::default().enabled
+    }
 }
 
 /// `[proxy]`: the supervisor listens on `server.port` and signs players in itself (proxy/mod.rs), and the
@@ -486,8 +517,61 @@ pub struct Engine {
     pub restart_on_crash: bool,
     /// The game without transparent huge pages (docs/hosting.md): less memory, slightly slower ticks.
     pub low_memory: bool,
-    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`), for hosts that cannot set the variable.
-    pub parallel_tick: bool,
+    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`, or `auto` for the machine to decide),
+    /// for hosts that cannot set the variable.
+    pub parallel_tick: ParallelTick,
+}
+
+/// `[engine] parallel_tick`: whether the server tick shares its parallel phases' work among helper
+/// threads, and whether it always does or only while it is heavy (docs/hosting.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelTick {
+    /// Every tick stays on one thread: vanilla's, and the default.
+    #[default]
+    Off,
+    /// Every tick's parallel phases share their work.
+    On,
+    /// The game decides between ticks: Auto shares the heavy ones only.
+    Auto,
+}
+
+impl Serialize for ParallelTick {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_bool(false),
+            Self::On => s.serialize_bool(true),
+            Self::Auto => s.serialize_str("auto"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ParallelTick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Bool(bool),
+            Text(String),
+        }
+        // A value that is neither, a number or a table, is refused with what it takes too: serde's
+        // own "did not match any variant" alone would not name the setting or its values.
+        let value = Value::deserialize(d).map_err(|e| {
+            D::Error::custom(format!("parallel_tick: {e}; use true, false or \"auto\""))
+        })?;
+        match value {
+            Value::Bool(on) => Ok(if on { Self::On } else { Self::Off }),
+            // `"auto"`: the game decides. A quoted `true` or `false` reads as it does unquoted.
+            Value::Text(text) => match text.as_str() {
+                "auto" => Ok(Self::Auto),
+                "true" => Ok(Self::On),
+                "false" => Ok(Self::Off),
+                other => Err(D::Error::custom(format!(
+                    "parallel_tick is {other:?}: use true, false or \"auto\""
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -759,7 +843,7 @@ impl Default for Engine {
             resources: String::new(),
             restart_on_crash: true,
             low_memory: false,
-            parallel_tick: false,
+            parallel_tick: ParallelTick::Off,
         }
     }
 }
@@ -1144,6 +1228,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "regions",
         "mod_http",
         "proxy",
     ] {
@@ -1759,6 +1844,50 @@ level-type = "minecraft:amplified"
     fn template_is_the_default() {
         assert_eq!(Config::parse(TEMPLATE).unwrap(), Config::default());
         assert_eq!(render(&Config::default()), TEMPLATE);
+    }
+
+    /// `[engine] parallel_tick` reads `true`, `false` and `"auto"`: the older two still load as they
+    /// always did, and Auto is the third. It is written back the way it was read, and anything else
+    /// is refused rather than silently read as off.
+    #[test]
+    fn parallel_tick_is_off_on_or_auto() {
+        let with = |value: &str| Config::parse(&format!("[engine]\nparallel_tick = {value}\n"));
+        assert_eq!(Config::default().engine.parallel_tick, ParallelTick::Off);
+        assert_eq!(with("true").unwrap().engine.parallel_tick, ParallelTick::On);
+        assert_eq!(
+            with("false").unwrap().engine.parallel_tick,
+            ParallelTick::Off
+        );
+        assert_eq!(
+            with("\"auto\"").unwrap().engine.parallel_tick,
+            ParallelTick::Auto
+        );
+        for (value, engine) in [
+            ("true", ParallelTick::On),
+            ("false", ParallelTick::Off),
+            ("\"auto\"", ParallelTick::Auto),
+        ] {
+            let config = with(value).unwrap();
+            assert_eq!(config.engine.parallel_tick, engine);
+            let written = render(&config);
+            assert!(
+                written.contains(&format!("parallel_tick = {value}")),
+                "{value} was written as:\n{written}"
+            );
+            assert_eq!(Config::parse(&written).unwrap(), config);
+        }
+        let err = with("\"sometimes\"").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "the error lists what it takes: {err:?}"
+        );
+        // A number is neither a boolean nor a word: refused with what it takes, not with serde's
+        // "did not match any variant" alone.
+        let err = with("1").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "a wrong type says what it takes too: {err:?}"
+        );
     }
 
     /// docs/hosting.md shows `server.toml` with its defaults in the `toml` block that starts with `[server]`:

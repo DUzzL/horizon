@@ -14,12 +14,12 @@ pub mod meshlet;
 mod mod_geometry;
 mod mod_tint;
 pub mod packed;
+mod pane;
 pub mod part_tables;
 #[cfg(test)]
 mod part_tables_tests;
 mod sides;
 #[cfg(test)]
-#[path = "mesher/source_tests.rs"]
 mod source_tests;
 use crate::connected::{Pick, TileLayer};
 use crate::{
@@ -1254,6 +1254,13 @@ fn world_tint(tint: Tint, tints: &mut Tints, [x, y, z]: [i32; 3]) -> Option<u32>
     })
 }
 impl MeshTables {
+    /// Whether a mod section-geometry renderer would add quads to a mesh, even an
+    /// all-air section's (`Mesher::mesh_reusing`): such sections cannot be resolved
+    /// with an empty mesh off the meshing workers.
+    pub(crate) fn has_section_geometry(&self) -> bool {
+        !self.section_geometry.is_empty()
+    }
+
     pub fn new(
         assets: &Assets,
         render: &RenderAssets,
@@ -1392,7 +1399,7 @@ impl MeshTables {
                 legacy_solid: s.legacy_solid,
                 overlay: s.has_class("HalfTransparentBlock") || s.has_class("LeavesBlock"),
                 leaves: s.has_class("LeavesBlock"),
-                pane: s.has_class("IronBarsBlock") && name.ends_with("glass_pane"),
+                pane: pane::is_pane(s),
                 opaque_cube: leaf_culling::opaque_cube(
                     s.render_shape,
                     s.can_occlude,

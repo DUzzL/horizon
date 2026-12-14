@@ -389,6 +389,15 @@ impl Visbuffer {
         self.resolve_cache.clear();
     }
 
+    /// The world left (`Renderer::release_world_memory`): its IDs and block tables go
+    /// with it, and the next `fit` makes them again at the size that world needs
+    /// (#19332).
+    pub fn release(&mut self) {
+        self.clear();
+        self.blocks = None;
+        self.ids = None;
+    }
+
     /// Forgets copied block-table generations and cached resolve bind groups after an abandoned
     /// or discarded frame whose encoder never ran on the GPU, forcing the next frame to re-copy
     /// dirty page tables and rebuild any bind groups.
@@ -909,7 +918,8 @@ mod tests {
             false,
             dummy_pipeline_ref,
             dummy_solid,
-        );
+        )
+        .expect("flat terrain test pipelines");
         let stride = std::mem::size_of::<TerrainVertex>() as u64;
         let mut arena = Arena::new(&device, stride, page_vertices, true);
         let mut vis = Visbuffer::new(
