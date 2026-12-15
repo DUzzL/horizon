@@ -317,6 +317,13 @@ pub fn clientbound(
             }
             strip_id(p.encode())
         }
+        (State::Play, cb::BLOCK_EVENT) => {
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::BlockEvent(e) = &mut p {
+                e.block = ids.block.up(e.block).unwrap_or(0);
+            }
+            strip_id(p.encode())
+        }
         (State::Play, cb::SECTION_BLOCKS_UPDATE) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::SectionBlocksUpdate(s) = &mut p {
@@ -807,6 +814,16 @@ pub(super) fn spawn_info(r: &mut Reader, version: ServerVersion) -> Result<play:
     let debug = r.bool()?;
     let flat = r.bool()?;
     let last_death = <crate::buf::Opt<play::GlobalPos>>::read(r)?;
+    let portal_cooldown = r.varint()?;
+    let sea_level = if version.at_most(ServerVersion::V1_21_1) {
+        match dimension.as_str() {
+            "minecraft:the_nether" => 32,
+            "minecraft:the_end" => 0,
+            _ => 63,
+        }
+    } else {
+        r.varint()?
+    };
     Ok(play::SpawnInfo {
         dimension_type,
         dimension,
@@ -816,13 +833,8 @@ pub(super) fn spawn_info(r: &mut Reader, version: ServerVersion) -> Result<play:
         debug,
         flat,
         last_death,
-        portal_cooldown: r.varint()?,
-        // Before the field was synced, ClientLevel inherited Level.getSeaLevel() = 63.
-        sea_level: if version.at_most(ServerVersion::V1_21_1) {
-            63
-        } else {
-            r.varint()?
-        },
+        portal_cooldown,
+        sea_level,
     })
 }
 
@@ -2679,6 +2691,30 @@ pub(crate) mod client_layout_v1_21_1 {
         }
 
         #[test]
+        fn a_pre_1_21_2_login_synthesizes_its_dimensions_sea_level() {
+            for (dimension, sea_level) in [
+                ("minecraft:the_nether", 32),
+                ("minecraft:the_end", 0),
+                ("minecraft:overworld", 63),
+                ("custom:dim", 63),
+            ] {
+                let mut w = Writer::new();
+                w.varint(0);
+                w.string(dimension);
+                w.i64(42);
+                w.u8(0);
+                w.i8(-1);
+                w.bool(false);
+                w.bool(false);
+                w.bool(false);
+                w.varint(5);
+                let info = spawn_info(&mut Reader::new(&w.data), ServerVersion::V1_21_1).unwrap();
+                assert_eq!(info.sea_level, sea_level, "{dimension}");
+                assert_eq!(info.portal_cooldown, 5, "{dimension}");
+            }
+        }
+
+        #[test]
         fn a_teleport_s_angles_become_degrees_and_its_velocity_is_zero() {
             let mut w = Writer::new();
             w.varint(9);
@@ -2728,6 +2764,31 @@ pub(crate) mod client_layout_v1_21_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_event_reasons_pass_through_translate_unchanged() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // The packet's event byte is a reason enum id (10 elder guardian, 11 immediate
+        // respawn), not a `minecraft:game_event` registry id: it passes through as-is.
+        for event in [9u8, 10, 11] {
+            let packet = play::Clientbound::GameEvent(play::GameEvent { event, param: 1.5 });
+            let body = strip_id(packet.encode());
+            let (id, out) = clientbound(
+                &session,
+                State::Play,
+                packet_ids::play::clientbound::GAME_EVENT,
+                &body,
+            )
+            .unwrap()
+            .unwrap();
+            let p = play::Clientbound::decode(id, out.as_deref().unwrap_or(&body)).unwrap();
+            let play::Clientbound::GameEvent(e) = p else {
+                panic!("{p:?}");
+            };
+            assert_eq!(e.event, event);
+            assert_eq!(e.param, 1.5);
+        }
+    }
 
     #[test]
     fn legacy_registries_synthesize_builtin_cats_and_frogs_until_1_21_4() {
@@ -2786,6 +2847,33 @@ mod tests {
         assert_eq!(id, packet_ids::play::clientbound::AWARD_STATS);
         let stats = play::StatList::read(&mut Reader::new(&body.unwrap())).unwrap();
         assert_eq!(stats, vec![(1, 1013, 3), (8, 71, 5)]);
+    }
+
+    #[test]
+    fn a_block_event_takes_the_pinned_block_id_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_8);
+        // 1.21.8 numbers bamboo_planks 23 (24 pinned).
+        let packet = play::Clientbound::BlockEvent(play::BlockEvent {
+            pos: [1, 2, 3],
+            b0: 4,
+            b1: 5,
+            block: 23,
+        });
+        let body = strip_id(packet.encode());
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::BLOCK_EVENT,
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        let p = play::Clientbound::decode(id, &body.unwrap()).unwrap();
+        let play::Clientbound::BlockEvent(e) = p else {
+            panic!("{p:?}");
+        };
+        assert_eq!(e.block, 24);
+        assert_eq!((e.pos, e.b0, e.b1), ([1, 2, 3], 4, 5));
     }
 
     #[test]

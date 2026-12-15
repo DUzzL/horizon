@@ -1073,6 +1073,24 @@ impl ClientSession {
         {
             return Ok(None);
         }
+        // A <=1.20.2 client's resource-pack answer is its action alone, with no pack UUID (the
+        // legacy single-pack slot): the pinned packet wants the legacy pack id (0, the id the
+        // push that reached it was given) before the action.
+        if v.at_most(ServerVersion::V1_20_2)
+            && ((state == State::Configuration
+                && pinned == packet_ids::configuration::serverbound::RESOURCE_PACK)
+                || (state == State::Play && pinned == sb::RESOURCE_PACK))
+        {
+            let mut r = Reader::new(&payload);
+            let action = r.varint()?;
+            if r.remaining() != 0 || !(0..=3).contains(&action) {
+                return Err(crate::Error::new("invalid legacy resource-pack response"));
+            }
+            let mut w = Writer::new();
+            w.uuid(0);
+            w.varint(action);
+            payload = w.data;
+        }
         // A <=1.20.3 client's container_button_click carries its container and button ids as
         // signed bytes (the mirror of `translate::v1_20_3::container_button`): widen both.
         if v.at_most(ServerVersion::V1_20_3)
@@ -1803,6 +1821,36 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
 mod tests {
     use super::*;
     use crate::buf::Codec;
+
+    #[test]
+    fn a_1_20_2_resource_pack_answer_gains_the_legacy_pack_id() {
+        use packet_ids::{configuration::serverbound as cfg_sb, play::serverbound as sb};
+        let find = |state, pinned| {
+            (0..512)
+                .find(|&id| ServerVersion::V1_20_2.serverbound_id_up(state, id) == Some(pinned))
+                .unwrap()
+        };
+        for (state, pinned) in [
+            (State::Configuration, cfg_sb::RESOURCE_PACK),
+            (State::Play, sb::RESOURCE_PACK),
+        ] {
+            let s = ClientSession::new(ServerVersion::V1_20_2);
+            s.reading.store(to_u8(state), Ordering::Release);
+            let (id, body) = s
+                .serverbound(find(state, pinned), vec![3])
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, pinned, "{state:?}");
+            let p =
+                crate::packets::configuration::ResourcePackResponse::read(&mut Reader::new(&body))
+                    .unwrap();
+            assert_eq!((p.id, p.action), (0, 3), "{state:?}");
+            assert!(
+                s.serverbound(find(state, pinned), vec![9]).is_err(),
+                "an action a 1.20.2 client cannot send refuses: {state:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_1_20_3_container_button_click_ids_widen_to_varints() {
@@ -2642,6 +2690,24 @@ mod tests {
         s.clientbound(&body(3, &[])).unwrap();
         s.serverbound(3, Vec::new()).unwrap();
         assert_eq!((s.reading(), s.writing()), (State::Play, State::Play));
+    }
+
+    #[test]
+    fn a_1_21_11_client_gets_pinned_game_event_reasons() {
+        let s = ClientSession::new(ServerVersion::V1_21_11);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        // Reasons 9, 10 (elder guardian) and 11 (immediate respawn) are enum ids, not
+        // registry ids: they reach the older client unchanged.
+        for event in [9u8, 10, 11] {
+            let packet = play::Clientbound::GameEvent(play::GameEvent { event, param: 1.5 });
+            let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap(); // the packet id, in 1.21.11's numbering
+            let e = play::GameEvent::read(&mut r).unwrap();
+            assert_eq!(e.event, event);
+            assert_eq!(e.param, 1.5);
+        }
     }
 
     #[test]
