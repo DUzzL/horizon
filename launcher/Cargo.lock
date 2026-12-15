@@ -3213,6 +3213,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+ "x11rb",
  "zip",
 ]
 
@@ -3318,6 +3319,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "sha2",
@@ -3410,6 +3412,7 @@ dependencies = [
  "idna_adapter",
  "ipconfig",
  "log",
+ "nix 0.31.4",
  "serde_json",
  "sha1",
  "sha2",
@@ -3537,6 +3540,7 @@ dependencies = [
  "libm",
  "log",
  "lz4_flex",
+ "nix 0.31.4",
  "postcard",
  "rustix",
  "serde",
@@ -4215,8 +4219,6 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
  "cty",
@@ -4688,6 +4690,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

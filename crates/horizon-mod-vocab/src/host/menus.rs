@@ -89,8 +89,8 @@ pub trait MenusBackend {
     /// window 0. None for a stale, foreign or closed menu handle.
     #[access(WorldOnly)]
     fn menu_state_id(&self, menu: MenuRef) -> Option<i32>;
-    /// Side: server.
-    /// Registry menu type; the inventory menu has no MenuType in vanilla.
+    /// Side: both.
+    /// Registry menu type; the inventory and mount menus have no MenuType in vanilla.
     /// The outer None means an unavailable menu.
     #[access(WorldOnly)]
     fn menu_kind(&self, menu: MenuRef) -> Option<Option<String>>;
@@ -137,9 +137,12 @@ pub trait MenusBackend {
 #[horizon_mod_api_macros::host_area]
 pub trait MenusClientBackend {
     /// Side: client.
-    /// The open inventory screen's slot boxes in menu slot order
+    /// The open inventory or creative screen's slot boxes in menu slot order
     /// (`AbstractContainerScreen.leftPos`/`topPos` plus each `Slot.x`/`Slot.y`, 16x16). A box
     /// is `[x, y, width, height]` in GUI pixels, with `None` for a hidden slot.
+    /// On the creative screen, answers for `InventoryMenu`'s 46 slots at the selected tab's
+    /// positions (inventory tab: armour `5..=8`, main `9..=35`, hotbar `36..=44`, offhand `45`,
+    /// with crafting `0..=4` as `None`; item and search tabs: hotbar `36..=44` only).
     /// Returns `None` for a stale menu, another screen, or an inventory covered
     /// by the recipe book. The boxes follow the actual layout, including GUI
     /// scale and the recipe book's horizontal offset.

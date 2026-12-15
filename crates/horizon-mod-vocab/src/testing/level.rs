@@ -92,6 +92,7 @@ impl FakeLevel {
                 kind: kind.to_owned(),
                 level,
                 uuid: u128::from(id),
+                living: false,
             }
         })
     }
@@ -362,6 +363,8 @@ pub struct FakeEntity {
     pub level: LevelRef,
     /// Its UUID.
     pub uuid: u128,
+    /// Whether `Host::living` recognizes this entity as a living entity.
+    pub living: bool,
 }
 
 // no wire: in-process testing harness state, not a mod boundary payload.
@@ -379,6 +382,8 @@ pub struct FakeSound {
     pub volume: f32,
     /// Its pitch.
     pub pitch: f32,
+    /// The player excluded from hearing it, if any.
+    pub except: Option<crate::PlayerRef>,
 }
 
 // no wire: in-process testing harness state, not a mod boundary payload.

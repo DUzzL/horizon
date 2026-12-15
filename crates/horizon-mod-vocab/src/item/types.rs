@@ -50,9 +50,10 @@ pub struct MenuKey(pub(crate) u32);
 pub struct EnchantmentKey(pub(crate) u32);
 
 /// The registry facts a recipe viewer needs for an enchantment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
 pub struct EnchantmentInfo {
     /// Registry name, including namespace.
     pub id: String,
@@ -64,17 +65,27 @@ pub struct EnchantmentInfo {
     pub anvil_cost: u32,
     /// Whether the enchantment is in the curse tag.
     pub curse: bool,
+    /// The enchantment's description component as defined (`Enchantment.description`).
+    pub description: Text,
 }
 
 impl EnchantmentInfo {
     /// Construct registry facts for an enchantment.
-    pub fn new(id: String, max_level: u32, weight: u32, anvil_cost: u32, curse: bool) -> Self {
+    pub fn new(
+        id: String,
+        max_level: u32,
+        weight: u32,
+        anvil_cost: u32,
+        curse: bool,
+        description: Text,
+    ) -> Self {
         Self {
             id,
             max_level,
             weight,
             anvil_cost,
             curse,
+            description,
         }
     }
 }
@@ -221,7 +232,8 @@ impl LootDrops<'_> {
         if let Some(weapon) = self.weapon {
             return Some(weapon.clone());
         }
-        let entity = host.entity(u32::try_from(source.direct).ok().filter(|id| *id != 0)?)?;
+        let direct = u32::from_ne_bytes(source.direct.to_ne_bytes());
+        let entity = host.entity((direct != 0).then_some(direct)?)?;
         let living = host.living(entity)?;
         backend_of(host)?.living_weapon_item(living)
     }

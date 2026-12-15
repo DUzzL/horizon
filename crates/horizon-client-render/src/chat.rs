@@ -235,6 +235,8 @@ struct Message {
     source: ChatSource,
     /// `GuiMessage.signature`: a signed player message's, for deletion.
     signature: Option<Box<Signature>>,
+    /// `(owner_mod, tag)` for a mod's replaceable/removable chat line.
+    key: Option<(String, String)>,
 }
 /// A wrapped line (`GuiMessage.Line`).
 #[derive(Clone, Debug)]
@@ -255,10 +257,12 @@ pub struct ChatQol {
     pub compact: bool,
 }
 /// Whether `next` repeats `last`: the same text, kind and tag, neither one signed (a server may
-/// delete a signed message by itself).
+/// delete a signed message by itself) and neither one keyed (a mod may replace a keyed line).
 fn repeats(last: &Message, next: &Message) -> bool {
     last.signature.is_none()
         && next.signature.is_none()
+        && last.key.is_none()
+        && next.key.is_none()
         && last.source == next.source
         && last.tag == next.tag
         && last.content == next.content
@@ -351,6 +355,8 @@ pub struct Chat {
     pub log: bool,
     /// Messages added since the start, for the control socket's events.
     pub received: u64,
+    /// Control events follow receipt order, not the positions of editable HUD lines.
+    receipts: VecDeque<String>,
     /// The Chat option's `visibleMessageFilter` (`set_abilities`).
     abilities: ChatAbilities,
     /// `ChatComponent.messageDeletionQueue`: deletions of messages still
@@ -361,6 +367,8 @@ pub struct Chat {
     pub search_prompt: bool,
     /// PvP & HUD's chat search: only messages holding this (lower case) show.
     search: Option<String>,
+    /// Key `(owner_mod, tag)` attached to the next message stored by `push_message`.
+    next_key: Option<(String, String)>,
     /// The tests' clock in place of the local time.
     #[cfg(test)]
     clock: Option<(u8, u8)>,
@@ -368,6 +376,52 @@ pub struct Chat {
 /// `ChatComponent.QUEUE_EXPAND_ID`: the queue row's click event, handled by
 /// the chat screen itself (`ChatListener.acceptNextDelayedMessage`).
 pub const QUEUE_EXPAND_ID: &str = "minecraft:internal/expand_chat_queue";
+
+/// How tall the queue row's clickable band is, under the messages (`chatBottom + 1 .. + 10`).
+const QUEUE_ROW_HEIGHT: i32 = 9;
+/// The room a press target keeps around its text for the focus outline, which is drawn on the
+/// target's edge: a pixel left of the first glyph and a pixel under the line. The last glyph's
+/// advance and the line's top row leave as much on the other two sides.
+const PRESS_TARGET_ROOM: i32 = 1;
+
+/// A stretch of the open chat a controller's focus lands on ([`Chat::press_targets`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressTarget {
+    /// Its text, the target's name.
+    pub text: String,
+    /// Where it is, in GUI pixels: a pixel left of the text, the row above it, and the text.
+    pub rect: [f32; 4],
+    /// Where its focus outline goes: `rect` and a pixel more right and down.
+    pub outline: [f32; 4],
+}
+
+/// The stretches of a chat line a press does something on, as (text, left, right) in the line's
+/// own pixels: each run of text sharing one click event and, with `copy`, each run with none
+/// that isn't blank.
+fn pressable_runs(font: &crate::font::Font, content: &Text, copy: bool) -> Vec<(String, f32, f32)> {
+    let content = content.resolve_legacy();
+    let mut runs: Vec<(Option<&ClickEvent>, String, f32, f32)> = Vec::new();
+    let mut x = 0.0;
+    for span in &content.spans {
+        let (click, left) = (span.click_event(), x);
+        x += span
+            .text
+            .chars()
+            .map(|c| font.advance(c, &span.style))
+            .sum::<f32>();
+        match runs.last_mut() {
+            Some((last, text, _, right)) if *last == click => {
+                text.push_str(&span.text);
+                *right = x;
+            }
+            _ => runs.push((click, span.text.clone(), left, x)),
+        }
+    }
+    runs.into_iter()
+        .filter(|(click, text, ..)| click.is_some() || (copy && !text.trim().is_empty()))
+        .map(|(_, text, left, right)| (text, left, right))
+        .collect()
+}
 
 /// `ChatComponent`'s queue row: how many messages Chat Delay holds, with the
 /// style that shows the next one (a click, and `chat.queue.tooltip` on hover).
@@ -468,6 +522,7 @@ impl Chat {
                 tag: tag.map(std::sync::Arc::new),
                 source: ChatSource::Player,
                 signature: signature.map(Box::new),
+                key: None,
             },
             focused,
         );
@@ -492,23 +547,147 @@ impl Chat {
                 tag,
                 source,
                 signature: None,
+                key: None,
             },
             focused,
         );
     }
-    #[horizon_mod_api_macros::replaceable]
-    fn push_message(&mut self, font: &crate::font::Font, mut message: Message, focused: bool) {
-        if !self.abilities.shows(message.source) {
-            return;
+    /// Marks the next message added to this chat with `(owner, key)` so the
+    /// same mod can later replace or remove it. Consumed on the next add
+    /// attempt even if the message is filtered out.
+    pub fn set_next_key(&mut self, owner: &str, key: &str) {
+        self.next_key = Some((owner.to_owned(), key.to_owned()));
+    }
+    /// Clears any unconsumed key set by [`Self::set_next_key`].
+    pub fn clear_next_key(&mut self) {
+        self.next_key = None;
+    }
+    /// Replaces an existing message keyed by `(owner, key)` in place, keeping
+    /// its position among the messages, refreshing its fade tick and timestamp,
+    /// logging and counting it as a received message, and rewrapping the chat.
+    /// Returns `true` if a matching message was found and replaced.
+    pub fn replace_keyed(
+        &mut self,
+        atlas: &HudAtlas,
+        owner: &str,
+        key: &str,
+        content: Text,
+        ticks: u64,
+        focused: bool,
+    ) -> bool {
+        self.replace_keyed_with(&atlas.font, owner, key, content, ticks, focused)
+    }
+    fn replace_keyed_with(
+        &mut self,
+        font: &crate::font::Font,
+        owner: &str,
+        key: &str,
+        content: Text,
+        ticks: u64,
+        focused: bool,
+    ) -> bool {
+        let Some(idx) = self
+            .messages
+            .iter()
+            .position(|m| m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key))
+        else {
+            return false;
+        };
+        self.record_receipt(content.plain());
+        let time = self.now();
+        let newer_lines: usize = self.messages.iter().take(idx).map(|m| m.wrapped).sum();
+        let old_wrapped = self.messages[idx].wrapped;
+        let message = &mut self.messages[idx];
+        message.added = ticks;
+        message.time = time;
+        message.repeats = 1;
+        message.content = content;
+        self.rewrap(font);
+        let new_wrapped = self.messages[idx].wrapped;
+        if self.scroll > 0 {
+            if self.scroll >= newer_lines + old_wrapped {
+                self.scroll_by(new_wrapped as i32 - old_wrapped as i32, focused);
+            } else if self.scroll > newer_lines {
+                let offset = (self.scroll - newer_lines).min(new_wrapped);
+                self.scroll = newer_lines + offset;
+                self.scroll_by(0, focused);
+            } else {
+                self.scroll_by(0, focused);
+            }
+            if focused && self.scroll > 0 {
+                self.new_since_scroll = true;
+            }
         }
+        true
+    }
+    /// Removes all messages keyed by `(owner, key)` and rewraps the chat.
+    /// Returns how many messages were removed.
+    pub fn remove_keyed(
+        &mut self,
+        atlas: &HudAtlas,
+        owner: &str,
+        key: &str,
+        focused: bool,
+    ) -> usize {
+        self.remove_keyed_with(&atlas.font, owner, key, focused)
+    }
+    fn remove_keyed_with(
+        &mut self,
+        font: &crate::font::Font,
+        owner: &str,
+        key: &str,
+        focused: bool,
+    ) -> usize {
+        let mut removed_below_scroll = 0usize;
+        let mut cursor = 0usize;
+        for m in &self.messages {
+            let matches = m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key);
+            if matches && cursor < self.scroll {
+                removed_below_scroll += m.wrapped.min(self.scroll - cursor);
+            }
+            cursor += m.wrapped;
+        }
+        let before = self.messages.len();
+        self.messages
+            .retain(|m| !m.key.as_ref().is_some_and(|(o, k)| o == owner && k == key));
+        let removed = before - self.messages.len();
+        if removed == 0 {
+            return 0;
+        }
+        self.rewrap(font);
+        if self.scroll > 0 {
+            self.scroll_by(-(removed_below_scroll as i32), focused);
+        }
+        removed
+    }
+    fn record_receipt(&mut self, text: String) {
         // ChatComponent.logChatMessage: every message shown is in the log.
-        let line = chat_log_line(&message.content.plain());
+        let line = chat_log_line(&text);
         crate::logging::write_only(log::Level::Info, &line);
         if self.log {
             println!("{line}");
         }
-        message.time = self.now();
         self.received += 1;
+        if self.receipts.len() == DEFAULT_HISTORY_CAPACITY as usize {
+            self.receipts.pop_back();
+        }
+        self.receipts.push_front(text);
+    }
+    /// Consume the newest `n` receipts for local chat events, newest first.
+    pub fn take_receipts(&mut self, n: usize) -> Vec<String> {
+        self.receipts.drain(..n.min(self.receipts.len())).collect()
+    }
+    #[horizon_mod_api_macros::replaceable]
+    fn push_message(&mut self, font: &crate::font::Font, mut message: Message, focused: bool) {
+        let next_key = self.next_key.take();
+        if !self.abilities.shows(message.source) {
+            return;
+        }
+        if message.key.is_none() {
+            message.key = next_key;
+        }
+        self.record_receipt(message.content.plain());
+        message.time = self.now();
         if self.qol.compact
             && let Some(last) = self.messages.front()
             && repeats(last, &message)
@@ -699,6 +878,7 @@ impl Chat {
         self.messages.clear();
         self.lines.clear();
         self.deletions.clear();
+        self.next_key = None;
         self.scroll = 0;
     }
     /// `ChatComponent.deleteMessage`: the server deleted a message. One
@@ -752,6 +932,7 @@ impl Chat {
             ))),
             source: ChatSource::Server,
             signature: None,
+            key: None,
         };
         // refreshTrimmedMessages.
         self.rewrap(font);
@@ -1185,6 +1366,64 @@ impl Chat {
             }
         }
         None
+    }
+    /// What a press does something on in the open chat, for a controller's focus to land on: the
+    /// text and the GUI-pixel rectangle of each stretch of the lines in view that has a click
+    /// event, and of the queue row. With `copy` (PvP & HUD's copy on click) the text between
+    /// them too, which copies its message. A press at a rectangle's middle is the one
+    /// [`Chat::style_at`], [`Chat::queue_style_at`] and [`Chat::message_at`] find there.
+    ///
+    /// Neighbouring rectangles touch and never overlap, or the D-pad couldn't step from one to
+    /// the next (`focus_step_strict`); each [`PressTarget::outline`] reaches a pixel further
+    /// right and down, so the focus outline keeps clear of the text on every side.
+    pub fn press_targets(
+        &self,
+        font: &crate::font::Font,
+        height: i32,
+        copy: bool,
+    ) -> Vec<PressTarget> {
+        let scale = self.options.scale as f32;
+        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+        let entry_height = self.options.line_height();
+        let max_width = self.max_width() as f32;
+        let mut out = Vec::new();
+        // GUI pixels from the lines' own (`layout`'s scale and 4 px margin), `rows` tall from
+        // `top`, the row above the text.
+        let room = PRESS_TARGET_ROOM as f32;
+        let mut row = |content: &Text, top: i32, rows: i32, copy: bool| {
+            for (text, left, right) in pressable_runs(font, content, copy) {
+                let width = right.min(max_width) - left;
+                if width > 0.0 {
+                    let rect = [left + 4.0 - room, top as f32, width, rows as f32];
+                    let [x, y, w, h] = rect;
+                    out.push(PressTarget {
+                        text,
+                        rect: rect.map(|v| v * scale),
+                        outline: [x, y, w + room, h + room].map(|v| v * scale),
+                    });
+                }
+            }
+        };
+        let visible = self
+            .lines
+            .len()
+            .saturating_sub(self.scroll)
+            .min(self.lines_per_page(true));
+        for i in 0..visible {
+            let line = &self.lines[i + self.scroll];
+            let pressable = copy || line.content.spans.iter().any(|s| s.click_event().is_some());
+            if pressable {
+                let top = chat_bottom - (i as i32 + 1) * entry_height;
+                row(&line.content, top, entry_height, copy);
+            }
+        }
+        if self.queue > 0 && !self.lines.is_empty() {
+            // Its text starts on its band's first row, a line's on its second.
+            let top = chat_bottom + 1 - PRESS_TARGET_ROOM;
+            let rows = QUEUE_ROW_HEIGHT + PRESS_TARGET_ROOM;
+            row(&queue_line(self.queue), top, rows, false);
+        }
+        out
     }
     /// `DrawingFocusedGraphicsAccess.handleTag` and `handleTagIcon` with the
     /// cursor at GUI position `(x, y)` while chat is focused: the tooltip of
@@ -2175,6 +2414,13 @@ impl ChatScreen {
             self.last_click = Some(now);
         }
         handled
+    }
+
+    /// Whether a click at this point is the suggestions' or the chat box's, so the log under them
+    /// never gets it.
+    pub fn takes_click(&self, x: f64, y: f64) -> bool {
+        let suggestions = self.suggestions.as_ref();
+        suggestions.is_some_and(|l| l.contains(x as i32, y as i32)) || self.input.contains(x, y)
     }
 
     /// `ChatScreen.mouseClicked`: the caller supplies the event's double-click flag.

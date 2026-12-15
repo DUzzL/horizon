@@ -21,8 +21,8 @@ StringTagVisitor.visitByteArray	inline	crates/horizon-client-core/src/snbt.rs::v
 StringTagVisitor.visitIntArray	inline	crates/horizon-client-core/src/snbt.rs::visit	compact [I;..] form
 StringTagVisitor.visitLongArray	inline	crates/horizon-client-core/src/snbt.rs::visit	compact [L;..L] form
 StringTagVisitor.visitList	inline	crates/horizon-client-core/src/snbt.rs::visit	compact list form
-StringTagVisitor.visitCompound	inline	crates/horizon-client-core/src/snbt.rs::visit	compact form; keys sorted
-StringTagVisitor.handleKeyEscape	inline	crates/horizon-client-core/src/snbt.rs::Pretty::compound	decides bare or quoted key; quote_and_escape does the quoting
+StringTagVisitor.visitCompound	inline	crates/horizon-world/src/snbt_text.rs::visit	compact form; keys sorted by UTF-16 units
+StringTagVisitor.handleKeyEscape	port	crates/horizon-world/src/snbt_text.rs::Output::key	bare ASCII key or quoted Java string
 Tag.acceptAsRoot	skip:java		streaming visitor entry point; Horizon reads whole trees
 Tag.asBoolean	port	crates/horizon-world/src/datafix/dynamic.rs::as_bool_opt	non-zero number is true
 TagParser.castToCompoundOrThrow	inline	crates/horizon-command/src/snbt.rs::parse_compound_argument	expected-compound error
@@ -148,6 +148,6 @@ PacketBundleUnpacker.encode	port	crates/horizon-client/src/lan/entity.rs::Server
 PacketDecoder.decode	port	crates/horizon-protocol/src/packets/mod.rs::decode	rejects leftover bytes (larger than expected)
 PacketEncoder.encode	port	crates/horizon-protocol/src/packets/mod.rs::encode	gap: minor: no error log and no skippable-packet path
 PacketListener.fillCrashReport	skip:debug		crash report category
-PacketProcessor.scheduleIfPossible	port	crates/horizon-client/src/lan/io_pool.rs::Pool::push	gap: minor: no shutdown rejection here; the hand-off is Hub::poll
+PacketProcessor.scheduleIfPossible	port	crates/horizon-client/src/lan/io_pool.rs::Outbox::push	gap: minor: no shutdown rejection here; the hand-off is Hub::poll
 PacketProcessor.processQueuedPackets	port	crates/horizon-client/src/lan/hub.rs::Hub::process_inbox	per guest; at most 400 packets per tick, the rest wait
 PacketProcessor.ListenerAndPacket.handle	inline	crates/horizon-client/src/lan/hub.rs::Hub::process_inbox	gap: minor: no per-packet error catch; a failing handler does not become a disconnect

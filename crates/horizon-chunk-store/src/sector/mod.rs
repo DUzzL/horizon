@@ -40,6 +40,12 @@ pub struct SectorOptions {
     /// stops without closing; by default that case cannot be told from a torn write
     /// (see the design note).
     pub commit_each_flush: bool,
+    /// Recover a torn, uncommitted region as a unit instead of keeping individual
+    /// records that passed their checks. Use this for batches with dependent keys.
+    pub recover_whole_regions: bool,
+    /// Inspect a closed store without creating or changing files. Refuse an
+    /// unclean store rather than recovering it in place.
+    pub read_only: bool,
     /// How many region files to keep open at most; 0 for no limit. Past it, opening a
     /// region closes the least recently used clean one, which is loaded from its file
     /// again when next needed. Regions with writes not yet flushed stay open, so the
@@ -51,6 +57,8 @@ impl Default for SectorOptions {
         Self {
             unit_shift: 8,
             commit_each_flush: false,
+            recover_whole_regions: false,
+            read_only: false,
             max_open_regions: 256,
         }
     }
@@ -142,12 +150,12 @@ impl SectorStore {
                 "unit must be 256 B to 4 KiB",
             ));
         }
-        vfs.create_dir_all_durable(root)?;
-        // Every name found here is made durable before anything is written or trusted:
-        // a store closed while its cleanup failed may have created a region file whose
-        // creation never reached the disk, and this store, finding nothing to recover,
-        // would not otherwise sync the directory before writing records into it.
-        vfs.sync_existing_file_names(root)?;
+        if !options.read_only {
+            vfs.create_dir_all_durable(root)?;
+            // A failed cleanup may have left region names that never reached disk.
+            // Make them durable even when there is nothing to recover.
+            vfs.sync_existing_file_names(root)?;
+        }
         let commit_path = root.join(COMMIT_FILE);
         let (commit_file, commit, must_recover, refresh_dirty) = if vfs.exists(&commit_path) {
             let file = vfs.open(&commit_path, false)?;
@@ -189,6 +197,7 @@ impl SectorStore {
                 false,
             )
         };
+        let has_commit = commit_file.is_some();
         let store = Self {
             vfs,
             root: root.to_path_buf(),
@@ -216,7 +225,12 @@ impl SectorStore {
                 poisoned: false,
             }),
         };
-        if must_recover {
+        if must_recover && options.read_only {
+            // An empty store has no commit until its first nonempty flush.
+            if has_commit || !store.region_keys()?.is_empty() {
+                return Err(recovery_required(root));
+            }
+        } else if must_recover {
             store.recover(refresh_dirty)?;
         }
         store.ready.store(true, SeqCst);
@@ -317,7 +331,8 @@ impl SectorStore {
         self.root.join(format!("r.{x}.{z}.pending"))
     }
 
-    fn region_keys(&self) -> io::Result<Vec<RegionKey>> {
+    /// List the region files, including files without any live records.
+    pub fn region_keys(&self) -> io::Result<Vec<(i32, i32)>> {
         let mut keys = self.created.lock().unwrap().clone();
         for path in self.vfs.list(&self.root)? {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -365,7 +380,11 @@ impl SectorStore {
                     self.committed.load(SeqCst),
                     &abandoned,
                     !ready,
+                    self.options.recover_whole_regions,
                 )?;
+                if self.options.read_only && region.info.uncommitted {
+                    return Err(recovery_required(&self.root));
+                }
                 self.max_flush.fetch_max(region.info.max_flush, SeqCst);
                 if region.info.needs_repair && region.roots_exhausted() {
                     self.stuck.store(true, SeqCst);
@@ -684,6 +703,9 @@ impl SectorStore {
     /// (`heal`); while that fails too the store is poisoned, and every later call tries
     /// again first, so the store works again once the disk does.
     fn guarded<T>(&self, f: impl FnOnce(&mut Writer) -> io::Result<T>) -> io::Result<T> {
+        if self.options.read_only {
+            return Err(io::Error::other("read-only sector store"));
+        }
         let mut writer = self.writer.lock().unwrap();
         if writer.poisoned {
             if let Err(e) = self.heal(&mut writer) {
@@ -700,7 +722,7 @@ impl SectorStore {
 
     /// A clean close: flush, then mark the commit clean so the next open skips the scan.
     fn close(&self) -> io::Result<()> {
-        if !self.ready.load(SeqCst) {
+        if self.options.read_only || !self.ready.load(SeqCst) {
             return Ok(());
         }
         let mut writer = self.writer.lock().unwrap();
@@ -987,6 +1009,13 @@ impl SectorStore {
         }
         Ok((moved, charged != 0))
     }
+}
+
+fn recovery_required(root: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} needs recovery; open and cleanly close a separate writable copy in Horizon first",
+        root.display()
+    ))
 }
 
 impl Drop for SectorStore {

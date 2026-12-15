@@ -69,8 +69,17 @@ pub fn sound_source(event: &str) -> usize {
         // Monster's common hurt/death (e.g. Giant) and other shared sounds.
         "hostile",
     ];
-    if e == "block.potent_sulfur.noxious_gas" {
-        // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
+    // PotentSulfurBlock.animateTick and FireworkParticles.Starter.tick use AMBIENT.
+    if matches!(
+        e,
+        "block.potent_sulfur.noxious_gas"
+            | "entity.firework_rocket.blast"
+            | "entity.firework_rocket.blast_far"
+            | "entity.firework_rocket.large_blast"
+            | "entity.firework_rocket.large_blast_far"
+            | "entity.firework_rocket.twinkle"
+            | "entity.firework_rocket.twinkle_far"
+    ) {
         index("ambient")
     } else if e == "item.bottle.fill_dragonbreath" {
         // BottleItem.use: SoundSource.NEUTRAL, even though the id starts with `item.`.
@@ -395,6 +404,11 @@ impl Settings {
     pub fn set_resource_packs(&mut self, ids: Vec<String>) {
         self.high_contrast = ids.iter().any(|id| id == "high_contrast");
         self.resource_packs = ids;
+    }
+
+    /// `Options.directionalAudio`: saved in the options file by the Sound page.
+    pub fn directional_audio(&self) -> bool {
+        self.file.bool("directionalAudio")
     }
 
     /// The saved preference; the active pack determines whether `Auto` enables Better Grass.
@@ -1134,6 +1148,27 @@ mod tests {
         }
         // An ordinary item event still follows the family rule.
         assert_eq!(sound_source("item.flintandsteel.use"), 7);
+    }
+
+    #[test]
+    fn firework_particle_sounds_use_ambient() {
+        for suffix in [
+            "blast",
+            "blast_far",
+            "large_blast",
+            "large_blast_far",
+            "twinkle",
+            "twinkle_far",
+        ] {
+            let event = format!("minecraft:entity.firework_rocket.{suffix}");
+            assert_eq!(SOUND_SOURCES[sound_source(&event)], "ambient", "{event}");
+        }
+        for event in [
+            "entity.firework_rocket.launch",
+            "entity.firework_rocket.shoot",
+        ] {
+            assert_eq!(SOUND_SOURCES[sound_source(event)], "neutral", "{event}");
+        }
     }
 
     /// `Monster.getSoundSource`: the verified families and inherited common sounds.

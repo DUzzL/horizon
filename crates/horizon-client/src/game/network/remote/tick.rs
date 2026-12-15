@@ -3,6 +3,24 @@
 use super::*;
 
 impl Game<'_> {
+    /// Player and mount motion build their damage and block-contact hosts from
+    /// World. Lend it ClientLevel.random for the sweep, including the vanilla
+    /// draws between callbacks, then restore it before processing sound events.
+    pub(in crate::game) fn with_client_motion_random<R>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Restore<'a, 'w>(&'a mut Game<'w>);
+        impl Drop for Restore<'_, '_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut *self.0.world.random, self.0.particles.level_random());
+            }
+        }
+        std::mem::swap(&mut *self.world.random, self.particles.level_random());
+        let scope = Restore(self);
+        run(scope.0)
+    }
+
     /// `ClientPacketListener.tick`'s `LevelLoadTracker.tickClientLoad`: the
     /// player's section is shown once its column is lit; when the level is
     /// ready the loading screen closes and the server hears `PlayerLoaded`
@@ -106,6 +124,7 @@ impl Game<'_> {
         if running {
             self.tick_block_entity_anims();
             self.tick_remote_spawners();
+            self.tick_remote_songs();
             self.client_tick_beacons();
             self.tick_remote_potent_sulfur();
             self.with_level(|b, level, ticks| {
@@ -138,13 +157,22 @@ impl Game<'_> {
         }
         self.tick_subtitles();
         self.tick_client_load();
-        let entity_collisions = self.player_entity_collisions();
+        // A passenger collects obstacles after its vehicle's travel.
+        let entity_collisions = if self.riding.is_some() {
+            Vec::new()
+        } else {
+            self.player_entity_collisions()
+        };
         // Those added before it tick before it: their pushes reach this move.
         let pushed = pushed_after.add_vector(self.remote_pushes(true));
         let sprint_window = self.settings.sprint_window;
-        if self.player.is_none() || !self.remote.as_ref().is_some_and(|r| r.loaded_sent) {
+        let Some(remote) = self.remote.as_mut().filter(|r| r.loaded_sent) else {
+            return Ok(());
+        };
+        if self.player.is_none() {
             return Ok(());
         }
+        remote.creative_drops = remote.creative_drops.saturating_sub(1);
         // LocalPlayer.tick reaches Player.tick once the client has loaded
         // (`ClientPacketListener.hasClientLoaded`), wherever the player is; its
         // endpoints bracket that work alone, also on the death screen, not the
@@ -255,24 +283,27 @@ impl Game<'_> {
         self.rope_rot_old = (self.yaw, self.pitch);
         // Before the tick, and a rider's toggle in `remote_ride`.
         let was_flying = self.player.as_ref().is_some_and(|p| p.flying);
-        // A passenger moves with its vehicle (Entity.rideTick), not by itself.
+        self.sync_player_body();
+        // Entity.rideTick runs the player's travel before seating it.
+        let had_vehicle = self.riding.is_some();
         let riding = self.screen != Screen::Dead && self.remote_ride(keys, sprint_window)?;
+        // An unavailable seat makes remote_ride detach and walk this tick.
+        // We skipped collecting walking obstacles while still mounted.
+        let entity_collisions = if had_vehicle && self.riding.is_none() {
+            self.player_entity_collisions()
+        } else {
+            entity_collisions
+        };
         // The server sends no passenger's position: they sit where their
         // vehicles are now.
         self.position_riders();
-        // Entity.getFluidInteractionBox asks the vehicle: a boat afloat shelters
-        // its passenger's eyes (AbstractBoat.modifyPassengerFluidInteractionBox).
-        let boat = self
-            .riding
-            .and_then(|id| self.boats.iter().find(|b| b.id == id))
-            .map(|b| horizon_client::motion::RiddenBoat {
-                under_water: b.under_water(),
-                max_y: b.bounds().max_position().y,
-            });
         let Some(player) = self.player.as_mut() else {
             return Ok(());
         };
-        player.fluids.boat = boat;
+        if !riding {
+            player.fluids.boat = None;
+            player.is_passenger = false;
+        }
         if !riding && !self.replay.playing() {
             self.previous_position = player.position;
         }
@@ -281,7 +312,6 @@ impl Game<'_> {
             [player.velocity.x, player.velocity.y, player.velocity.z],
             [player.position.x, player.position.y, player.position.z],
         );
-        self.sync_player_body();
         // LivingEntity.tickDeath: the local player counts its deathTime once
         // per client tick while dead (the camera's death roll and zoom).
         if self.screen == Screen::Dead {
@@ -316,50 +346,30 @@ impl Game<'_> {
                         .map(|m| (m.id, m.bounds())),
                 );
             }
-            let mut motion = MotionWorld {
-                entities: &entity_collisions,
-                player,
-                scene: &mut self.world,
-                assets: &self.pack.assets,
-                collision_binding: self.collision,
-                resources: self.motion,
-                health: &self.health_resources,
-                loop_context: &self.loop_context,
-                damage_hooks: &self.damage_hooks,
-                tag_items: None,
-                block_registries: None,
-            };
-            if bypass_square_movement {
-                motion.controlled_simulation_tick_with_linear_stick(keys, sprint_window)?;
-            } else {
-                motion.controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
-            }
-        } else {
-            // LivingEntity.baseTick counts hurtTime down for a dead or riding
-            // player too (controlled_simulation_tick does it otherwise): left
-            // at 10, the hurt tilt restarted every frame and shook the camera.
-            player.health.advance_clock();
-            if riding && !dead {
-                player.client_side = true;
-                let mut passenger = MotionWorld {
+            self.with_client_motion_random(|game| {
+                let mut motion = MotionWorld {
                     entities: &entity_collisions,
-                    player: &mut *player,
-                    scene: &mut self.world,
-                    assets: &self.pack.assets,
-                    collision_binding: self.collision,
-                    resources: self.motion,
-                    health: &self.health_resources,
-                    loop_context: &self.loop_context,
-                    damage_hooks: &self.damage_hooks,
+                    player: game.player.as_mut().unwrap(),
+                    scene: &mut game.world,
+                    assets: &game.pack.assets,
+                    collision_binding: game.collision,
+                    resources: game.motion,
+                    health: &game.health_resources,
+                    loop_context: &game.loop_context,
+                    damage_hooks: &game.damage_hooks,
                     tag_items: None,
                     block_registries: None,
                 };
-                passenger.passenger_pose_tick()?;
-                // LivingEntity.aiStep: a passenger freezes in powder snow too, and the
-                // frostbite overlay shows it (#8156).
-                passenger.passenger_block_effects_tick()?;
-            }
+                if bypass_square_movement {
+                    motion.controlled_simulation_tick_with_linear_stick(keys, sprint_window)
+                } else {
+                    motion.controlled_simulation_tick_with_sprint_window(keys, sprint_window)
+                }
+            })?;
+        } else if dead {
+            player.health.advance_clock();
         }
+        let player = self.player.as_mut().unwrap();
         // Player.tick holds the player at the world's edge after the move: X
         // and Z clamp, Y does not (Player.java:264-265). A passenger is left
         // alone: Entity.rideTick runs Player.tick and only then seats the rider
@@ -474,7 +484,7 @@ impl Game<'_> {
         // the full pass only when something rides this player.
         if self.remote.as_ref().is_some_and(|r| {
             let me = r.entity_id as u32;
-            r.passenger_vehicles.values().any(|&v| v == me)
+            r.passenger_vehicles.values().any(|seat| seat.vehicle == me)
         }) {
             self.position_riders();
         }
@@ -484,7 +494,7 @@ impl Game<'_> {
         // LivingEntity.tick: a sleeper's xRot is 0.
         if sleeping.is_some() {
             self.pitch = 0.0;
-            self.snap_player_model_pitch();
+            self.snap_player_model_rotation();
         }
         // The player's own model (third person, the inventory's preview).
         if !self.replay.playing() {

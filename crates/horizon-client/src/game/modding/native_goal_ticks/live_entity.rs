@@ -77,6 +77,17 @@ impl GoalCx<'_, '_> {
         }
     }
 
+    pub(super) fn r_entity_custom_name(
+        &self,
+        entity: EntityRef,
+    ) -> Result<Option<mod_api::Text>, mod_api::TextFormError> {
+        use super::super::api_values::TryIntoApi;
+        match self.entity_mob(entity).and_then(Mob::display_custom_name) {
+            Some(text) => text.try_into_api().map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn r_entity_custom_name_visible(&self, entity: EntityRef) -> Option<bool> {
         Some(self.entity_mob(entity)?.name_visible)
     }
@@ -206,8 +217,20 @@ impl GoalCx<'_, '_> {
             .copied()
     }
 
+    pub(super) fn r_entity_main_arm(&self, entity: EntityRef) -> Option<mod_api::MainHand> {
+        Some(if self.entity_mob(entity)?.main_arm_left() {
+            mod_api::MainHand::Left
+        } else {
+            mod_api::MainHand::Right
+        })
+    }
+
     pub(super) fn r_entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
         Some(self.r_entity_pose(entity)? == "crouching")
+    }
+
+    pub(super) fn r_entity_is_sitting(&self, entity: EntityRef) -> Option<bool> {
+        self.entity_mob(entity)?.sitting()
     }
 
     pub(super) fn r_entity_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
@@ -282,16 +305,7 @@ impl GoalCx<'_, '_> {
         let from = [mob.position.x, mob.eye_y(), mob.position.z];
         let look = self.r_entity_view_vector(entity)?;
         let to = std::array::from_fn(|i| from[i] + look[i] * distance);
-        let level = self.r_entity_level(entity)?;
-        mod_api::__private::backend_read(self.host, |backend| {
-            backend.level_clip(
-                level,
-                from,
-                to,
-                mod_api::ClipBlock::Outline,
-                mod_api::ClipFluid::None,
-            )
-        })
-        .flatten()
+        let level = self.host.level(self.w.level.id())?;
+        self.w.goal_host?.mob_pick(mob, level, from, to)
     }
 }

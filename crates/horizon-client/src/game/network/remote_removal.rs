@@ -19,8 +19,8 @@ impl Game<'_> {
             }
         };
         if let Some(r) = &self.remote {
-            for &id in r.passenger_vehicles.values() {
-                include(id);
+            for seat in r.passenger_vehicles.values() {
+                include(seat.vehicle);
             }
         }
         // Shared/server riding paths can also set these links without a
@@ -70,9 +70,8 @@ impl Game<'_> {
                 r.glowing.remove(&id);
                 r.entities.remove(&id);
                 r.passenger_vehicles.remove(&(id as u32));
-                r.lerps.remove(&id);
+                r.forget_interpolation(id);
                 r.cart_lerps.remove(&id);
-                r.stepped.remove(&id);
                 r.head_lerps.remove(&id);
                 r.pending_items.remove(&id);
             }
@@ -91,7 +90,7 @@ impl Game<'_> {
         self.tnts.retain(|t| keep(t.id));
         let mut camera_removed = false;
         if let Some(r) = self.remote.as_mut() {
-            r.passenger_vehicles.retain(|_, v| keep(*v));
+            r.passenger_vehicles.retain(|_, seat| keep(seat.vehicle));
             if r.camera.is_some_and(|id| removed.contains(&(id as u32))) {
                 r.camera = None;
                 camera_removed = true;
@@ -192,7 +191,10 @@ mod tests {
         assert_eq!(game.mobs[0].extra.mount, Some(41));
         assert!(game.mobs[0].extra.passenger);
         assert_eq!(r.passenger_vehicles.get(&42), None);
-        assert_eq!(r.passenger_vehicles.get(&43), Some(&41));
+        assert_eq!(
+            r.passenger_vehicles.get(&43).map(|seat| seat.vehicle),
+            Some(41)
+        );
         assert_eq!(game.falling.iter().map(|e| e.id).collect::<Vec<_>>(), [45]);
     }
 

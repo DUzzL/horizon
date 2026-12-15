@@ -97,6 +97,9 @@ libc = "0.2"
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan", "gles"] }
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
+# Steam's Game Mode: gamescope's monitor and its width, read before GPUI starts (`gamescope`). The
+# x11rb GPUI itself uses.
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 # Decode Keychain OSStatus errors without matching localized error strings (account.rs).
@@ -132,6 +135,12 @@ syn = "2"
 # Headless layout tests: GPUI's test platform draws without a GPU or a real window, and its
 # NoopTextSystem shapes deterministically (glass_server_dialog.rs's foot tests).
 gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] }
+
+# Same vendored mimalloc as the game workspace (see the root Cargo.toml): the registry
+# 0.1.49 build counts bits without POPCNT under MSVC, and `horizon-threads`' heap-owner
+# report uses the vendored `mi_thread_id` export.
+[patch.crates-io]
+libmimalloc-sys = { path = "../third_party/libmimalloc-sys" }
 
 [profile.release]
 strip = true

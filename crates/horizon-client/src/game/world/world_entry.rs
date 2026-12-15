@@ -35,6 +35,44 @@ fn same_enchantment_damage_tags(
         })
 }
 
+/// Owned inputs for [`horizon_world::loot::PackOverlay`], assembled the same way for world open,
+/// `/reload`, and offline world conversion.
+pub(super) struct PackOverlayData {
+    pub(super) files: Vec<(String, Vec<Vec<u8>>)>,
+    pub(super) conditions: horizon_world::conditions::LoadConditions,
+    pub(super) hidden: Vec<horizon_world::pack_filter::PackFilter>,
+}
+
+impl PackOverlayData {
+    pub(super) fn as_overlay(&self) -> horizon_world::loot::PackOverlay<'_> {
+        horizon_world::loot::PackOverlay {
+            conditions: &self.conditions,
+            files: &self.files,
+            hidden: &self.hidden,
+        }
+    }
+}
+
+/// Build the world's pack overlay files (mod content, native `data_pack_files` contributions, and
+/// enabled world datapacks) together with feature- and mod-conditioned [`LoadConditions`].
+pub(super) fn build_pack_overlay(
+    mods: &mods::ModsState,
+    stack: &functions::PackStack,
+    root: &std::path::Path,
+    contributed: Vec<(String, Vec<u8>)>,
+) -> Result<PackOverlayData> {
+    let files = functions::overlay_files(stack, contributed);
+    let hidden = functions::pack_filters(stack);
+    let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
+    let conditions =
+        load_conditions::conditions_for_mods(mods, &inventory, Some(&stack.feature_flags))?;
+    Ok(PackOverlayData {
+        files,
+        conditions,
+        hidden,
+    })
+}
+
 impl Game<'_> {
     /// The server's data-pack enchantments, or the local world's registry.
     pub(super) fn item_enchantments(&self) -> &Arc<horizon_client::enchant::Enchantments> {
@@ -419,10 +457,11 @@ impl Game<'_> {
         let mut contributed = Vec::new();
         self.native_data_pack_files(&mut contributed);
         let has_native_files = !contributed.is_empty();
-        let files = functions::overlay_files(stack, contributed);
-        let filters = functions::pack_filters(stack);
-        let inventory = horizon_mod_package::enabled::EnabledMods::read(root)?;
-        let conditions = self.registered_load_conditions(&inventory, stack)?;
+        let PackOverlayData {
+            files,
+            conditions,
+            hidden: filters,
+        } = build_pack_overlay(&self.mods, stack, root, contributed)?;
         let overlay = horizon_world::loot::PackOverlay {
             conditions: &conditions,
             files: &files,
@@ -631,6 +670,7 @@ impl Game<'_> {
         )?;
         let data_maps = native_data_maps::DataMaps::load(&data_map_types, &overlay, &registries)
             .with_builtins(builtin)
+            .prepare_sync()?
             .with_biome_keys(mod_api::__private::BiomeKeys::new(
                 horizon_client::datapack_net::next_session(),
                 self.world_biomes
@@ -733,6 +773,11 @@ impl Game<'_> {
         self.install_profession_save_snapshots();
         self.share_mob_maps();
         horizon_client::datapack_net::serve(self.mods.datapack_registries.clone());
+        horizon_client::data_maps_net::serve(
+            self.world_tables
+                .as_ref()
+                .and_then(|t| t.data_maps.publication.clone()),
+        );
         Ok(())
     }
     /// Sends each joined Horizon client the snapshot of the set just published, built from the
@@ -748,6 +793,20 @@ impl Game<'_> {
             .filter(|g| g.placed && g.participates_online() && g.brand == "horizon")
         {
             horizon_client::datapack_net::reload_connection(&guest.sender);
+        }
+    }
+    /// Sends each joined Horizon client the synced data maps just published on reload.
+    fn send_data_map_snapshots(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        for guest in host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online())
+        {
+            horizon_client::data_maps_net::reload_connection(&guest.sender, guest.brand == "horizon");
         }
     }
     /// Reload the content tables with the world's packs, as
@@ -797,6 +856,12 @@ impl Game<'_> {
         }
         horizon_client::datapack_net::serve(self.mods.datapack_registries.clone());
         self.send_datapack_snapshots();
+        horizon_client::data_maps_net::serve(
+            self.world_tables
+                .as_ref()
+                .and_then(|t| t.data_maps.publication.clone()),
+        );
+        self.send_data_map_snapshots();
         self.refresh_recipe_property_context();
         self.structure_spawns = structure_spawns;
         self.set_server_items(None);
@@ -861,6 +926,13 @@ impl Game<'_> {
             None => &self.stations().enchantments,
         }
     }
+    /// The host's synchronized loom choices and textures, otherwise the local table.
+    pub(super) fn active_banners(&self) -> &horizon_client::banner::Banners {
+        match self.remote.as_ref().and_then(|r| r.banners.as_ref()) {
+            Some(b) => b,
+            None => &self.stations().banners,
+        }
+    }
     /// Build and publish one server snapshot for this world load or reload.
     pub(super) fn load_server_loot(&mut self) {
         self.set_server_items(None);
@@ -872,10 +944,11 @@ impl Game<'_> {
                 self.res.item_defaults(),
             )
         } else {
-            match horizon_world::loot::LootData::load(
+            match horizon_world::loot::LootData::load_with_damage(
                 &self.options.resources,
                 &overlay,
                 self.res.item_defaults(),
+                Some(self.health_resources.damage.clone()),
             ) {
                 Ok(mut loot) => {
                     let context = match lan::sync::server_data_load(

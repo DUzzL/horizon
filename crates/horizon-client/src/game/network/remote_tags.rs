@@ -21,6 +21,16 @@ impl Game<'_> {
         }
         if let Some(r) = self.remote.as_ref() {
             let items = self.server_items(&r.registries);
+            if tags
+                .registries
+                .iter()
+                .any(|r| r.registry == "minecraft:banner_pattern")
+            {
+                let banners = self.stations().banners.synced(&r.registries).map(Arc::new);
+                if let Some(r) = self.remote.as_mut() {
+                    r.banners = banners;
+                }
+            }
             self.set_server_items(items);
         }
         self.refresh_server_stonecutting();
@@ -55,6 +65,26 @@ impl Game<'_> {
             let members = |ids: &[i32]| ids.iter().filter_map(|&id| names.name(key, id)).collect();
             let tags = tags.iter().map(|(tag, ids)| (tag.clone(), members(ids)));
             items.set_tags(registry, tags.collect());
+        }
+        if let Some(entries) = r.registries.registries.get("minecraft:damage_type") {
+            let ids = entries.iter().map(|(name, _)| name.clone()).collect();
+            let damage_tags = r
+                .registries
+                .tags
+                .get("minecraft:damage_type")
+                .map(|tags| {
+                    tags.iter()
+                        .map(|(tag, ids)| {
+                            let members = ids
+                                .iter()
+                                .filter_map(|&id| names.name("minecraft:damage_type", id))
+                                .collect();
+                            (tag.clone(), members)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            items.bind_damage_registry(ids, damage_tags);
         }
         super::class_tags::install(&mut items, self.res.facts());
         // Rebuild scoped parts against the received tags before refreshing state-only facts.
@@ -244,6 +274,94 @@ mod tests {
                     }
                 );
             });
+        });
+    }
+
+    /// A classic pack with no block tags must still follow the server's item and entity
+    /// registries, even when a packet only replaces one of them.
+    #[test]
+    #[ignore = "daily"]
+    fn shader_ids_follow_item_and_entity_tag_packets() {
+        use crate::game::native_entity_refs::tests::run_fresh_cases;
+        use crate::game::native_hooks::particle_count_tests::frame_scene;
+
+        let name = "game::remote_tags::tests::shader_ids_follow_item_and_entity_tag_packets";
+        if run_fresh_cases(name, "HORIZON_SHADER_TAGS_CHILD", &["ids"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shaders = dir.path().join("shaders");
+        std::fs::create_dir(&shaders).unwrap();
+        let write = |file: &str, body: &str| std::fs::write(shaders.join(file), body).unwrap();
+        write("item.properties", "item.42=%swords\nitem.12=stick\n");
+        write("entity.properties", "entity.43=%undead\nentity.13=pig\n");
+        write(
+            "final.vsh",
+            "#version 120\nvoid main(){gl_Position=ftransform();}",
+        );
+        write(
+            "final.fsh",
+            "#version 120\nvoid main(){gl_FragColor=vec4(1.0);}",
+        );
+        with_client_game(|game| {
+            let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(pipe, "ShaderTags").unwrap();
+            game.handle_packet(login()).unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.level_load.finish();
+            let builtin = remote.builtin.clone();
+            game.settings.horizon.shader_pack = dir.path().to_string_lossy().into_owned();
+            let _event_loop = frame_scene(game);
+            game.selected = 0;
+            game.inventory[0] = Some(horizon_client::items::ItemStack::new(
+                "minecraft:diamond",
+                1,
+            ));
+            let entity = |game: &crate::game::Game<'_>, name| {
+                game.mark_entity(0, name);
+                game.entity_spans.borrow().last().unwrap().id
+            };
+            let frame = std::time::Duration::from_secs_f64(1.0 / 60.0);
+            game.render_and_flip(frame).unwrap();
+            assert_eq!(game.rendered_item_id("minecraft:diamond_sword"), 42);
+            assert_eq!(entity(game, "minecraft:zombie"), 43);
+
+            game.handle_packet(C::UpdateTags(update(
+                &builtin,
+                &[
+                    (
+                        "minecraft:item",
+                        "minecraft:swords",
+                        &["minecraft:diamond", "minecraft:stick"],
+                    ),
+                    (
+                        "minecraft:entity_type",
+                        "minecraft:undead",
+                        &["minecraft:cow", "minecraft:pig"],
+                    ),
+                ],
+            )))
+            .unwrap();
+            assert_eq!(game.rendered_item_id("minecraft:diamond_sword"), 65535);
+            assert_eq!(game.rendered_item_id("minecraft:diamond"), 42);
+            assert_eq!(game.rendered_item_id("minecraft:stick"), 12);
+            assert_eq!(entity(game, "minecraft:zombie"), 65535);
+            assert_eq!(entity(game, "minecraft:cow"), 43);
+            assert_eq!(entity(game, "minecraft:pig"), 13);
+            let inputs = game.shader_pack_inputs(glam::DVec3::ZERO, 0.0, &Default::default());
+            assert_eq!(inputs.held_items[0], 42);
+
+            game.handle_packet(C::UpdateTags(UpdateTags {
+                registries: vec![RegistryTags {
+                    registry: "minecraft:entity_type".into(),
+                    tags: Vec::new(),
+                }],
+            }))
+            .unwrap();
+            game.render_and_flip(frame).unwrap();
+            assert_eq!(entity(game, "minecraft:cow"), 65535);
+            assert_eq!(entity(game, "minecraft:zombie"), 65535);
+            assert_eq!(game.rendered_item_id("minecraft:diamond"), 42);
         });
     }
 
@@ -475,5 +593,126 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_reads_the_damage_type_tags_its_server_sent() {
+        type Snapshot = [Option<bool>; 4];
+        fn read(tags: &dyn mod_api::Tags) -> Snapshot {
+            let projectile = tags
+                .key(&Identifier::parse("minecraft:is_projectile").unwrap())
+                .unwrap();
+            let missing = tags
+                .key(&Identifier::parse("demo:missing").unwrap())
+                .unwrap();
+            [
+                tags.damage_type_in_tag("minecraft:arrow", projectile),
+                tags.damage_type_in_tag("minecraft:mob_attack", projectile),
+                tags.damage_type_in_tag("minecraft:arrow", missing),
+                tags.damage_type_in_tag("demo:unknown", projectile),
+            ]
+        }
+
+        struct DamageProbe(Arc<Mutex<Vec<Snapshot>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for DamageProbe {
+            fn tags_updated(&self, host: HostSide<'_>, _: &mut TagsUpdatedEvent) {
+                let HostSide::Client(host) = host else {
+                    return;
+                };
+                self.0.lock().unwrap().push(read(host.tags()));
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        mod_platform::testing::with_mods(
+            vec![ModEntry::new(
+                "remote_damage_tags",
+                Box::new(DamageProbe(seen.clone())),
+            )]
+            .into(),
+            || {
+                with_client_game(|game| {
+                    let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
+                    game.connect_local(pipe, "DamageTagClient").unwrap();
+
+                    // Before login / tags publication, client reads answer None.
+                    assert_eq!(read(game), [None, None, None, None]);
+
+                    {
+                        let r = game.remote.as_mut().unwrap();
+                        let regs = Arc::make_mut(&mut r.registries);
+                        regs.registries.insert(
+                            "minecraft:damage_type".into(),
+                            vec![
+                                ("minecraft:arrow".into(), None),
+                                ("minecraft:mob_attack".into(), None),
+                            ],
+                        );
+                        regs.add_tags(&UpdateTags {
+                            registries: vec![RegistryTags {
+                                registry: "minecraft:damage_type".into(),
+                                tags: vec![TagEntry {
+                                    name: "minecraft:is_projectile".into(),
+                                    ids: vec![0],
+                                }],
+                            }],
+                        });
+                    }
+                    game.handle_packet(login()).unwrap();
+
+                    let at_join = [Some(true), Some(false), Some(false), None];
+                    assert_eq!(read(game), at_join);
+                    {
+                        use mod_api::LevelHost;
+                        let mut lent = horizon_client::health::LentLevel::take(&mut game.world);
+                        let hooks = game.damage_hooks.client_side();
+                        {
+                            let hit = crate::game::native_hooks::HitLevel::new(
+                                game.predicting_damage_level(&mut lent, &hooks),
+                            );
+                            assert_eq!(
+                                read(hit.tags()),
+                                at_join,
+                                "the predicting hit host at join"
+                            );
+                        }
+                        lent.give_back(&mut game.world);
+                    }
+
+                    game.handle_packet(C::UpdateTags(UpdateTags {
+                        registries: vec![RegistryTags {
+                            registry: "minecraft:damage_type".into(),
+                            tags: vec![TagEntry {
+                                name: "minecraft:is_projectile".into(),
+                                ids: vec![1],
+                            }],
+                        }],
+                    }))
+                    .unwrap();
+
+                    let after_update = [Some(false), Some(true), Some(false), None];
+                    assert_eq!(read(game), after_update);
+                    {
+                        use mod_api::LevelHost;
+                        let mut lent = horizon_client::health::LentLevel::take(&mut game.world);
+                        let hooks = game.damage_hooks.client_side();
+                        {
+                            let hit = crate::game::native_hooks::HitLevel::new(
+                                game.predicting_damage_level(&mut lent, &hooks),
+                            );
+                            assert_eq!(
+                                read(hit.tags()),
+                                after_update,
+                                "the predicting hit host after UpdateTags"
+                            );
+                        }
+                        lent.give_back(&mut game.world);
+                    }
+                    assert_eq!(*seen.lock().unwrap(), vec![at_join, after_update]);
+                });
+            },
+        );
     }
 }

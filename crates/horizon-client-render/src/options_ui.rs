@@ -5,6 +5,7 @@
 mod draw;
 mod pack_drop;
 
+use horizon_core::java_number::{float_to_string, format_fixed2};
 use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::time::Instant;
 
@@ -91,7 +92,7 @@ fn mod_setting_label(setting: &crate::mod_list::NativeSetting) -> Text {
             .get(*index)
             .map_or_else(|| Text::literal(""), |o| tr(o)),
         V::Range { value, .. } => {
-            let shown = format!("{value:.2}");
+            let shown = format_fixed2(*value);
             Text::literal(shown.trim_end_matches('0').trim_end_matches('.'))
         }
         V::Color(rgb) => Text::literal(format!("#{rgb:06X}")).with_color(*rgb),
@@ -186,11 +187,10 @@ impl Opt {
             // Stored, but signed chat is not enforced yet.
             Opt::OnlySecureChat
                 // Saved, but no Horizon system reads them yet: no Realms, no
-                // friends list, no directional audio.
+                // friends list.
                 | Opt::RealmsNotifications
                 | Opt::InGameNotification
                 | Opt::SharePresence
-                | Opt::DirectionalAudio
                 // Saved, but nothing in rendering reads it yet.
                 | Opt::ChunkBuilder
         )
@@ -498,13 +498,8 @@ impl Opt {
                 "options.sharePresence.limited",
                 "options.sharePresence.all",
             ][s.file.int("sharePresence").clamp(0, 2) as usize],
-            // Options.directionalAudio: a tooltip per value.
             Opt::DirectionalAudio => {
-                if s.file.bool("directionalAudio") {
-                    "options.directionalAudio.on"
-                } else {
-                    "options.directionalAudio.off"
-                }
+                return directional_audio_tooltip(s.directional_audio()).into();
             }
             // Options.improvedTransparency's tooltip is the OIT one.
             Opt::ImprovedTransparency => "options.improvedTransparency.oit",
@@ -637,7 +632,7 @@ impl Opt {
             }
             Opt::WheelSensitivity => generic(
                 c,
-                Text::literal(format!("{:.2}", s.mouse_wheel_sensitivity)),
+                Text::literal(format_fixed2(f64::from(s.mouse_wheel_sensitivity))),
             ),
             Opt::Volume(i) => {
                 let v = if i == 0 {
@@ -717,7 +712,7 @@ impl Opt {
                 } else {
                     Text::tr(
                         "options.chunkFade.seconds",
-                        &[&format!("{:.2}", s.chunk_fade)],
+                        &[&format_fixed2(f64::from(s.chunk_fade))],
                     )
                 }
             }
@@ -743,11 +738,13 @@ impl Opt {
                 chat_px(c, (s.chat_height_unfocused * 160.0 + 20.0).floor())
             }
             Opt::ChatLineSpacing => percent(c, f64::from(s.chat_line_spacing)),
+            // Options.notificationDisplayTime passes the number itself, not a
+            // fixed-precision string. Keep the stored tenth's shortest spelling.
             Opt::NotificationDisplayTime => generic(
                 c,
                 Text::tr(
                     "options.multiplier",
-                    &[&format!("{:.1}", s.notification_display_time)],
+                    &[&float_to_string(s.notification_display_time)],
                 ),
             ),
             Opt::PadLookSensitivity => percent(c, f64::from(2.0 * s.controller.look_sensitivity)),
@@ -1972,6 +1969,7 @@ pub struct OptionsUi {
     pub split_guest: bool,
     /// Splitscreen: the first player's sound device, the one a guest's row shows.
     split_output: String,
+    split_directional: bool,
     /// The list's rows as last laid out: each row's top and bottom (GUI
     /// pixels), for the narration's row under the mouse.
     row_bands: Vec<[f32; 2]>,
@@ -2059,6 +2057,7 @@ impl Default for OptionsUi {
             framebuffer: [1280, 720],
             split_guest: false,
             split_output: String::new(),
+            split_directional: false,
             row_bands: Vec::new(),
             wide_extras: Vec::new(),
             rev: 0,
@@ -2139,9 +2138,18 @@ enum Row {
     Note(String),
     Buttons(Widget, Option<Widget>),
 }
+/// `Options.directionalAudio`: a tooltip per displayed value.
+fn directional_audio_tooltip(enabled: bool) -> &'static str {
+    if enabled {
+        "options.directionalAudio.on.tooltip"
+    } else {
+        "options.directionalAudio.off.tooltip"
+    }
+}
+
 /// A widget's tooltip (`setTooltip`), unwrapped: drawn while hovered, and
 /// its narration's hint.
-fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
+fn tooltip_text(ui: &OptionsUi, s: &Settings, wd: &Widget) -> Option<Text> {
     let WKind::Button { act, .. } = &wd.kind else {
         let WKind::Slider { opt, .. } = &wd.kind else {
             return None;
@@ -2162,6 +2170,9 @@ fn tooltip_text(s: &Settings, wd: &Widget) -> Option<Text> {
         tip = Some(tr(text));
     }
     let key = match act {
+        Act::Cycle(Opt::DirectionalAudio) if ui.split_guest => {
+            Some(directional_audio_tooltip(ui.split_directional).into())
+        }
         Act::Cycle(opt) => Some(opt.tooltip_key(s)),
         // A toggle, choice or colour button carries its setting's tooltip, like its slider.
         Act::NativeSetting(i, j) => u16::try_from(*i)
@@ -2253,6 +2264,7 @@ fn option_value(opt: Opt, s: &Settings) -> String {
 /// bind's buttons `narrator.controls.*`, its tooltip as a hint; a list row's
 /// widget belongs to the list keyed `list`.
 fn narrate_widget(
+    ui: &OptionsUi,
     n: &mut crate::widgets::Narratable,
     s: &Settings,
     wd: &Widget,
@@ -2323,7 +2335,7 @@ fn narrate_widget(
             _ => {}
         }
     }
-    n.hint = tooltip_text(s, wd).map(|tip| tip.plain());
+    n.hint = tooltip_text(ui, s, wd).map(|tip| tip.plain());
     if wd.list {
         // Stable while the list scrolls: its row and column.
         n.key = crate::widgets::key_of(&(list, wd.row, wd.x.round() as i32));
@@ -3103,7 +3115,7 @@ impl OptionsUi {
                 // Horizon's macOS-only Shift-scroll fix (MC-266429), after
                 // vanilla's rows and off by default. A whole row: the caption
                 // is long in every language.
-                if cfg!(target_os = "macos") {
+                if horizon_extras() && cfg!(target_os = "macos") {
                     rows.push(Row::Big(Opt::MacosShiftHotbarScrollFix));
                 }
                 // Horizon's controller page, after vanilla's rows.
@@ -5253,7 +5265,7 @@ mod tests {
         let mut expected = vanilla_control_options();
         // Horizon's macOS-only Shift-scroll fix (MC-266429) follows vanilla's
         // rows on macOS, off by default.
-        if cfg!(target_os = "macos") {
+        if horizon_extras() && cfg!(target_os = "macos") {
             expected.push(Opt::MacosShiftHotbarScrollFix);
         }
         assert_eq!(options, expected);
@@ -5307,7 +5319,6 @@ mod tests {
             Opt::RealmsNotifications,
             Opt::InGameNotification,
             Opt::SharePresence,
-            Opt::DirectionalAudio,
             Opt::ChunkBuilder,
         ] {
             assert!(!opt.available(), "{opt:?} still has no reader");
@@ -5611,6 +5622,36 @@ mod tests {
         let events = click(&mut ui, &mut s, 320.0, 223.0);
         assert_eq!(events.first(), Some(&Event::ButtonClick));
         assert_eq!(ui.page(), Page::Main);
+    }
+
+    #[test]
+    fn range_captions_round_decimal_ties_up_before_trimming_zeroes() {
+        use crate::mod_list::{NativeSetting, NativeSettingValue};
+        for (value, expected) in [
+            (1.005_f64.next_down(), "Speed: 1"),
+            (1.005, "Speed: 1.01"),
+            (1.005_f64.next_up(), "Speed: 1.01"),
+            (1.125, "Speed: 1.13"),
+            (100_000_000_000_000.0 + 0.125, "Speed: 100000000000000.12"),
+            (-1.125, "Speed: -1.13"),
+            (1.995, "Speed: 2"),
+            (1.2, "Speed: 1.2"),
+        ] {
+            let setting = NativeSetting {
+                key: "speed".into(),
+                label: "Speed".into(),
+                tooltip: None,
+                category: None,
+                show_when: None,
+                value: NativeSettingValue::Range {
+                    min: -2.0,
+                    max: 200_000_000_000_000.0,
+                    step: 0.001,
+                    value,
+                },
+            };
+            assert_eq!(mod_setting_label(&setting).plain(), expected, "{value}");
+        }
     }
 
     #[test]
@@ -6111,13 +6152,13 @@ mod tests {
             assert!(!lang::has(MISSING), "{MISSING} stays untranslated");
             let hint = |widget: &Widget| {
                 let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(&mut narration, &s, widget, false, 0, [480, 240]);
+                narrate_widget(&ui, &mut narration, &s, widget, false, 0, [480, 240]);
                 narration.hint
             };
             for (j, key) in [(0, TOGGLE), (1, CHOICE), (2, COLOUR)] {
                 let expected = lang::get(key);
                 assert_eq!(
-                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
                     Some(expected.clone()),
                     "setting {j} shows its tooltip"
                 );
@@ -6130,7 +6171,7 @@ mod tests {
             // No tooltip registered, or none in this language: nothing shows or narrates.
             for j in [3, 4] {
                 assert_eq!(
-                    tooltip_text(&s, widgets[j]).map(|tip| tip.plain()),
+                    tooltip_text(&ui, &s, widgets[j]).map(|tip| tip.plain()),
                     None,
                     "setting {j} has no tooltip to show"
                 );
@@ -6139,7 +6180,7 @@ mod tests {
             // The slider beside them keeps its tooltip.
             let expected = lang::get(RANGE);
             assert_eq!(
-                tooltip_text(&s, widgets[5]).map(|tip| tip.plain()),
+                tooltip_text(&ui, &s, widgets[5]).map(|tip| tip.plain()),
                 Some(expected)
             );
         });
@@ -6213,7 +6254,15 @@ mod tests {
                 let reset = matches!(act, Act::ResetModKey(..));
                 let widget = button(0.0, 0.0, 75.0, Text::literal("Z"), act);
                 let mut narration = crate::widgets::Narratable::button("", [0.0; 4], true);
-                narrate_widget(&mut narration, &settings, &widget, false, 0, [480, 240]);
+                narrate_widget(
+                    &ui,
+                    &mut narration,
+                    &settings,
+                    &widget,
+                    false,
+                    0,
+                    [480, 240],
+                );
                 let name = tr("controls.reset");
                 let expected = if reset {
                     Text::translate("narrator.controls.reset", &[name])
@@ -6237,7 +6286,7 @@ mod tests {
                 );
                 assert_eq!(
                     narration.hint,
-                    tooltip_text(&settings, &widget).map(|tip| tip.plain())
+                    tooltip_text(&ui, &settings, &widget).map(|tip| tip.plain())
                 );
             }
         }
@@ -8836,6 +8885,65 @@ mod tests {
     }
 
     #[test]
+    fn directional_audio_cycles_and_persists() {
+        let mut s = Settings::parse("");
+        assert!(!s.directional_audio());
+        Opt::DirectionalAudio.cycle(&mut s, false, [854, 480]);
+        let mut reloaded = Settings::parse(&s.serialize());
+        assert!(reloaded.directional_audio());
+        Opt::DirectionalAudio.cycle(&mut reloaded, true, [854, 480]);
+        assert!(!Settings::parse(&reloaded.serialize()).directional_audio());
+    }
+
+    #[test]
+    fn guest_directional_audio_label_tooltip_and_narration_follow_the_host() {
+        let language = lang::Language::of(
+            "en_us",
+            [
+                ("options.generic_value", "%s: %s"),
+                ("options.directionalAudio", "Headphones"),
+                ("options.on", "On"),
+                ("options.off", "Off"),
+                ("options.directionalAudio.on.tooltip", "Spatial"),
+                ("options.directionalAudio.off.tooltip", "Plain"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+        );
+        lang::scoped(language, || {
+            let mut ui = OptionsUi {
+                split_guest: true,
+                ..Default::default()
+            };
+            ui.show(Page::Sound);
+            for (host, label, tip) in [
+                (true, "Headphones: On", "Spatial"),
+                (false, "Headphones: Off", "Plain"),
+            ] {
+                let s = Settings::parse(&format!("directionalAudio:{}\n", !host));
+                ui.set_split_output("", host);
+                let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
+                let (wd, shown) = widgets
+                    .iter()
+                    .find_map(|wd| match &wd.kind {
+                        WKind::Button {
+                            act: Act::Cycle(Opt::DirectionalAudio),
+                            label,
+                            active: false,
+                        } => Some((wd, label.plain())),
+                        _ => None,
+                    })
+                    .expect("guest's read-only headphone setting");
+                assert_eq!(shown, label);
+                assert_eq!(tooltip_text(&ui, &s, wd).unwrap().plain(), tip);
+                let mut narration = crate::widgets::Narratable::button("", [0.; 4], false);
+                narrate_widget(&ui, &mut narration, &s, wd, true, 0, [480, 480]);
+                assert_eq!(narration.hint.as_deref(), Some(tip));
+                assert_eq!(s.directional_audio(), !host);
+            }
+        });
+    }
+
+    #[test]
     fn sound_device_button_in_sound_page_and_cycles() {
         let mut s = Settings::default();
         let mut ui = OptionsUi::default();
@@ -8848,7 +8956,7 @@ mod tests {
         // The output is P1's: another splitscreen player's row is greyed.
         for guest in [false, true] {
             ui.split_guest = guest;
-            ui.set_split_output("P1's Speakers");
+            ui.set_split_output("P1's Speakers", true);
             s.sound_device = "Own Headphones".into();
             let (widgets, ..) = ui.layout(&s, 480.0, 480.0);
             let row = widgets.iter().find_map(|widget| match &widget.kind {
@@ -8861,6 +8969,15 @@ mod tests {
                 _ => None,
             });
             assert_eq!(row, Some((!guest, guest)));
+            let directional = widgets.iter().find_map(|widget| match &widget.kind {
+                WKind::Button {
+                    act: Act::Cycle(Opt::DirectionalAudio),
+                    active,
+                    ..
+                } => Some(*active),
+                _ => None,
+            });
+            assert_eq!(directional, Some(!guest));
         }
         s.sound_device.clear();
         assert_eq!(s.sound_device, "");

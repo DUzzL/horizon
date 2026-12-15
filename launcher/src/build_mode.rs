@@ -533,6 +533,7 @@ impl Launcher {
                 Some(_) => pal.warn,
                 None => pal.danger,
             };
+            let error_copy_text = e.clone();
             let mut message = self.panel().child(
                 div()
                     .flex()
@@ -559,7 +560,18 @@ impl Launcher {
                             )
                             .children(self.refusal_button(e, cx))
                             .child(
-                                button("native-show-log", tr("Show log"), Kind::Ghost, &t)
+                                button("native-copy-error", tr("Copy error"), Kind::Ghost, &t)
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        copy_to_clipboard(
+                                            cx,
+                                            gpui::ClipboardItem::new_string(
+                                                error_copy_text.clone(),
+                                            ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                button("native-show-log", tr("View build log"), Kind::Ghost, &t)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.native_log_open();
                                         cx.notify();
@@ -649,11 +661,29 @@ impl Launcher {
     /// The choice when the build would switch off mods that worlds were saved with (the error
     /// above names them): staying is the default and changes nothing; the other choice backs
     /// those worlds up, where it says, then builds without the mods.
+    /// The stay button's label: stay on the build the instance plays now
+    /// when that is a different build than the stopped one; otherwise just
+    /// don't build (#24311).
+    fn stay_choice_label(stay: &str, base: &str) -> String {
+        if !stay.is_empty() && stay != base {
+            native_mods::fit::stay(stay)
+        } else {
+            native_mods::fit::dont_build().to_string()
+        }
+    }
+
     fn worlds_choice(&self, stake: &native_mods::AtStake, pal: Pal, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The same build again: on the base it stopped on, the worlds backed up first.
         let base = stake.base.clone();
-        let stay = native_mods::fit::dont_build().to_string();
+        // The label names the build played now, read at render: the stop
+        // captured `stake.stay` earlier, and the player may have changed
+        // version since (#24312 review on #24311).
+        let current = self
+            .selected_instance()
+            .map(native_mods::playing)
+            .unwrap_or_default();
+        let stay = Self::stay_choice_label(&current, &stake.base);
         div()
             .flex()
             .flex_col()
@@ -672,6 +702,9 @@ impl Launcher {
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.native_worlds = None;
                                 this.native_error = None;
+                                // Staying declines the build, and with it any pending
+                                // launch after it (#24311).
+                                this.play_after_build = None;
                                 cx.notify();
                             }),
                         ),
@@ -681,8 +714,7 @@ impl Launcher {
                             "native-worlds-back-up",
                             native_mods::fit::back_up_and_build(
                                 stake.worlds.len(),
-                                stake.mods.len(),
-                                stake.unbuilt.len(),
+                                self.play_after_build.is_some(),
                             ),
                             Kind::Secondary,
                             &t,
@@ -1082,7 +1114,7 @@ impl Launcher {
         // Native mods run as real code: until the player allows them, the menu offers the
         // trust notice (the glass rows have no button of their own for it).
         let allow = (t.glass && self.settings.native_mods_allowed_at.is_none()).then(|| {
-            let id = id.clone();
+            let named = self.native_mod_named(mod_id, None);
             ui::menu_item(
                 "route-allow",
                 tr("Allow native mods").into(),
@@ -1092,7 +1124,7 @@ impl Launcher {
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.mods.route_open = None;
-                this.pending_consent = Some(PendingConsent::Local(id.clone()));
+                this.pending_consent = Some(PendingConsent::Local(named.clone()));
                 cx.notify();
             }))
         });
@@ -1257,6 +1289,23 @@ mod native_state_tests {
         assert!(!memo.finish(&old, State::UpToDate, vec![]));
         assert_eq!(memo.state, Some(State::NotBuilt));
         assert_eq!(memo.mod_unbuilt("mod"), Some(true));
+    }
+
+    #[test]
+    fn the_stay_choice_names_the_playing_build_only_when_it_differs() {
+        // #24311: staying keeps the build the instance plays now, said by
+        // name; when that is the stopped build itself (or unknown), the
+        // plain don't-build choice remains.
+        let label = crate::Launcher::stay_choice_label("nightly-2026.12.6", "nightly-2026.12.13");
+        assert!(label.starts_with("Stay on "), "{label}");
+        assert_eq!(
+            crate::Launcher::stay_choice_label("nightly-2026.12.13", "nightly-2026.12.13"),
+            native_mods::fit::dont_build()
+        );
+        assert_eq!(
+            crate::Launcher::stay_choice_label("", "nightly-2026.12.13"),
+            native_mods::fit::dont_build()
+        );
     }
 
     #[test]

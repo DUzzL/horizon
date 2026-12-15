@@ -319,8 +319,10 @@ pub(super) fn worn_equipment_layers<'a>(
         assets.equipment.get(&asset)?.get(kind).map(Vec::as_slice)
     });
     let armor = ARMOR.map(|slot| {
-        let stack = m.extra.slot_stack(slot)?;
-        let asset = horizon_client::item_sync::equippable(stack, items)
+        // The effective stack: spawned equipment (`equip_stack`) keeps the
+        // plain item here, its trim and enchantments only in the gear store.
+        let stack = horizon_client::mobs::finalize::item_stack(m, slot)?;
+        let asset = horizon_client::item_sync::equippable(&stack, items)
             .filter(|e| e.slot == SLOT_NAMES[slot])
             .and_then(|e| e.asset_id)?;
         let kind = if m.is_baby() {
@@ -332,7 +334,7 @@ pub(super) fn worn_equipment_layers<'a>(
         };
         let layers = assets.equipment.get(&asset)?.get(kind)?;
         let trim = (kind != "humanoid_baby")
-            .then(|| assets.trim_texture(&asset, kind, stack))
+            .then(|| assets.trim_texture(&asset, kind, &stack))
             .flatten()
             .map(|t| t.sprite());
         Some(horizon_client::mobs::render::WornPiece { layers, trim })
@@ -467,8 +469,9 @@ impl Game<'_> {
             let Some(part) = assets.player.get(layer) else {
                 continue;
             };
-            // EquipmentLayerRenderer.renderLayers: NO_OVERLAY, the armour
-            // glint on the first layer and on the trim when `stack.hasFoil()`.
+            // EquipmentLayerRenderer.renderLayers: NO_OVERLAY, the shader
+            // glint (`renderShaderGlint = hasFoil && !hasTrim`) on the first
+            // layer, and on the trim layer when `stack.hasFoil()`.
             let item_glint = self
                 .res
                 .items()
@@ -476,11 +479,12 @@ impl Game<'_> {
                 .props
                 .get(item)
                 .and_then(|p| p.glint);
-            let overlay = if stack.is_some_and(|s| s.has_foil(item_glint)) {
-                horizon_client::mobs::render::ARMOR_GLINT
-            } else {
-                0
-            };
+            let foil = stack.is_some_and(|s| s.has_foil(item_glint));
+            let has_trim = stack.is_some_and(|s| {
+                s.extra.as_ref().and_then(|e| e.trim.as_ref()).is_some()
+            });
+            let (overlay, trim_overlay) =
+                horizon_client::mobs::render::armor_glint_overlays(foil, has_trim);
             // Every layer of the asset, the leather overlay too, then the
             // trim layer over the armour.
             let cit = stack.and_then(|s| self.cit_worn_rule(Kind::Armor, s));
@@ -515,15 +519,15 @@ impl Game<'_> {
             if let Some(r) = stack
                 .and_then(|s| assets.trim_texture(&asset, kind, s))
                 .and_then(|t| self.gui.atlas.sprites.get(&t.sprite()))
-                && let Some((color, overlay)) = horizon_client::mobs::render::shown_draw(
+                && let Some((color, trim_overlay)) = horizon_client::mobs::render::shown_draw(
                     &shown,
                     worn_slot,
                     Drawn::Trim,
                     0xFFFF_FFFF,
-                    overlay,
+                    trim_overlay,
                 )
             {
-                out.push((part, [r.u0, r.v0, r.u1, r.v1], color, overlay, false));
+                out.push((part, [r.u0, r.v0, r.u1, r.v1], color, trim_overlay, false));
             }
         }
         out
@@ -537,14 +541,36 @@ impl Game<'_> {
         let items = self.items();
         let mut wanted: Vec<TrimTexture> = Vec::new();
         let guests = self.lan.iter().flat_map(|host| host.hub.guests.iter());
+        // A mob's effective stacks (`finalize::item_stack`): spawned
+        // equipment keeps the plain item, its trim only in the gear store.
+        // Only a slot whose effective stack can carry a trim (on the kept
+        // stack or in the gear store) is materialised; the rest stay
+        // `None`, which the consumer below skips anyway, and the four
+        // entries per mob stay in place so the layer-name cycle aligns.
+        let mob_stacks: Vec<Option<ItemStack>> = self
+            .mobs
+            .iter()
+            .filter(|m| !m.is_baby())
+            .flat_map(|m| {
+                horizon_items::equipment::ARMOR.map(|slot| {
+                    let store_trim = horizon_client::mobs::gear::gear(m).is_some_and(|g| {
+                        g.trims[horizon_client::mobs::finalize::gear_slot(slot)].is_some()
+                    });
+                    let stack_trim = m.extra.slot_stack(slot).is_some_and(|s| {
+                        s.extra.as_ref().and_then(|e| e.trim.as_ref()).is_some()
+                    });
+                    (store_trim || stack_trim)
+                        .then(|| horizon_client::mobs::finalize::item_stack(m, slot))
+                        .flatten()
+                })
+            })
+            .collect();
         let stacks =
             self.armor
                 .iter()
                 .chain(guests.flat_map(|g| g.armor.iter()))
                 // A baby's `humanoid_baby` layers carry no trim.
-                .chain(self.mobs.iter().filter(|m| !m.is_baby()).flat_map(|m| {
-                    horizon_items::equipment::ARMOR.map(|slot| &m.extra.equipment[slot])
-                }))
+                .chain(mob_stacks.iter())
                 .zip(
                     ["helmet", "chestplate", "leggings", "boots"]
                         .into_iter()
@@ -696,6 +722,7 @@ impl Game<'_> {
             loaded.yaw = stand.yaw;
             loaded.previous_yaw = stand.previous_yaw;
             loaded.pitch = 0.0;
+            loaded.previous_pitch = 0.0;
             loaded.previous = loaded.position;
             stand = loaded;
         }
@@ -741,8 +768,8 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, a) in self.armor_stands.iter().enumerate() {
-            // Minecraft.pick never hits the camera entity it looks from.
-            if a.marker || self.remote_camera_id() == Some(a.id) {
+            // Minecraft.pick never hits the camera entity or its vehicle chain.
+            if a.marker || self.same_camera_vehicle_chain(a.id) {
                 continue;
             }
             let b = a.bounds();
@@ -987,6 +1014,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_armor_stand(i)
+    }
+
+    pub(super) fn strike_armor_stand(&mut self, i: usize) -> bool {
         // Quarantine keeps a held stack on the stand, which a second punch would break.
         let mut worn = self.armor_stands[i].equipment.iter().flatten();
         if worn.any(|stack| self.quarantine_holds(stack)) {
@@ -1381,6 +1412,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
+                || a.effects.iter().any(|e| e.duration > 0)
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1394,6 +1426,18 @@ impl Game<'_> {
                 }
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
+                }
+                // `LivingEntity.tickEffects`: durations count down (an
+                // infinite -1 never expires) and spent effects drop out.
+                if a.effects.iter().any(|e| e.duration > 0) {
+                    for e in &mut a.effects {
+                        if e.duration > 0 {
+                            e.duration -= 1;
+                        }
+                    }
+                    a.effects.retain(|e| e.duration != 0);
+                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
+                    a.hidden_effects.retain(|h| live.contains(h));
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1433,6 +1477,7 @@ impl Game<'_> {
                     let a = &mut self.armor_stands[i];
                     a.previous = a.position;
                     a.previous_yaw = a.yaw;
+                    a.previous_pitch = a.pitch;
                     a.speed_instance = true;
                 }
             }
@@ -1446,6 +1491,7 @@ impl Game<'_> {
         let a = &mut self.armor_stands[i];
         a.previous = a.position;
         a.previous_yaw = a.yaw;
+        a.previous_pitch = a.pitch;
         // aiStep's freezing step (removeFrost) makes the speed instance.
         a.speed_instance = true;
         // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
@@ -2421,8 +2467,8 @@ impl Game<'_> {
             let Some(part) = assets.layers.get(&(layer, a.small)) else {
                 continue;
             };
-            // ArmorStandRenderer's HumanoidArmorLayer: the armour glint
-            // when `stack.hasFoil()`, as on a living entity.
+            // ArmorStandRenderer's HumanoidArmorLayer: the armour glint when
+            // `stack.hasFoil()`, gated on the trim as on a living entity.
             let item_glint = self
                 .res
                 .items()
@@ -2430,17 +2476,22 @@ impl Game<'_> {
                 .props
                 .get(&stack.item)
                 .and_then(|p| p.glint);
-            let overlay = if stack.has_foil(item_glint) {
-                horizon_client::mobs::render::ARMOR_GLINT
-            } else {
-                0
-            };
+            let has_trim = stack
+                .extra
+                .as_ref()
+                .and_then(|e| e.trim.as_ref())
+                .is_some();
+            let (overlay, trim_overlay) = horizon_client::mobs::render::armor_glint_overlays(
+                stack.has_foil(item_glint),
+                has_trim,
+            );
             // ArmorStandArmorModel.setupAnim: the same pose as the stand.
             let lp = layer_poses.get_or_insert_with(Poses::pooled);
             lp.reset(part);
             apply_pose(lp, &a.pose);
             // EquipmentLayerRenderer: every layer of the asset, the leather overlay
-            // too; the shader glint goes on the first layer only (renderShaderGlint).
+            // too; the shader glint goes on the first layer only, and not at
+            // all when the piece has a trim (renderShaderGlint).
             let cit = self.cit_worn_rule(Kind::Armor, stack);
             for (i, (texture, undyed)) in layers.iter().enumerate() {
                 let Some(uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
@@ -2478,7 +2529,8 @@ impl Game<'_> {
                     );
                 }
             }
-            // EquipmentLayerRenderer: the trim layer over the armour.
+            // EquipmentLayerRenderer: the trim layer over the armour, with
+            // the glint when the stack has foil.
             if let Some(trim) = assets
                 .trim_texture(&asset, kind, stack)
                 .and_then(|t| uv_of(&t.sprite()))
@@ -2492,7 +2544,7 @@ impl Game<'_> {
                     0.0,
                     0xFFFF_FFFF,
                     packed,
-                    overlay,
+                    trim_overlay,
                     out,
                 );
             }
@@ -3537,6 +3589,30 @@ mod worn_equipment_tests {
             [
                 "entity/equipment/humanoid_baby/iron",
                 "entity/equipment/humanoid_baby/iron",
+            ]
+        );
+    }
+    /// Spawned equipment (`equip_stack`, as in the trial-chamber equipment
+    /// table) keeps the plain item on the mob, its trim and enchantments only
+    /// in the gear store: the trim still draws over the armour.
+    #[test]
+    fn a_spawned_mobs_store_only_trim_still_draws() {
+        use horizon_items::equipment::CHEST;
+        let assets = assets();
+        let mut m = husk();
+        let chest = worn("minecraft:iron_chestplate", "chest", Some("minecraft:iron"));
+        m.extra.equipment.set(CHEST, Some(chest));
+        horizon_client::mobs::gear::set_trim(
+            &mut m,
+            horizon_client::mobs::gear::CHEST,
+            Some(("minecraft:gold".into(), "minecraft:coast".into())),
+        );
+        let gold = "minecraft:trims/color_palettes/gold";
+        assert_eq!(
+            textures(&m, &assets),
+            [
+                "entity/equipment/humanoid/iron".to_owned(),
+                format!("horizon/trim/minecraft:trims/entity/humanoid/coast/{gold}"),
             ]
         );
     }

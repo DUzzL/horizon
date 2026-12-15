@@ -4,7 +4,7 @@
 //! arrows at power 3.15, or rockets at 1.6 for three durability, with the
 //! fanned Multishot angles and their shot pitches. `Player.getProjectile`
 //! finds the ammo for bows and crossbows.
-use super::{Game, shield::OFFHAND_SLOT, view_vector};
+use super::{Game, pick_view_vector, shield::OFFHAND_SLOT};
 use horizon_client::{
     enchant::{EffectContext, Enchantments},
     items::{ItemStack, Items},
@@ -23,6 +23,30 @@ const ARROW: &str = "minecraft:arrow";
 const DEFAULT_CROSSBOW_CHARGE_SECONDS: f32 = 1.25;
 pub(super) const DEFAULT_CROSSBOW_CHARGE_TICKS: i32 =
     (DEFAULT_CROSSBOW_CHARGE_SECONDS * 20.0) as i32;
+
+/// JOML's `Quaternionf.setAngleAxis` takes the double overload without
+/// normalizing the up vector, then `Vector3f.rotate` works in floats.
+fn shot_direction(view: [f32; 3], up: [f64; 3], angle: f32) -> [f64; 3] {
+    use horizon_client_render::camera::joml::Quat;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    let half = f64::from(angle * horizon_core::geometry::trig::DEG_TO_RAD) * 0.5;
+    let sin = horizon_core::jmath::sin(half);
+    let cos = (1.0 - sin * sin).sqrt();
+    let w = if (half + FRAC_PI_2).rem_euclid(TAU) >= PI {
+        -cos
+    } else {
+        cos
+    };
+    Quat {
+        x: (up[0] * sin) as f32,
+        y: (up[1] * sin) as f32,
+        z: (up[2] * sin) as f32,
+        w: w as f32,
+    }
+    .transform(view)
+    .map(f64::from)
+}
 
 /// `ChargedProjectiles.ofNonEmpty` caps the stored volley before it is shot.
 const MAX_CHARGED_PROJECTILES: i32 = 1024;
@@ -188,14 +212,21 @@ impl Game<'_> {
     /// `AbstractSkeleton.performRangedAttack`'s `getProjectile`: the arrow
     /// `mob` shot becomes the replaced ammunition's (`ProjectileUtil.getMobArrow`).
     pub(super) fn mob_bow_ammo(&mut self, mob: u32, weapon: &ItemStack, arrow: &mut Projectile) {
-        if !mod_api::__private::listened(mod_api::HookId::LivingGetProjectile) {
-            return;
-        }
         let Some(shooter) = self.mobs.iter().find(|m| m.id == mob) else {
             return;
         };
         let kind = shooter.kind.id.clone();
         let vanilla = Self::mob_vanilla_ammo(&shooter.extra, weapon, world_items!(self));
+        // `ProjectileUtil.getMobArrow` builds the arrow from the held stack
+        // (`AbstractArrow`'s pickup constructor), so the vanilla ammo's
+        // CAN_BREAK component is the shot's predicate even when no mod
+        // replaces the ammunition. Only the predicate is adopted here:
+        // the synthetic mob arrow's item and species effects keep their
+        // existing handling, and a replacement below overwrites this.
+        arrow.apply_can_break_from_stack(&vanilla);
+        if !mod_api::__private::listened(mod_api::HookId::LivingGetProjectile) {
+            return;
+        }
         let mut projectile = Some(vanilla.clone());
         self.native_living_get_projectile(None, "", Some(mob), &kind, weapon, &mut projectile);
         let Some(ammo) =
@@ -238,6 +269,9 @@ impl Game<'_> {
         if let Some(a) = arrow.arrow.as_mut() {
             a.set_item(&horizon_client::arrows::drawn_ammo(ammo, false));
         }
+        // AbstractArrow's pickup constructor: the ammo's CAN_BREAK
+        // component becomes the arrow's break predicate.
+        arrow.apply_can_break_from_stack(ammo);
     }
     /// `CrossbowItem.onUseTick`'s `getProjectile` for a mob that finished
     /// charging `weapon` (pillagers and piglins: `Monster.getProjectile`). The
@@ -365,7 +399,8 @@ impl Game<'_> {
             }
         }
     }
-    /// `CrossbowItem.performShooting`.
+    /// `CrossbowItem.performShooting`, including `CrossbowItem.shootProjectile`
+    /// for the untargeted shots a player fires.
     fn shoot_crossbow(&mut self) {
         let Some(eye) = self.eye_position() else {
             return;
@@ -416,15 +451,13 @@ impl Game<'_> {
         };
         let offset = (count.saturating_sub(1) % 2) as f32 * step / 2.0;
         let mut direction = 1.0;
-        let view = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
-        let up = glam::DVec3::from_array(view_vector(self.yaw, self.pitch - 90.0));
+        let view = pick_view_vector(self.yaw, self.pitch).map(|v| v as f32);
+        let up = pick_view_vector(self.yaw, self.pitch - 90.0);
         let mut broke = false;
         for (index, ammo) in charged.iter().enumerate() {
             let angle = offset + direction * index.div_ceil(2) as f32 * step;
             direction = -direction;
-            let dir =
-                glam::DQuat::from_axis_angle(up.normalize_or_zero(), f64::from(angle.to_radians()))
-                    * view;
+            let dir = shot_direction(view, up, angle);
             // createProjectile: a rocket shot at an angle from 0.15 under the
             // eyes, spread by its own random; three durability.
             let rocket = &*ammo.item == FIREWORK_ROCKET;
@@ -433,7 +466,7 @@ impl Game<'_> {
                 // Its first tick posts the shot (Projectile.tick).
                 self.launch_angled_rocket(at, ammo, Some(Who::Player), |own| {
                     let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
-                    shot.shoot(own, dir.to_array(), power, 1.0);
+                    shot.shoot(own, dir, power, 1.0);
                     shot.velocity
                 });
             }
@@ -463,8 +496,8 @@ impl Game<'_> {
                     Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]),
                     Some(Who::Player),
                 );
+                arrow.set_arrow_item(ammo);
                 if let Some(a) = arrow.arrow.as_mut() {
-                    a.set_item(ammo);
                     a.set_owner(Some(Who::Player));
                     a.fired_from_weapon = Some(weapon.clone());
                     a.crossbow_hit_sound = true;
@@ -472,7 +505,7 @@ impl Game<'_> {
                 }
                 // Flame: `spawn_projectile` runs EnchantmentHelper.onProjectileSpawned
                 // for the weapon the arrow was fired from.
-                arrow.shoot_own(dir.to_array(), power, 1.0);
+                arrow.shoot_own(dir, power, 1.0);
                 self.spawn_projectile(arrow, ammo);
                 let (player, name, projectile) = (
                     horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid()),
@@ -524,6 +557,20 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multishot_rotates_the_float_view_around_the_table_up_vector() {
+        let view = pick_view_vector(37.42, -16.72).map(|v| v as f32);
+        let up = pick_view_vector(37.42, -16.72 - 90.0);
+        // 26.3 Entity.calculateViewVector and JOML 1.10.9 Vector3f.rotate.
+        for (angle, expected) in [
+            (0.0, [-0.5819517_f32, 0.28762293, 0.7605706]),
+            (10.0, [-0.43521142, 0.28325382, 0.85452944]),
+            (-10.0, [-0.7110096, 0.28325382, 0.64350206]),
+        ] {
+            assert_eq!(shot_direction(view, up, angle), expected.map(f64::from));
+        }
+    }
 
     #[test]
     fn crossbow_charge_and_sounds_use_a_custom_enchantment() {
@@ -858,5 +905,80 @@ mod tests {
         );
         inventory[7] = None;
         assert_eq!(slot("minecraft:bow", &None, &inventory), None);
+    }
+
+    /// `LivingEntity.releaseUsingItem` re-ticks a `useOnRelease` item once
+    /// (`updatingUsingItem`) after `releaseUsing` and before the use stops:
+    /// a crossbow let go at 13 of its 25 charge ticks (past the middle
+    /// point, 0.5) still plays the middle loading sound on the release
+    /// tick, and one let go at 25 loads its arrow on that tick.
+    #[test]
+    #[ignore = "daily"]
+    fn releasing_a_crossbow_ticks_its_use_once_more() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let mut resources = None;
+        let (mut game, _) = game_with_player(&mut resources, &root);
+        let slot = game.selected;
+        *game.held_mut() = Some(ItemStack::new(CROSSBOW, 1));
+        game.inventory[1] = Some(ItemStack::new(ARROW, 1));
+        assert!(game.start_using_item());
+        // Tick the charge up to the tick before the middle point (12/25).
+        for ticks in 0..13 {
+            let stack = game.held().cloned().unwrap();
+            game.tick_crossbow(slot, ticks, &stack);
+        }
+        game.audio.capture.as_mut().unwrap().clear();
+        let stack = game.held().cloned().unwrap();
+        game.release_used_item(slot, &stack, 13, false);
+        let heard: Vec<&str> = game
+            .audio
+            .capture
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.event.as_str())
+            .collect();
+        assert!(
+            heard.contains(&"minecraft:item.crossbow.loading_middle"),
+            "{heard:?}"
+        );
+        assert_eq!(game.using, None, "the release tick ends the use");
+
+        // A fresh charge let go exactly at the charge time loads on the
+        // release tick.
+        *game.held_mut() = Some(ItemStack::new(CROSSBOW, 1));
+        assert!(game.start_using_item());
+        for ticks in 0..25 {
+            let stack = game.held().cloned().unwrap();
+            game.tick_crossbow(slot, ticks, &stack);
+        }
+        assert!(
+            game.held()
+                .and_then(|s| s.data())
+                .is_none_or(|d| d.charged.is_empty()),
+            "not loaded yet"
+        );
+        game.audio.capture.as_mut().unwrap().clear();
+        let stack = game.held().cloned().unwrap();
+        game.release_used_item(slot, &stack, 25, false);
+        let held = game.held().expect("the crossbow stays held");
+        assert_eq!(
+            held.data().map(|d| d.charged.len()),
+            Some(1),
+            "loaded on the release tick"
+        );
+        let heard: Vec<&str> = game
+            .audio
+            .capture
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.event.as_str())
+            .collect();
+        assert!(
+            heard.contains(&"minecraft:item.crossbow.loading_end"),
+            "{heard:?}"
+        );
+        assert_eq!(game.using, None);
     }
 }

@@ -11,12 +11,14 @@ pub mod text;
 pub mod wire;
 pub mod world;
 pub use backend::{
-    ActionOutcome, ActionRefused, BackendMutRef, BackendRef, ClientBackendMutRef, NoBackend,
+    ActionOutcome, ActionRefused, AttackRefused, BackendMutRef, BackendRef, ClientBackendMutRef,
+    NoBackend,
     backend_mut_of, backend_of, client_backend_mut_of,
 };
 pub use block::types::*;
 pub use client::types::*;
 pub use command::types::*;
+pub use entity::armor_stand::{ArmorStandFlags, ArmorStandPose};
 pub use entity::effect_category::EffectCategory;
 pub use entity::types::*;
 pub use item::types::*;

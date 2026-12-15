@@ -1,8 +1,10 @@
 # Block parts
 
 `BlockPart::clone_item_stack` answers on the server when a player picks the block. It receives the
-level, position, block state and `include_data`, true when a creative player picks with Ctrl. Return
-`None` to keep the game's item.
+level, position, block state and `include_data`, true when a creative player picks with Ctrl. The
+requesting player runs as the acting player, so `host.acting_player()` names them through
+the read-only host; when no requesting player can be resolved the part is not asked and the game's
+item is kept. Return `None` to keep the game's item.
 
 To ask for that same stack from a server mod without giving it to the player or checking reach, call
 `PlayerRef::clone_item_stack(host, level, pos, include_data)`. It returns the block's own clone item
@@ -84,6 +86,16 @@ state whose parts are asked. The host is a read-only `LevelSide`.
 | `block_changed` | The global server hook hears a change earlier, right after the state is written, and also for replaced writes. |
 | Panics | A panicking part is contained with a warning. |
 
+## Mirroring
+
+`BlockPart::mirror` answers how a structure template mirrors your block, before
+`BlockPart::rotate` turns it: use it when the block's own property has a left or a right, such
+as a hinge or a half. `event.state` is the template's state, `event.pos` is where it goes and
+`event.mirror` the template's mirror (`LeftRight` swaps north and south, `FrontBack` east and
+west; `None` when the template is not mirrored, where the state stays as it is).
+`event.mirrored` starts at the game's own mirrored state; set it to another state of the same
+block. Its context, refusals and panics are those of `rotate` below.
+
 ## Rotation
 
 `BlockPart::rotate` answers how a structure template turns your block as it places it: world
@@ -104,7 +116,7 @@ template block writes still call the rotation Part at their placed world positio
 | --- | --- |
 | Context | A worldgen Part method: a `WorldgenHost` on the worldgen workers or the server thread, no `Host`, no writes. Keep it a pure function of the event. |
 | Refusals | A state of another block, or one the game does not have, is refused with a warning; the game's state is placed. |
-| Mirroring | Stays the game's: vanilla's table, or the template's for a mod block. |
+| Mirroring | Asked first, of `BlockPart::mirror`. |
 | Panics | A panicking part is contained with a warning, and the game's state is placed. |
 
 ## Landing writes
@@ -170,6 +182,18 @@ farmland the scan is vanilla's.
 Bookshelf slot-occupancy flags and the last-interacted slot are transactional storage bookkeeping,
 not notification effects. Aborting restores them with the items. Changed observers, comparator
 ticks and data-send requests already issued still survive that abort.
+
+## Mining and break debris
+
+On the client, `BlockPart::add_hit_effects` controls the crumb on `event.face` and
+`BlockPart::add_destroy_effects` controls the whole burst, including a predicted break.
+Both receive `event.state` and `event.pos`. Like `ParticleOptions::block`, `*event.material`
+starts with the model's sprite and terrain tint. Set it to `Some(("block/stone".into(), 0xff8800))`
+to change the sprite and RGB tint, or `None` for no debris. Later parts see the edited material.
+A sprite missing from the atlas keeps the original material.
+
+The block's shape, particle motion and `play_hit_sound` and `play_break_sound` rules stay the same.
+Hiding block particles skips both methods.
 
 ## Fluid faces beside a block
 

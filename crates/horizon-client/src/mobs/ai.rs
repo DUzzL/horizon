@@ -1282,8 +1282,7 @@ fn ai_and_finish_tick(
         }
         walk_and_freeze(m, w, level, events);
         push_entities(m, w, level, events);
-        ageable_step(m, w, level, events);
-        animal_step(m, events);
+        ageable_animal_step(m, w, level, events);
         if m.species() == Species::Chicken {
             // Chicken.aiStep runs without AI too: the wings, the slowed fall
             // (a chicken summoned falling stops by 0.6 a tick) and the eggs.
@@ -1689,7 +1688,10 @@ pub(crate) fn effects_from_blocks(
                     .is_none_or(|bits| bits & horizon_items::blocks::contact::AIR == 0);
                 // The start box at a standstill: inside only where the shape
                 // says so (a cauldron's filled shape, not its whole cell), as
-                // the sweep below decides for the move itself.
+                // the sweep below decides for the move itself. A start in the
+                // gap above a cauldron's lava stays unvisited, so the sweep
+                // can still hit the filled shape when the mob moves down
+                // into it (#21770).
                 let inside_start = solid
                     && match crate::block_contact::InsideWalk::inside_shape(&mut inside, state, at)
                     {
@@ -1829,7 +1831,7 @@ fn apply_entity_write(
                     id,
                     duration,
                     amplifier: i32::from(amplifier),
-                    registry_index: None,
+                    registry_index: mod_api::__private::effect_index(effect),
                     show_icon: true,
                     pass_slot: None,
                 });
@@ -2687,43 +2689,24 @@ pub(super) fn play_ambient(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>
 fn turtle_ambient_silent(m: &Mob) -> bool {
     m.fluids.in_water || !m.on_ground || m.is_baby()
 }
-/// `Animal.aiStep`: age-based love clearing and countdown, following the age step.
-/// Both the normal and NoAI paths run it after the age step.
-fn animal_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if m.alive() {
-        if m.extra.age != 0 {
-            m.extra.in_love = 0;
-        }
-        if m.extra.in_love > 0 {
-            m.extra.in_love -= 1;
-            if m.extra.in_love % 10 == 0 {
-                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
-                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
-                let r = &mut m.random;
-                let velocity = [
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                    r.next_gaussian() * 0.02,
-                ];
-                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
-                let y = m.position.y + h * r.next_double() + 0.5;
-                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
-                events.push(MobEvent::ParticleAt {
-                    kind: "heart",
-                    at: [x, y, z],
-                    velocity,
-                });
-            }
-        }
-    }
-}
-/// `AgeableMob.aiStep` runs even when `Mob.serverAiStep` is disabled.
-fn ageable_step(
+/// `AgeableMob.aiStep` then `Animal.aiStep`, in that order on both the normal
+/// and NoAI paths. The common adult case (age 0, no love, no particle timer)
+/// is a no-op in both halves whatever the species or liveness -- `canAgeUp`
+/// needs a baby and the breeding pause needs a positive age -- so it returns
+/// before either species test; everything else runs the steps unchanged.
+fn ageable_animal_step(
     m: &mut Mob,
     w: &MobWorld,
     level: &mut DamageLevel<'_>,
     events: &mut Vec<MobEvent>,
 ) {
+    if m.extra.forced_age_timer == 0
+        && m.extra.age == 0
+        && m.extra.in_love == 0
+        && m.extra.age_lock_particle_timer == 0
+    {
+        return;
+    }
     // AgeableMob.aiStep: a forced age-up's particles (`sendParticles`, so the
     // players are sent them), then the age.
     if m.extra.forced_age_timer > 0 {
@@ -2747,7 +2730,8 @@ fn ageable_step(
     // AgeableMob.aiStep: an age counts only for its subclasses (a tadpole
     // counts its own age up, a zombie's baby age never moves). `canAgeUp`:
     // a baby grows unless an age lock holds it; a breeding pause counts down.
-    if m.alive() && super::finalize::ageable(m.species()) {
+    let ageable = super::finalize::ageable(m.species());
+    if m.alive() && ageable {
         if can_age_up(m) {
             let (bw, bh, _) = m.dims();
             // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
@@ -2774,8 +2758,35 @@ fn ageable_step(
             m.extra.age -= 1;
         }
     }
-    if super::finalize::ageable(m.species()) {
+    if ageable {
         make_age_locked_particle(m, events);
+    }
+    // Animal.aiStep: age-based love clearing and countdown, after the age step.
+    if m.alive() {
+        if m.extra.age != 0 {
+            m.extra.in_love = 0;
+        }
+        if m.extra.in_love > 0 {
+            m.extra.in_love -= 1;
+            if m.extra.in_love % 10 == 0 {
+                // The heart's speed and getRandomX/Y/Z, drawn even on the server.
+                let (w, h) = (f64::from(m.width()), f64::from(m.height()));
+                let r = &mut m.random;
+                let velocity = [
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                    r.next_gaussian() * 0.02,
+                ];
+                let x = m.position.x + w * (2.0 * r.next_double() - 1.0);
+                let y = m.position.y + h * r.next_double() + 0.5;
+                let z = m.position.z + w * (2.0 * r.next_double() - 1.0);
+                events.push(MobEvent::ParticleAt {
+                    kind: "heart",
+                    at: [x, y, z],
+                    velocity,
+                });
+            }
+        }
     }
 }
 
@@ -2874,11 +2885,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
         || (m.species() == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
         || m.species() == Species::Mannequin;
-    if matches!(
-        m.species(),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin
-    ) && m.alive()
-    {
+    if m.species() == Species::PiglinBrute && m.alive() {
         super::piglin::before_goals(m, w, level.random(), events);
     }
     // `LivingEntity.applyInput` runs before the `isImmobile` zeroing, and a
@@ -2921,8 +2928,7 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut 
     if m.kind.flags.climber {
         m.climbing = m.horizontal_collision;
     }
-    ageable_step(m, w, level, events);
-    animal_step(m, events);
+    ageable_animal_step(m, w, level, events);
     burn_undead(m, w, events);
     species_ai_step(m, w, level, events);
 }
@@ -3396,6 +3402,11 @@ pub(super) fn server_ai_step(
         super::equine::ridden_step(m, w.loop_context);
         return;
     }
+    // React to hits and dead targets before the selectors can replace them,
+    // but only on the turns that will actually run the brain.
+    if matches!(m.species(), Species::Piglin | Species::Hoglin) {
+        super::piglin::before_goals(m, w, level.random(), events);
+    }
     super::riders::drive(m, w);
     let tick_count = super::dab::selector_tick(m);
     let id_based = tick_count + i64::from(m.id);
@@ -3518,7 +3529,7 @@ fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         Species::Bat => super::bat::server_ai_step(m, cx.w, cx.events),
         Species::Bee => super::bee::server_ai_step(m, cx),
         Species::Frog => super::frog::server_ai_step(m, cx.w),
-        // Hoglin and Piglin.customServerAiStep: the brain, then updateActivity.
+        // Hoglin and Piglin.customServerAiStep: brain, activity, conversion.
         Species::Piglin | Species::Hoglin => super::piglin::brain_step(m, cx),
         Species::Zoglin => super::piglin::zoglin_step(m, cx),
         _ => {}
@@ -3541,10 +3552,14 @@ fn species_ai_step(
         Species::Wolf => super::tame::ai_step(m, w, events),
         Species::Cat => super::tame::cat_ai_step(m, events),
         Species::IronGolem => super::golem::iron_ai_step(m, w),
-        Species::Piglin | Species::PiglinBrute | Species::Hoglin => {
-            super::piglin::ai_step(m, w, level.random(), events)
+        Species::Piglin | Species::PiglinBrute | Species::Hoglin | Species::Zoglin => {
+            if m.extra.anim_ticks > 0 {
+                m.extra.anim_ticks -= 1;
+            }
+            if m.species() == Species::PiglinBrute && m.alive() {
+                super::piglin::brute_step(m, w, level.random(), events);
+            }
         }
-        Species::Zoglin if m.extra.anim_ticks > 0 => m.extra.anim_ticks -= 1,
         s if super::equine::is_equine(s) => super::equine::ai_step(m, w, events),
         Species::Phantom => super::phantom::flap_sound(m, events),
         Species::Warden => super::warden::ai_step(m, events),
@@ -4171,7 +4186,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage, attack: &crate::health::Attack) 
     }
 }
 /// Mob.doHurtTarget: attack damage (+ species extras) to the target.
-pub use super::combat::do_hurt_target;
+pub use super::combat::{do_hurt_target, do_hurt_target_any};
 /// Mob.ate: `gameEvent(GameEvent.EAT)`, then (Sheep.ate) the wool grows back and a baby
 /// grows.
 pub fn ate(m: &mut Mob, events: &mut Vec<MobEvent>) {
@@ -7397,6 +7412,52 @@ mod burn_and_rose_tests {
             effects_from_blocks(&mut m, w, level, &mut events);
             assert_eq!(m.health, start - 4.0, "one lava hit");
             assert_eq!(m.fire_ticks, 300, "ignited to the full time");
+        });
+        assert!(ran, "the vanilla test resources must be available");
+    }
+
+    /// `LavaCauldronBlock.entityInside` on the move itself (#21770): a
+    /// chicken that falls into the cauldron this tick is ignited and hurt
+    /// by the inside walk, while one standing on top of it is not.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chicken_falling_into_a_lava_cauldron_burns() {
+        let build = build_with("minecraft:lava_cauldron");
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let chicken = |at: Vec3| {
+                let kind = Arc::new(types.types["minecraft:chicken"].clone());
+                let mut m = Mob::new(1, kind, at, 0.0);
+                register(&mut m);
+                m
+            };
+            // Falling in: the tick's move ends standing in the lava.
+            let mut falling = chicken(Vec3::new(0.5, 66.0, 0.5));
+            falling.position = Vec3::new(0.5, 64.25, 0.5);
+            let mut events = Vec::new();
+            let start = falling.health;
+            effects_from_blocks(&mut falling, w, level, &mut events);
+            assert_eq!(falling.health, start - 4.0, "one lava hit on landing in");
+            assert_eq!(falling.fire_ticks, 300, "ignited to the full time");
+            // Starting in the gap above the lava must not count as a hit
+            // or mask the contact when the chicken moves down.
+            let mut at_rim = chicken(Vec3::new(0.5, 64.97, 0.5));
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start);
+            assert_eq!(at_rim.fire_ticks, 0);
+            at_rim.position = Vec3::new(0.5, 64.25, 0.5);
+            effects_from_blocks(&mut at_rim, w, level, &mut events);
+            assert_eq!(at_rim.health, start - 4.0);
+            assert_eq!(at_rim.fire_ticks, 300);
+
+            // Standing on top is outside the filled shape.
+            let mut on_top = chicken(Vec3::new(0.5, 65.0, 0.5));
+            let top_start = on_top.health;
+            let mut events = Vec::new();
+            effects_from_blocks(&mut on_top, w, level, &mut events);
+            assert_eq!(on_top.health, top_start, "unhurt on top");
+            assert_eq!(on_top.fire_ticks, 0, "not ignited on top");
         });
         assert!(ran, "the vanilla test resources must be available");
     }

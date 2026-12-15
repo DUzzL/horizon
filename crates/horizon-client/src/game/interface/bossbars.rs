@@ -495,7 +495,8 @@ impl Game<'_> {
         }
         out
     }
-    fn player_target_uuid(&self, target: Target) -> Option<[i32; 4]> {
+    /// The UUID of a player target: the player in place or a guest; None for anything else.
+    pub(in crate::game) fn player_target_uuid(&self, target: Target) -> Option<[i32; 4]> {
         match target {
             Target::Player => Some(self.acting_uuid()),
             Target::Guest(conn) => self.lan.as_ref().and_then(|h| {
@@ -939,6 +940,7 @@ pub(super) mod audience_tests {
                     assert!(!game.dimension_type().has_ender_dragon_fight);
                     assert!(!game.has_boss_bar_sources());
 
+                    let _facts_lock = crate::game::world_loading::dimension_facts_test_lock();
                     let _guard = ResetLevelFacts;
                     let mut own = DimensionFacts::overworld().clone();
                     own.has_ender_dragon_fight = true;

@@ -88,6 +88,37 @@ among vanilla's in the Overworld or the Nether is a [biome region](../content-mo
 generator of the mod's own. `mod_biome_source` names a [biome source](#biome-sources) a
 mod registered instead, for either generator.
 
+### Flat and void levels
+
+`generator: FLAT_GENERATOR.into()` (`minecraft:flat`) builds the level with the game's superflat
+generator (`FlatLevelSource`), as a data pack's flat level stem does, with no chunk generator of the
+mod's own. `flat` holds its settings: `layers`, bottom up from `min_y` (`FlatLayer::new(block,
+height)`, each 0 to 4064 blocks and 4064 in all), whether the biome's `features` (trees, ores,
+flowers) and `lakes` decorate it, and the `structure_sets` that may generate on it (none when the
+list is empty). Its one biome is the settings' `biome`. With no layers the level is void:
+
+```rust,ignore
+r.register_dimension("void", DimensionSettings {
+    generator: FLAT_GENERATOR.into(),
+    biome: "minecraft:the_void".into(),
+    ..Default::default()
+});
+r.register_dimension("sandy", DimensionSettings {
+    generator: FLAT_GENERATOR.into(),
+    biome: "minecraft:desert".into(),
+    flat: FlatGenerator {
+        layers: vec![FlatLayer::new("minecraft:bedrock", 1), FlatLayer::new("minecraft:sandstone", 3)],
+        ..Default::default()
+    },
+    ..Default::default()
+});
+```
+
+A flat level's sea level is -63, as a superflat world's, unless `sea_level`
+sets it. Layers out of range, and any biome source but the fixed one, stop the game at startup
+with a message naming the mod; a block the game doesn't know refuses the level when it opens, as a
+data pack's does.
+
 A dimension in an unowned namespace, an empty name, a name that is not a folder of the world
 (lowercase letters, digits and `_ . -` only, with `/` between segments that are not empty, `.` or
 `..`), a vanilla level's id, an id registered twice, a build height the dimension type codec refuses
@@ -100,7 +131,8 @@ data pack: a pack with `data/mymod/dimension/pocket.json` or `data/mymod/dimensi
 replaces that half of it, in the worlds that have the pack.
 
 `register_dimension` is the same call in a mod built to `mod.wasm`, as the settings are plain
-data. A wasm mod's dimension can name only the game's own generator, `minecraft:noise`, with a
+data. A wasm mod's dimension can name only the game's own generators, `minecraft:noise` and
+`minecraft:flat`, with a
 vanilla biome source or one a native mod registered: a chunk generator and a biome source are code,
 and `register_chunk_generator` and `register_biome_source` are native only, as is
 `register_density_function_type`.
@@ -197,6 +229,13 @@ clock: `Absolute(time)`, `Relative(ticks)` from the time now, or `Marker(id)`. I
 `Marker(minecraft:wake_up_from_sleep)`, a later mod reads what an earlier one set, and the game resolves it once
 after all of them. A time before now or past `i64::MAX`, or a marker the clock does not define, is refused and the
 clock moves to the morning instead; `new_time` is that morning, read only.
+
+`sleepers_needed` runs on the server with a read-only `Host` whenever the game asks how many sleepers skipping night
+requires (both the night-skip check and the sleeping-status announcement), unless `players_sleeping_percentage` is
+above 100. `needed` starts as vanilla's count and is clamped to `1..=active.max(1)` after listeners run, so a mod can
+lower the threshold without letting zero sleepers skip the night. `sleep_status_announce` fires before the action-bar
+status line is sent (after `players_sleeping_percentage <= 100` and published-world checks pass): a listener may edit
+or replace `line`, or return `Flow::Cancel` to suppress the overlay for every player.
 
 ## Which level a hook is in
 
@@ -330,6 +369,21 @@ keep it pure, cheap and a function of the level, seed and position only. The lev
 `noise_settings` and resources the stages need, as with `vanilla_stages`, because it runs all of
 them. Chunks generated before a change in the answer keep the terrain they have.
 
+`ChunkAccess::set_block_entity_nbt(nbt)` attaches pending block-entity NBT to the chunk being
+built (`ChunkAccess.setBlockEntityNbt`), promoted when the chunk becomes full
+(`LevelChunk.promotePendingBlockEntity`). The position comes from the tag's `x`, `y` and `z`
+fields (`BlockEntity.getPosFromTag`, defaulting missing coordinates to 0; a position in another
+chunk is moved into this chunk at the same local section offset with a warning). Later writes at
+the same block replace earlier pending data, and data without a valid `id` identifier, outside
+the chunk's height, or for a block that has no block entity is dropped.
+
+`ChunkGenerator::create_biomes(chunk: &mut dyn ChunkBiomes)` (`ChunkGenerator.createBiomes`) runs
+at the biome step, after the level's biome source has filled the cells and before `build_terrain`.
+The default does nothing, keeping the biome source's cells. Call
+`chunk.fill_biomes_from_noise(&mut |quart| ...)` (`ChunkAccess.fillBiomesFromNoise`) to populate
+every 4×4×4 biome cell in vanilla's section order (sections bottom to top, within each section
+`x`, then `y`, then `z`); naming a biome the world does not have fails the chunk's biome step.
+
 `ChunkAccess::biome_at(pos)` names the biome stored at a block of the chunk being built
 (`minecraft:plains`), because the biome cells are filled before `build_terrain`: pick a surface by
 biome. It answers None outside the chunk and range, and on a level with no vanilla stage (those
@@ -446,8 +500,9 @@ type. `varies_with_y` returning `false` has it asked at y = 0 once per column. `
 Chunk fill, far terrain and structure heights ask `fill` for whole volumes, `y` fastest, then `x`,
 then `z`; its default asks `sample` for each position, so override it to share work across a
 column. `fill` must write every slot of `out`. Single-point readers, spawn finding and `/locate
-biome`, ask `sample`, and so do parts of the volume readers: aquifers, `find_top_surface`, and
-`interpolated` off the cell lattice ask a point at a time (#18372).
+biome`, ask `sample`; aquifers and parts of `interpolated` off the cell lattice ask a point at a
+time. `find_top_surface` fills the column of heights it probes in one `fill` call instead of
+asking `sample` at every height.
 
 A density function type must not panic. A panic is not caught: it goes to whatever asked for the
 value, as a panic in any native worldgen hook does. On the worldgen worker threads that is a crash

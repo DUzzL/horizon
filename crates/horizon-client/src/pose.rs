@@ -170,9 +170,12 @@ impl PlayerMotion {
             }
         }
     }
+    /// `LivingEntity.getDimensions(pose)`, the box `Player.canPlayerFitWithinBlocksAndEntitiesWhen`
+    /// tests: the pose's vanilla box at the scale. That method is final, so an `entity_size`
+    /// answer (`EntityEvent.Size`, fired only by `refreshDimensions`) never reaches a pose-fit
+    /// test; it sizes the body the pose then takes (`refresh_dimensions`).
     pub fn dimensions_for_pose(&mut self, pose: Pose) -> Result<Dimensions> {
-        let scale = self.attribute("minecraft:scale")? as f32;
-        Ok(effective_dimensions(pose, scale, self.size_answer))
+        Ok(pose.dimensions(self.attribute("minecraft:scale")? as f32))
     }
     pub fn refresh_dimensions(&mut self) -> Result<()> {
         self.scale = self.attribute("minecraft:scale")? as f32;
@@ -297,8 +300,8 @@ impl MotionWorld<'_, '_, '_> {
         self.player.refresh_attributes()?;
         self.update_player_pose()
     }
-    /// The pose part of `Player.tick` for a passenger (`Entity.rideTick` runs
-    /// `tick`, not the travel): `Entity.updateSwimming` stops a swim, since it
+    /// The pose part of `Player.tick` for a passenger:
+    /// `Entity.updateSwimming` stops a swim, since it
     /// needs `!isPassenger()`, and `updatePlayerPose` follows. A player who
     /// boards a boat while swimming sits up instead of lying under it (#3308).
     /// The server's `LivingEntity.updateFallFlying` ends a glide the same way
@@ -311,8 +314,7 @@ impl MotionWorld<'_, '_, '_> {
     pub fn passenger_pose_tick(&mut self) -> Result<()> {
         self.player.fluids.was_eye_in_water = self.player.is_eye_in_fluid(crate::motion::WATER);
         self.update_fluids()?;
-        // Player.tick: a passenger is never on the ground (setOnGround(false)
-        // clears the supporting block too), so its look packets say so.
+        // Player.tick: clear the ground and support before passenger travel.
         self.player.ground.on_ground = false;
         self.player.ground.on_ground_no_blocks = false;
         self.player.ground.supporting_block = None;

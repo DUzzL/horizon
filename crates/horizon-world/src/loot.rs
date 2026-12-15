@@ -434,6 +434,8 @@ pub struct LootData {
     enchantments: Vec<Enchantment>,
     /// Tag files' layers by (registry, tag id).
     tags: HashMap<(String, String), crate::tag_layers::TagLayers>,
+    /// Frozen registry and resolved tag membership for this load.
+    damage_types: Option<crate::damage_source::Catalog>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
 }
@@ -500,6 +502,11 @@ pub struct LootDamage {
     pub source: Option<LootEntity>,
     /// `getDirectEntity`: the projectile, or the attacker itself.
     pub direct: Option<LootEntity>,
+    /// `DamageSource.isDirect` (`causingEntity == directEntity`): when `Some`,
+    /// checked by entity identity rather than entity type. `None` falls back to
+    /// comparing `source` and `direct` kinds (with two absent entities counting
+    /// as direct).
+    pub is_direct: Option<bool>,
 }
 /// The parameters of `LivingEntity.dropFromLootTable`.
 #[derive(Clone, Debug, Default)]
@@ -960,6 +967,21 @@ impl LootData {
         overlay: &PackOverlay,
         defaults: &crate::item_defaults::ItemDefaults,
     ) -> io::Result<Self> {
+        let damage = root
+            .join("damage-catalog.json")
+            .try_exists()?
+            .then(|| crate::damage_source::Catalog::load(root, overlay))
+            .transpose()?;
+        Self::load_with_damage(root, overlay, defaults, damage)
+    }
+
+    /// Use the owning world's frozen registry with its current, already reloaded tags.
+    pub fn load_with_damage(
+        root: &Path,
+        overlay: &PackOverlay,
+        defaults: &crate::item_defaults::ItemDefaults,
+        damage_types: Option<crate::damage_source::Catalog>,
+    ) -> io::Result<Self> {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
         let mut modifiers = HashMap::new();
@@ -1070,6 +1092,7 @@ impl LootData {
             items,
             enchantments,
             tags,
+            damage_types,
             smelting,
         };
         binding.snapshot(&mut loaded)?;
@@ -1120,6 +1143,12 @@ impl LootData {
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
     pub fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.tag(registry, tag).iter().any(|m| m == id)
+    }
+    /// Whether `damage_type` is in the damage type tag `tag`. `None` for an unknown damage type
+    /// or when no damage types were loaded.
+    pub(super) fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
+        let catalog = self.damage_types.as_ref()?;
+        Some(catalog.in_tag(catalog.id(damage_type)?, tag))
     }
     /// `EnchantmentHelper.getEnchantmentLevel(enchantment, entity)`: the best
     /// level on the items in the enchantment's slots.
@@ -1973,11 +2002,13 @@ impl<R: RandomSource> Context<'_, R> {
                         && (p["source_entity"].is_null()
                             || self.entity_matches(&p["source_entity"], damage.source.as_ref()))
                         && p["is_direct"].as_bool().is_none_or(|want| {
-                            let direct = match (&damage.source, &damage.direct) {
-                                (Some(a), Some(b)) => a.kind == b.kind,
-                                (None, None) => true,
-                                _ => false,
-                            };
+                            let direct = damage.is_direct.unwrap_or_else(|| {
+                                match (&damage.source, &damage.direct) {
+                                    (Some(a), Some(b)) => a.kind == b.kind,
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                            });
                             direct == want
                         })
                 }
@@ -4823,6 +4854,7 @@ mod damage_context_tests {
                 kind: "minecraft:player_attack".to_owned(),
                 source: Some(attacker),
                 direct: None,
+                is_direct: Some(false),
             }),
             origin,
             ..Default::default()
@@ -4839,6 +4871,69 @@ mod damage_context_tests {
         assert_eq!(chance(&data, Some([0.5, 64.0, 0.5])), 0.75);
         assert_eq!(chance(&data, Some([0.5, 0.0, 0.5])), 0.25);
         assert_eq!(chance(&data, None), 0.25);
+    }
+
+    #[test]
+    fn damage_source_is_direct_checks_entity_identity() {
+        let root =
+            std::env::temp_dir().join(format!("loot-damage-is-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("items.json", r#"{"minecraft:apple": {}}"#),
+            (
+                "data/test/loot_table/direct_check.json",
+                r#"{"pools":[{"rolls":1,"condition":[{"type":"minecraft:damage_source_properties","predicate":{"is_direct":true}}],"entries":[{"type":"minecraft:item","name":"minecraft:apple"}]}]}"#,
+            ),
+        ];
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let roll = |damage: LootDamage| {
+            let params = EntityLootParams {
+                this: LootEntity::new("minecraft:pig"),
+                damage: Some(damage),
+                ..Default::default()
+            };
+            let mut rng = horizon_core::random::LegacyRandom::new(7);
+            data.roll_entity("test:direct_check", &mut rng, &params)
+        };
+        // Two distinct entities of the same type are NOT direct.
+        assert!(
+            roll(LootDamage {
+                kind: "minecraft:mob_attack".into(),
+                source: Some(LootEntity::new("minecraft:zombie")),
+                direct: Some(LootEntity::new("minecraft:zombie")),
+                is_direct: Some(false),
+            })
+            .is_empty()
+        );
+        // Same entity IS direct.
+        assert_eq!(
+            roll(LootDamage {
+                kind: "minecraft:mob_attack".into(),
+                source: Some(LootEntity::new("minecraft:zombie")),
+                direct: Some(LootEntity::new("minecraft:zombie")),
+                is_direct: Some(true),
+            })
+            .len(),
+            1
+        );
+        // Two absent entities count as direct.
+        assert_eq!(
+            roll(LootDamage {
+                kind: "minecraft:generic".into(),
+                source: None,
+                direct: None,
+                is_direct: Some(true),
+            })
+            .len(),
+            1
+        );
     }
 }
 

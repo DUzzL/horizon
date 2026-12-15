@@ -1280,6 +1280,153 @@ fn a_click_on_the_queue_row_is_the_next_held_message() {
     assert!(at(&chat, 0.5, bottom + 2.0).is_none());
 }
 
+/// A piece of chat text that does `click` when pressed.
+fn link(text: &str, click: &ClickEvent, color: Option<u32>) -> Text {
+    Text::styled(
+        text,
+        Style {
+            click: Some(click.clone()),
+            color,
+            ..Style::default()
+        },
+    )
+}
+
+fn middle([x, y, w, h]: [f32; 4]) -> (f64, f64) {
+    (f64::from(x + w / 2.0), f64::from(y + h / 2.0))
+}
+
+/// What a controller's focus lands on in the open chat: each link, as wide as its text and as tall
+/// as its line, and a press at its middle is that link's click.
+#[test]
+fn the_links_of_the_lines_in_view_are_press_targets() {
+    let font = font();
+    let run = ClickEvent::RunCommand("/say hi".into());
+    let fill = ClickEvent::SuggestCommand("/tp 1 2 3".into());
+    let height = 361;
+    for scale in [0.5, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        add(&mut chat, &font, Text::literal("no link here"));
+        // One link in two colours, then another on the same line.
+        let line = Text::literal("Run ")
+            .append(link("[cli", &run, None))
+            .append(link("ck]", &run, Some(text::GREEN)))
+            .append(Text::literal(" or "))
+            .append(link("[fill]", &fill, None));
+        add(&mut chat, &font, line);
+
+        let targets = chat.press_targets(&font, height, false);
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["[click]", "[fill]"]);
+        let scale = scale as f32;
+        let line_height = chat.options.line_height() as f32;
+        let bottom = ((height - 40) as f32 / scale).floor();
+        let mut left = 4.0 + font.width("Run ");
+        for (target, click) in targets.iter().zip([&run, &fill]) {
+            let text = &target.text;
+            let width = font.width(text);
+            // The text's own place from a pixel left of it; its outline a pixel past its
+            // right and under the line.
+            let top = bottom - line_height;
+            let expected = [left - 1.0, top, width, line_height].map(|v| v * scale);
+            assert_eq!(target.rect, expected, "{text} at scale {scale}");
+            let outline = [left - 1.0, top, width + 1.0, line_height + 1.0].map(|v| v * scale);
+            assert_eq!(target.outline, outline, "{text} at scale {scale}");
+            let (x, y) = middle(target.rect);
+            assert_eq!(chat.click_at(&font, height, x, y).as_ref(), Some(click));
+            left += width + font.width(" or ");
+        }
+
+        // PvP & HUD's copy on click: the text between the links copies its message, so it is a
+        // target too, on the older line above as well.
+        let targets = chat.press_targets(&font, height, true);
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["Run ", "[click]", " or ", "[fill]", "no link here"]);
+        for PressTarget { text, rect, .. } in &targets {
+            let (x, y) = middle(*rect);
+            let plain = !text.starts_with('[');
+            assert_eq!(
+                chat.click_at(&font, height, x, y).is_none(),
+                plain,
+                "{text}"
+            );
+            assert!(chat.message_at(height, x, y).is_some(), "{text}");
+        }
+    }
+}
+
+/// Lines scrolled out of the open chat are no targets, and the queue row under the messages is
+/// one while it holds something.
+#[test]
+fn press_targets_follow_the_scroll_and_the_queue_row() {
+    let font = font();
+    let mut chat = Chat::default();
+    let height = 361;
+    let command = |i: usize| ClickEvent::RunCommand(format!("/line {i}"));
+    for i in 0..30 {
+        add(&mut chat, &font, link("[go]", &command(i), None));
+    }
+    let page = chat.lines_per_page(true);
+    for scroll in [0, 5] {
+        chat.scroll = scroll;
+        let targets = chat.press_targets(&font, height, false);
+        assert_eq!(targets.len(), page);
+        // From the newest line in view up.
+        for (row, target) in targets.iter().enumerate() {
+            let (x, y) = middle(target.rect);
+            let expected = Some(command(29 - scroll - row));
+            assert_eq!(chat.click_at(&font, height, x, y), expected);
+        }
+    }
+
+    chat.queue = 2;
+    let targets = chat.press_targets(&font, height, false);
+    assert_eq!(targets.len(), page + 1);
+    let (x, y) = middle(targets[page].rect);
+    let style = chat.queue_style_at(&font, height, x, y);
+    assert!(matches!(
+        style.and_then(|s| s.click),
+        Some(ClickEvent::Custom { id, .. }) if id.as_str() == QUEUE_EXPAND_ID
+    ));
+    assert_eq!(chat.click_at(&font, height, x, y), None);
+}
+
+/// The D-pad steps between neighbouring targets, lines above and below and links side by side:
+/// a step only goes to a rectangle that doesn't overlap the focused one.
+#[test]
+fn the_d_pad_steps_between_neighbouring_lines_and_links() {
+    use horizon_client_input::gamepad::{Button, focus_step_strict};
+    let font = font();
+    let run = ClickEvent::RunCommand("/say hi".into());
+    let fill = ClickEvent::SuggestCommand("/tp 1 2 3".into());
+    for scale in [0.5, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        add(&mut chat, &font, link("[go]", &run, None));
+        add(
+            &mut chat,
+            &font,
+            link("[go]", &run, None).append(link("[fill]", &fill, None)),
+        );
+        chat.queue = 1;
+        // The newest line's two links, the older line's, then the queue row.
+        let rects: Vec<[f32; 4]> = chat
+            .press_targets(&font, 361, false)
+            .into_iter()
+            .map(|t| t.rect)
+            .collect();
+        assert_eq!(rects.len(), 4, "at scale {scale}");
+        let step = |from: usize, button| focus_step_strict(rects[from], button, &rects);
+        assert_eq!(step(0, Button::DPadRight), Some(1), "at scale {scale}");
+        assert_eq!(step(1, Button::DPadLeft), Some(0), "at scale {scale}");
+        assert_eq!(step(0, Button::DPadUp), Some(2), "at scale {scale}");
+        assert_eq!(step(2, Button::DPadDown), Some(0), "at scale {scale}");
+        assert_eq!(step(0, Button::DPadDown), Some(3), "at scale {scale}");
+        assert_eq!(step(3, Button::DPadUp), Some(0), "at scale {scale}");
+    }
+}
+
 /// A repeat merged by compact chat leaves a reader scrolled up where they were.
 #[test]
 fn a_compact_repeat_keeps_the_scrolled_view_still() {
@@ -1616,6 +1763,289 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     }
     assert!(over_100, "one message must wrap into more than 100 lines");
     assert!((2..100).contains(&few_lines), "got {few_lines}");
+}
+
+#[test]
+fn a_keyed_chat_line_is_replaced_in_place_and_keeps_its_position() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("before"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("LP: 100"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("after"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+    assert_eq!(stored(&chat), ["after", "LP: 100", "before"]);
+    assert_eq!(chat.received, 3);
+    assert_eq!(chat.take_receipts(3), ["after", "LP: 100", "before"]);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("LP: 250"),
+        90,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["after", "LP: 250", "before"]);
+    assert_eq!(chat.messages[1].added, 90);
+    assert_eq!(chat.lines[1].added, 90);
+    assert_eq!(chat.received, 4);
+    assert_eq!(chat.take_receipts(1), ["LP: 250"]);
+
+    assert!(
+        !chat.replace_keyed_with(&font, "alpha", "missing", Text::literal("nope"), 100, false,)
+    );
+    assert_eq!(chat.received, 4);
+}
+
+#[test]
+fn a_keyed_chat_line_can_be_removed() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("plain"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("status 1"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("newer"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 1);
+    assert_eq!(stored(&chat), ["newer", "plain"]);
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 0);
+
+    // Re-adding under the same key after removal places it at the newest position.
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("status 2"),
+        None,
+        ChatSource::Client,
+        40,
+        false,
+    );
+    assert_eq!(stored(&chat), ["status 2", "newer", "plain"]);
+}
+
+#[test]
+fn another_mods_chat_line_with_the_same_key_is_left_alone() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("untagged"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("alpha 1"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.set_next_key("beta", "status");
+    chat.add_message(
+        &font,
+        Text::literal("beta 1"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("alpha 2"),
+        40,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["beta 1", "alpha 2", "untagged"]);
+
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 1);
+    assert_eq!(stored(&chat), ["beta 1", "untagged"]);
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 0);
+    assert_eq!(stored(&chat), ["beta 1", "untagged"]);
+}
+
+#[test]
+fn compact_chat_does_not_merge_a_keyed_line() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.compact = true;
+
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+    assert_eq!(stored(&chat), ["same", "same", "same"]);
+    assert_eq!(chat.messages.len(), 3);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("updated"),
+        40,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["same", "updated", "same"]);
+}
+
+#[test]
+fn a_keyed_replacement_that_wraps_to_more_or_fewer_lines_keeps_the_readers_place() {
+    let font = font();
+    let mut chat = Chat::default();
+    for i in 0..30 {
+        chat.add_message(
+            &font,
+            Text::literal(format!("msg {i}")),
+            None,
+            ChatSource::Client,
+            i,
+            true,
+        );
+    }
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("short"),
+        None,
+        ChatSource::Client,
+        30,
+        true,
+    );
+
+    chat.scroll_by(5, true);
+    assert_eq!(chat.scroll, 5);
+    let anchor = chat.lines[chat.scroll].content.plain();
+    assert!(!chat.new_since_scroll);
+
+    let wide = "word ".repeat(chat.max_width() as usize / 2);
+    assert!(chat.replace_keyed_with(&font, "alpha", "status", Text::literal(wide), 40, true,));
+    let expanded = chat.messages[0].wrapped;
+    assert!(expanded > 1, "replacement should wrap to multiple lines");
+    assert_eq!(chat.lines[chat.scroll].content.plain(), anchor);
+    assert!(chat.new_since_scroll);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("short again"),
+        50,
+        true,
+    ));
+    assert_eq!(chat.messages[0].wrapped, 1);
+    assert_eq!(chat.scroll, 5);
+    assert_eq!(chat.lines[chat.scroll].content.plain(), anchor);
+}
+
+#[test]
+fn a_keyed_replacement_follows_the_timestamps_and_the_search() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.timestamps = true;
+    chat.clock = Some((9, 15));
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("altar 10"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    assert_eq!(stored(&chat), ["[09:15] altar 10"]);
+
+    chat.clock = Some((9, 42));
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("altar 20"),
+        20,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["[09:42] altar 20"]);
+
+    chat.set_search_with(&font, Some("soul"));
+    assert!(stored(&chat).is_empty());
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("soul 99"),
+        30,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["[09:42] soul 99"]);
 }
 
 /// `ComponentRenderUtils.clipText`: a prompt wider than the chat width is cut

@@ -176,6 +176,13 @@ pub trait ConfigServerHost {
     #[access(WorldOnly)]
     fn server_simulation_distance(&self) -> Option<i32>;
     /// Side: server.
+    /// Whether the server is open to remote players (`MinecraftServer.isPublished`):
+    /// true on a dedicated server, and on an integrated server while it is open
+    /// to LAN (`/publish` until `/unpublish`). False on a client and on an
+    /// unpublished single-player world.
+    #[access(WorldOnly)]
+    fn server_is_published(&self) -> bool;
+    /// Side: server.
     /// Sets the server's view distance live, as `PlayerList.setViewDistance` (and the
     /// management protocol's `serversettings/view_distance/set`) do: every player is sent
     /// `ClientboundSetChunkCacheRadiusPacket` and their chunks follow, each up to what their
@@ -201,6 +208,13 @@ pub trait ConfigServerHost {
     /// client.
     #[access(WorldOnly)]
     fn set_tick_rate(&mut self, rate: f32) -> bool;
+    /// Side: server.
+    /// Whether the server's tick rate is frozen (`TickRateManager.isFrozen`,
+    /// `/tick freeze`): `Some(true)` while ticking is frozen (including during
+    /// `/tick step` ticks), `Some(false)` when running normally, and `None` on
+    /// a client.
+    #[access(WorldOnly)]
+    fn tick_rate_is_frozen(&self) -> Option<bool>;
     /// Side: server.
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's

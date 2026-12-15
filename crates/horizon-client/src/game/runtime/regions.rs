@@ -3181,7 +3181,7 @@ pub(super) struct RegionPart {
     pub(super) ominous_spawners: Vec<super::ominous_item_spawner::OminousItemSpawner>,
     pub(super) tnts: Vec<super::tnt::PrimedTnt>,
     pub(super) hoppers: FxHashMap<(i32, i32, i32), super::machines::HopperState>,
-    pub(super) jukebox_sounds: HashMap<(i32, i32, i32), u64>,
+    pub(super) jukebox_sounds: HashMap<(i32, i32, i32), super::jukebox::PlayingSong>,
     pub(super) lid_openers: HashMap<(i32, i32, i32), i32>,
     pub(super) knot_ids: HashMap<[i32; 3], u32>,
     pub(super) lectern_pulses: Vec<((i32, i32, i32), i32)>,
@@ -4054,6 +4054,26 @@ pub(super) mod tests {
                     rotation: Some([90.0, 10.0]),
                     keep_motion: false,
                 };
+                // Load a custom icon before the handoff; the new owner must keep its
+                // style when the player edits just the colour in their own turn.
+                use horizon_client::lan::playerdata;
+                use horizon_core::nbt::Tag;
+                let level = horizon_client::save::Level {
+                    player_extra: Some(Tag::compound([(
+                        "locator_bar_icon",
+                        Tag::compound([("style", Tag::String("example:flag".into()))]),
+                    )])),
+                    ..Default::default()
+                };
+                a.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| {
+                        playerdata::apply(g, &level, &Default::default());
+                        g.permission = 4;
+                    })
+                    .unwrap();
                 // The command that teleports player 12 queues a task for them; their region runs it at its tick.
                 a.regions.tasks.entity(
                     12,
@@ -4096,6 +4116,15 @@ pub(super) mod tests {
                 assert_eq!(g.position, [4800.5, 70.0, 5.5]);
                 assert_eq!((g.yaw, g.pitch), (90.0, 10.0));
                 assert!(b.regions.conns_dirty);
+                b.as_guest(12, |game| {
+                    assert!(game.run_command("waypoint modify @s color red"));
+                })
+                .unwrap();
+                let guest = b.command_guest(12).unwrap();
+                let saved = playerdata::player_tag(guest);
+                let icon = Game::waypoint_icon_from_saved(Some(&saved)).unwrap();
+                assert_eq!(icon.style.to_string(), "example:flag");
+                assert_eq!(icon.color, Some(0xFF5555));
             });
         });
     }

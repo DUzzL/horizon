@@ -176,6 +176,23 @@ impl Game<'_> {
         scale > 0.9 && falling && !restricted
     }
 
+    pub(super) fn strike_painting(&mut self, i: usize) -> bool {
+        // BlockAttachedEntity.skipAttackInteraction: a player may not
+        // touch a decoration where `mayInteract` refuses (spawn
+        // protection, the world border), and the attack goes no further.
+        let p = self.paintings[i].pos;
+        if !self.may_interact_at(BlockPos::new(p[0], p[1], p[2])) {
+            return true;
+        }
+        // `BlockAttachedEntity.hurtServer` refuses first through `isInvulnerableToBase`.
+        if self.native_player_hit_invulnerable(self.paintings[i].id, "minecraft:painting") {
+            self.attack_ticks = 0;
+        } else {
+            self.break_painting(i, true);
+        }
+        true
+    }
+
     /// Player.attack with the attack-strength charge, crits and knockback.
     pub(super) fn attack(&mut self) -> bool {
         if self.spectator() {
@@ -192,25 +209,25 @@ impl Game<'_> {
             self.swing_arm();
             return true;
         }
+        // A falling block (`FallingBlockEntity.isPickable`) selected by the
+        // crosshair takes the click, as primed TNT does: a mob behind it is
+        // not attacked through it.
+        if !self.falling.is_empty()
+            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && self.falling.iter().any(|f| f.id as i32 == id)
+        {
+            if !self.held_range_allows(distance) {
+                return false;
+            }
+            self.swing_arm();
+            return true;
+        }
         // A painting nearer than the targeted block and mob breaks instead.
         if let Some((i, d)) = self.painting_hit()
             && self.mob_hit().is_none_or(|m| d < m.1)
             && self.before_block(d)
         {
-            // BlockAttachedEntity.skipAttackInteraction: a player may not
-            // touch a decoration where `mayInteract` refuses (spawn
-            // protection, the world border), and the attack goes no further.
-            let p = self.paintings[i].pos;
-            if !self.may_interact_at(BlockPos::new(p[0], p[1], p[2])) {
-                return true;
-            }
-            // `BlockAttachedEntity.hurtServer` refuses first through `isInvulnerableToBase`.
-            if self.native_player_hit_invulnerable(self.paintings[i].id, "minecraft:painting") {
-                self.attack_ticks = 0;
-            } else {
-                self.break_painting(i, true);
-            }
-            return true;
+            return self.strike_painting(i);
         }
         // A ghast's fireball or a wind charge in front: turned back.
         if self.attack_redirectable() {

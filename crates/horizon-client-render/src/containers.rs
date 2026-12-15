@@ -20,6 +20,8 @@ pub struct ModMenuType {
     pub slots: usize,
     pub data_slots: usize,
     pub results: Vec<usize>,
+    /// machine feed slots declared in `inputs`.
+    pub inputs: Vec<usize>,
     /// its crafting grid, if it has one (`crafting`).
     pub crafting: Option<ModCrafting>,
     /// its linked slots, if it has any (`links`).
@@ -62,11 +64,12 @@ impl ModCrafting {
 static MOD_MENU_TYPES: std::sync::OnceLock<Vec<ModMenuType>> = std::sync::OnceLock::new();
 
 /// One menu type as [`register_mod_menu_types`] takes it: `(id, slots, data
-/// slots, results, crafting, links)`.
+/// slots, results, inputs, crafting, links)`.
 pub type ModMenuTypeEntry = (
     String,
     usize,
     usize,
+    Vec<usize>,
     Vec<usize>,
     Option<ModCrafting>,
     Option<ModLinks>,
@@ -78,17 +81,17 @@ pub fn register_mod_menu_types(menus: impl IntoIterator<Item = ModMenuTypeEntry>
     if MOD_MENU_TYPES.get().is_some() {
         return false;
     }
-    let menus =
-        menus.into_iter().map(
-            |(id, slots, data_slots, results, crafting, links)| ModMenuType {
-                id: Box::leak(id.into_boxed_str()),
-                slots,
-                data_slots,
-                results,
-                crafting,
-                links,
-            },
-        );
+    let menus = menus.into_iter().map(
+        |(id, slots, data_slots, results, inputs, crafting, links)| ModMenuType {
+            id: Box::leak(id.into_boxed_str()),
+            slots,
+            data_slots,
+            results,
+            inputs,
+            crafting,
+            links,
+        },
+    );
     MOD_MENU_TYPES.set(menus.collect()).is_ok()
 }
 
@@ -492,12 +495,15 @@ fn container_size(name: &str) -> Option<usize> {
     stock_container(name).and_then(|container| container.slots)
 }
 /// A vanilla shelf block: `minecraft:<wood>_shelf` for each wood type, not
-/// anything ending in `_shelf`.
+/// anything ending in `_shelf`. The shared type id `minecraft:shelf` counts
+/// too: a saved shelf tag carries it, and decoding reads a tag's id as the
+/// factory name (as `sign_kind` accepts `minecraft:sign`).
 fn is_vanilla_shelf(name: &str) -> bool {
     matches!(
         name.strip_prefix("minecraft:"),
         Some(
-            "oak_shelf"
+            "shelf"
+                | "oak_shelf"
                 | "spruce_shelf"
                 | "birch_shelf"
                 | "jungle_shelf"
@@ -509,6 +515,7 @@ fn is_vanilla_shelf(name: &str) -> bool {
                 | "bamboo_shelf"
                 | "crimson_shelf"
                 | "warped_shelf"
+                | "poplar_shelf"
         )
     )
 }
@@ -1160,6 +1167,23 @@ mod tests {
                 "{block}"
             );
         }
+    }
+
+    /// A saved shelf tag carries the type id `minecraft:shelf`, shared by
+    /// every wood shelf block; decoding it reads that id as the factory
+    /// name (as a sign's does), so the type id itself builds a shelf.
+    #[test]
+    fn a_shelf_type_id_builds_a_shelf_entity() {
+        let entity = BlockEntity::for_block("minecraft:shelf").expect("shelf type id");
+        assert!(matches!(entity, BlockEntity::Shelf(_)));
+        assert_eq!(entity.id(), "minecraft:shelf");
+        assert_eq!(entity.slots().len(), 3);
+        assert!(entity.fits("minecraft:oak_shelf"));
+        assert!(entity.fits("minecraft:shelf"));
+        // Poplar is the thirteenth vanilla wood (`BlockEntityTypes.SHELF`).
+        let poplar = BlockEntity::for_block("minecraft:poplar_shelf").expect("poplar shelf block");
+        assert!(matches!(poplar, BlockEntity::Shelf(_)));
+        assert!(poplar.fits("minecraft:poplar_shelf"));
     }
 
     /// A mod block templated on a vanilla chest or shulker box inherits the

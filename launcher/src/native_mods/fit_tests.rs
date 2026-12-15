@@ -267,6 +267,47 @@ fn at_most_five_changes_are_named_then_how_many_more() {
     assert_eq!(changes(&misfits[..1]), "the function f0 (removed)");
 }
 
+/// #24312: the card text says what changed without where the mod builds
+/// it; the locations stay in the full `change` text the build log gets.
+#[test]
+fn card_changes_carry_no_build_locations() {
+    let misfits = vec![
+        Misfit {
+            id: "type:com.example.Config".into(),
+            change: Change::NotBuildable {
+                at: "src/core/src/jitter.rs:41".into(),
+            },
+        },
+        Misfit {
+            id: "type:com.example.Widget".into(),
+            change: Change::Fields {
+                gained: vec!["size".into()],
+                at: "src/client.rs:390".into(),
+            },
+        },
+    ];
+    let card = changes(&misfits);
+    assert!(!card.contains("jitter.rs"), "{card}");
+    assert!(!card.contains("client.rs"), "{card}");
+    assert!(!card.contains("builds it"), "{card}");
+    assert!(
+        card.contains("can no longer be built with a literal"),
+        "{card}"
+    );
+    assert!(card.contains("gained size"), "{card}");
+    // The log text keeps the locations.
+    assert!(
+        change(&misfits[0]).contains("jitter.rs:41"),
+        "{}",
+        change(&misfits[0])
+    );
+    assert!(
+        change(&misfits[1]).contains("client.rs:390"),
+        "{}",
+        change(&misfits[1])
+    );
+}
+
 #[test]
 fn every_message_names_the_mod_the_builds_and_the_worlds() {
     let made_for = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
@@ -285,10 +326,10 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
         ],
     };
     let build = "nightly-2026-11-13 (afe471c)";
-    let expected = "Greeter doesn't fit this game.\nIt was made for another Horizon version and this instance runs \
-         nightly-2026-11-13 (afe471c). Since then the game changed 2 things that Greeter uses: the hook \
-         player_logged_in (changed); the method ServerHost::give_item (removed).\nThe game will be \
-         built without Greeter, which stays installed. Ask its author for an update made for this game.";
+    let expected = "Greeter isn't compatible with nightly-2026-11-13 (afe471c).\nMade for another Horizon version; this instance \
+         runs nightly-2026-11-13 (afe471c). Since then the game changed 2 things Greeter uses; details are in the \
+         build log.\nThe game will be built without Greeter, which stays installed. Ask its author for an update \
+         made for this game.";
     for age in [Age::Older, Age::Unknown] {
         assert_eq!(refusal("Greeter", &misfit(age), build), expected);
     }
@@ -311,6 +352,81 @@ fn every_message_names_the_mod_the_builds_and_the_worlds() {
          for good."
     );
     assert!(worlds_at_stake("Greeter", build, &["Home".into()]).contains("One of your worlds"));
+}
+
+/// #24312: several mods that don't fit read as one grouped refusal, not
+/// one paragraph per mod.
+#[test]
+fn several_unfit_mods_get_one_grouped_refusal() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Older,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Earshot (another Horizon version) and Greeter (another Horizon version) haven't been updated"),
+        "{said}"
+    );
+    assert!(said.contains("Details are in the build log."), "{said}");
+    assert!(
+        said.contains("built without them; they stay installed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("aren't compatible").count(), 1, "{said}");
+}
+
+/// #24312: mods made for the same newer build get the update direction,
+/// not the ask-the-author remedy.
+#[test]
+fn grouped_newer_mods_get_the_update_direction() {
+    let mods: Vec<(String, Verdict)> = ["Earshot", "Greeter"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                Verdict::DoesNotFit {
+                    made_for: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    age: Age::Newer,
+                    misfits: vec![Misfit {
+                        id: "hook:player_logged_in".into(),
+                        change: Change::Changed,
+                    }],
+                },
+            )
+        })
+        .collect();
+    let said = refusal_grouped(&mods, "the Dec 13 update");
+    assert!(
+        said.starts_with("2 mods aren't compatible with the Dec 13 update."),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "were made for another Horizon version, which is newer than the Dec 13 update"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("Update this instance to another Horizon version to use it"),
+        "{said}"
+    );
+    assert!(!said.contains("Ask their authors"), "{said}");
 }
 
 #[test]
@@ -472,20 +588,20 @@ fn a_world_stop_keeps_the_instance_update_directions_without_forecasting_the_bui
 #[test]
 fn the_worlds_buttons_and_the_stopped_mod_say_what_is_so() {
     assert_eq!(
-        back_up_and_build(1, 1, 0),
-        "Back up this world and build without what doesn't fit"
+        back_up_and_build(1, false),
+        "Back up this world & build without them"
     );
     assert_eq!(
-        back_up_and_build(3, 1, 0),
-        "Back up these worlds and build without what doesn't fit"
+        back_up_and_build(3, false),
+        "Back up these worlds & build without them"
     );
     assert_eq!(
-        back_up_and_build(1, 2, 2),
-        "Back up this world and build without what didn't build"
+        back_up_and_build(1, true),
+        "Back up this world & play without them"
     );
     assert_eq!(
-        back_up_and_build(2, 2, 1),
-        "Back up these worlds and build without those mods"
+        back_up_and_build(2, true),
+        "Back up these worlds & play without them"
     );
     assert_eq!(back_up_and_update(1), "Back up this world and update");
     assert_eq!(back_up_and_update(2), "Back up these worlds and update");

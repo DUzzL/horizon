@@ -145,10 +145,12 @@ pub fn parse_consume_effect(effect: &serde_json::Value) -> Option<ConsumeEffect>
                 .get("probability")
                 .and_then(|p| p.as_f64())
                 .map_or(1.0, |p| p as f32);
-            let mut specs = Vec::new();
-            if let Some(list) = effect.get("effects").and_then(|l| l.as_array()) {
-                specs.extend(list.iter().filter_map(consume_effect_spec));
-            }
+            let specs = effect
+                .get("effects")?
+                .as_array()?
+                .iter()
+                .map(consume_effect_spec)
+                .collect::<Option<Vec<_>>>()?;
             Some(ConsumeEffect::ApplyEffects {
                 effects: specs,
                 probability,
@@ -596,6 +598,9 @@ pub struct Items {
     pub songs: HashMap<String, Song>,
     /// The `instrument` registry (goat horns).
     pub instruments: HashMap<String, Instrument>,
+    /// Instrument tags in `TagLoader` order (`regular_goat_horns` and friends):
+    /// what `Goat.createHorn` picks a dropped horn's instrument from.
+    pub instrument_tag_order: HashMap<String, Vec<String>>,
     /// The enchantment registry: loot functions enchant the items they roll
     /// (`EnchantWithLevelsFunction`, `EnchantRandomlyFunction`), and the
     /// station menus share this copy.
@@ -878,7 +883,18 @@ pub(crate) fn load_tag_lists(
             }
         }
     }
-    let known = frozen_registry_ids(root, kind);
+    // The instrument registry is data-driven, so its members are the
+    // instruments the packs define (`load_instruments`), not a frozen
+    // export's: a tag element naming no loaded instrument is missing like
+    // any other registry's (`ElementLookup.fromFrozenRegistry` over the
+    // registry being built). A root carrying no instrument files at all
+    // keeps every element, as a root without the export does above.
+    let known = if kind == "instrument" {
+        let ids: HashSet<String> = load_instruments(root, overlay).into_keys().collect();
+        (!ids.is_empty()).then_some(ids)
+    } else {
+        frozen_registry_ids(root, kind)
+    };
     Ok(TagLayers::resolve_all(raw, |id| {
         known.as_ref().is_none_or(|ids| ids.contains(id))
     }))
@@ -1382,6 +1398,7 @@ impl Items {
             predicates: Arc::new(predicates),
             songs: load_songs(root, overlay),
             instruments: load_instruments(root, overlay),
+            instrument_tag_order: load_tag_lists(root, "instrument", overlay)?,
             enchantments,
         })
     }
@@ -1451,6 +1468,7 @@ impl Items {
             predicates: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
+            instrument_tag_order: HashMap::new(),
             enchantments: Arc::new(crate::enchant::Enchantments::default()),
         }
     }

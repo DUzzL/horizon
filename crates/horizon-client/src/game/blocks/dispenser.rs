@@ -232,7 +232,7 @@ pub(super) fn mob_slot_item(m: &Mob, slot: Slot) -> Option<Arc<str>> {
     }
 }
 /// `LivingEntity.canUseSlot` and its overrides.
-fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
+pub(in crate::game) fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
     let s = m.species();
     let grown = m.alive() && !m.is_baby();
     match s {
@@ -251,6 +251,13 @@ fn mob_can_use_slot(m: &Mob, slot: Slot) -> bool {
         Species::SulfurCube | Species::HappyGhast if slot == Slot::Body => grown,
         _ => true,
     }
+}
+/// `mob_can_use_slot` for the `EquipmentSlot` ordinal a command addresses.
+pub(in crate::game) fn mob_can_use_equipment_slot(m: &Mob, index: usize) -> bool {
+    horizon_items::equipment::SLOT_NAMES
+        .get(index)
+        .and_then(|name| Slot::from_name(name))
+        .is_some_and(|slot| mob_can_use_slot(m, slot))
 }
 /// `Mob.canDispenserEquipIntoSlot` and its overrides.
 fn mob_can_dispenser_equip(m: &Mob, slot: Slot) -> bool {
@@ -603,11 +610,11 @@ impl Game<'_> {
     /// `ItemStack.isItemEnabled(level.enabledFeatures())`: the item's
     /// required features (vanilla's default set when it declares none) are
     /// a subset of the level's enabled features, whose own empty list is
-    /// that same default set. Shared by this dispenser's gate and the
-    /// campfire's `cookTick`.
-    pub(super) fn item_enabled(&self, stack: &ItemStack) -> bool {
+    /// that same default set. Creative slot sends also check the item of
+    /// an empty stack (air); the server accepts empty stacks unconditionally.
+    pub(super) fn item_enabled(&self, item: &str) -> bool {
         let enabled = mod_api::FeatureFlags::new(self.enabled_feature_ids().clone());
-        let required: &[String] = match self.items().items.get(&stack.item) {
+        let required: &[String] = match self.items().items.get(item) {
             Some(info) => &info.required_features,
             None => &[],
         };
@@ -686,7 +693,7 @@ impl Game<'_> {
         // `DispenserBlock.getDispenseMethod`: an item the level does not
         // enable dispenses with `DEFAULT_BEHAVIOR` — a plain drop — never
         // its registered behaviour.
-        if !self.item_enabled(&stack) {
+        if !self.item_enabled(&stack.item) {
             let left = self.default_execute(pos, facing, stack);
             self.dispenser_event(CLICK, pos, 0);
             self.dispenser_event(2000, pos, data_value(facing));
@@ -1433,8 +1440,8 @@ impl Game<'_> {
                 shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
+                shot.set_arrow_item(&one);
                 if let Some(a) = shot.arrow.as_mut() {
-                    a.set_item(&one);
                     a.pickup = horizon_client::arrows::Pickup::Allowed;
                 }
                 shot.shoot_own(dir, power, uncertainty);
@@ -2824,6 +2831,59 @@ mod tests {
                     "minecraft:block.dispenser.dispense"
                 );
             });
+        });
+    }
+
+    /// `AbstractArrow`'s constructor is the only projectile constructor that
+    /// applies a stack's implicit components: a dispensed snowball from a
+    /// `can_break` stack saves no predicate, a dispensed arrow saves its
+    /// stack's.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dispensed_snowball_gains_no_can_break_but_a_dispensed_arrow_keeps_its_stacks() {
+        use horizon_client::chunk::Chunk;
+        use std::sync::Arc;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let predicate =
+                horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
+                    .unwrap()
+                    .0;
+            let stack_with = |item: &str| {
+                let mut stack = ItemStack::new(item, 1);
+                stack
+                    .data_mut()
+                    .set_other("minecraft:can_break", Some(predicate.clone()));
+                stack
+            };
+            let dispensed = |game: &mut Game<'_>, item: &str| {
+                let before = game.creatures.projectiles.iter().count();
+                game.dispense_item((5, 64, 5), Direction::East, stack_with(item))
+                    .unwrap();
+                game.creatures.projectiles[before].clone()
+            };
+            let snowball = dispensed(game, "minecraft:snowball");
+            assert!(matches!(snowball.kind, ProjectileKind::Snowball));
+            assert!(snowball.can_break.is_none());
+            assert!(
+                horizon_client::entity_nbt::throwable_to_nbt(&snowball, [1; 4], None, None)
+                    .unwrap()
+                    .get("can_break")
+                    .is_none()
+            );
+            let arrow = dispensed(game, "minecraft:arrow");
+            assert!(matches!(arrow.kind, ProjectileKind::Arrow { .. }));
+            assert_eq!(arrow.can_break.as_ref(), Some(&predicate));
+            assert_eq!(
+                horizon_client::entity_nbt::arrow_to_nbt(&arrow, [1; 4], None, None, None)
+                    .unwrap()
+                    .get("can_break"),
+                Some(&predicate)
+            );
         });
     }
 

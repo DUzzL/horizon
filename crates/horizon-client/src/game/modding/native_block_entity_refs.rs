@@ -142,8 +142,8 @@ impl Game<'_> {
         }
         let key = (pos[0], pos[1], pos[2]);
         self.journal_remove_block_entity(key);
-        self.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
+        self.hoppers.remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
         self.world.forget_block_entity_source(key);
         self.be_anims.gateway_servers.remove(&pos);
         true
@@ -461,9 +461,11 @@ impl Game<'_> {
         if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref() {
             return Ok(false);
         }
+        let in_place = index < block_entity.items.len();
+        self.journal_chunk_mark((key.0 >> 4, key.2 >> 4));
         // A slot of a list already its full length: the journal keeps that slot, not the
         // entity's whole saved data. A list still to grow is kept whole, length and all.
-        if index < block_entity.items.len() {
+        if in_place {
             self.journal_block_entity_slot(key, index);
             self.edit_mod_block_entity(key, |block_entity| block_entity.items[index] = stack);
             return Ok(true);
@@ -582,7 +584,7 @@ impl Game<'_> {
         let [x, y, z] = entity.fields().position;
         match block_entity {
             BlockEntity::Banner(banner) => banner.name.as_ref().map(tag_name),
-            _ => world.block_names.get(&(x, y, z)).map(tag_name),
+            _ => world.block_name((x, y, z)).map(tag_name),
         }
     }
 
@@ -619,9 +621,9 @@ impl Game<'_> {
                     && g.dimension == level.dimension_id()
                     && g.menu.as_ref().is_some_and(|m| menu_holds(m, key))
             })
-            .filter_map(|g| {
-                let id = u32::try_from(g.entity_id).ok()?;
-                Some(player_ref(mod_api::EntityRef::new(epoch, id), g.uuid))
+            .map(|g| {
+                let id = super::wire_entity_id_to_u32(g.entity_id);
+                player_ref(mod_api::EntityRef::new(epoch, id), g.uuid)
             })
             .collect();
         if self.level_in_place(level)
@@ -664,10 +666,8 @@ impl Game<'_> {
                 banner.name = name.map(|name| Tag::String(name.into()))
             }
             _ => {
-                match name {
-                    Some(name) => self.world.block_names.insert(key, Tag::String(name.into())),
-                    None => self.world.block_names.remove(&key),
-                };
+                self.world
+                    .set_block_name(key, name.map(|name| Tag::String(name.into())));
             }
         }
         self.block_entity_updated(key);
@@ -689,7 +689,7 @@ fn save_with_metadata(
     let Tag::Compound(mut data) = tag else {
         return None;
     };
-    if let Some(name) = world.block_names.get(&pos) {
+    if let Some(name) = world.block_name(pos) {
         data.insert("CustomName".into(), name.clone());
     }
     Some(data)
@@ -1615,10 +1615,10 @@ mod tests {
             let styled = "{text:\"Styled\",color:\"aqua\",extra:[{text:\" chest\",bold:1b}]}";
             let name = Tag::Compound(compound(styled));
             assert!(game.load_block_entity_nbt([0, 64, 0], &format!("{{CustomName:{styled}}}")));
-            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
             assert!(chest.merge_data(game, compound(stick)).unwrap());
             assert_eq!(slot3(game), Some(3));
-            assert_eq!(game.world.block_names.get(&(0, 64, 0)), Some(&name));
+            assert_eq!(game.world.block_name((0, 64, 0)), Some(&name));
             assert_eq!(
                 chest.data(game).unwrap().get(&"CustomName".into()),
                 Some(&name)

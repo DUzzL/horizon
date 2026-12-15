@@ -594,13 +594,25 @@ fn states_of(
         // A section of one state (the caller has skipped the air ones): a row
         // of the region is that state's info.
         let info = tables.info[section.blocks.get(0) as usize];
+        // Without `dynamic_light` every cell emits the state's own light, so
+        // a row fills at once instead of asking per cell; a dynamic state's
+        // cells can differ, so those still go through `at.emission`.
+        let uniform_emission =
+            (info > 0xFFFF && info & DYNAMIC == 0).then_some(((info >> 16) & 15) as u8);
         for ly in 0..16 {
             let mut p = at.row(ly << 4);
             let y = at.y + ly;
             for lz in 0..16 {
                 let z = at.z + lz;
                 states[p..p + 16].fill(info as u16);
-                if info > 0xFFFF {
+                if let Some(em) = uniform_emission {
+                    light[p..p + 16].fill(em);
+                    if em > 1 {
+                        for x in 0..16 {
+                            buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
+                        }
+                    }
+                } else if info > 0xFFFF {
                     for x in 0..16 {
                         let em = at.emission(info, ly << 8 | lz << 4 | x).min(15);
                         light[p + x] = em;
@@ -620,15 +632,25 @@ fn states_of(
     // states included) needs the emission of each cell.
     let (info, packed, emits) = match section.blocks.palette() {
         Some(list) => {
+            // One pass over the palette fills both maps and the emits flag;
+            // three passes (extend, truncate-extend, any) read every entry
+            // of a section's palette again for nothing.
             scratch.info.clear();
-            scratch
-                .info
-                .extend(list.iter().map(|&id| tables.info[id as usize]));
             scratch.packed.clear();
-            scratch
-                .packed
-                .extend(scratch.info.iter().map(|&i| i as u16));
-            let emits = scratch.info.iter().any(|&i| i > 0xFFFF);
+            scratch.info.resize(list.len(), 0);
+            scratch.packed.resize(list.len(), 0);
+            let mut emits = false;
+            for ((info, packed), &id) in scratch
+                .info
+                .iter_mut()
+                .zip(scratch.packed.iter_mut())
+                .zip(list.iter())
+            {
+                let cell_info = tables.info[id as usize];
+                *info = cell_info;
+                *packed = cell_info as u16;
+                emits |= cell_info > 0xFFFF;
+            }
             (&scratch.info[..], &scratch.packed[..], emits)
         }
         None => (&tables.info[..], &tables.packed[..], true),
@@ -637,17 +659,22 @@ fn states_of(
         section
             .blocks
             .unpack_ids_mapped(&mut scratch.stage32[..], info);
+        // Fixed-size rows on both sides: the stage rows and the region row
+        // slices carry their length, so the per-cell indexing needs no
+        // bounds checks against the whole region or stage.
         for ly in 0..16 {
             let mut p = at.row(ly << 4);
             let y = at.y + ly;
-            for lz in 0..16 {
+            let (rows, _) = scratch.stage32[(ly << 8)..(ly << 8) + 256].as_chunks::<16>();
+            for (lz, row) in rows.iter().enumerate() {
                 let z = at.z + lz;
                 let i = (ly << 8) | (lz << 4);
+                let dest = &mut states[p..p + 16];
                 for x in 0..16 {
-                    let info = scratch.stage32[i + x];
-                    states[p + x] = info as u16;
-                    if info > 0xFFFF {
-                        let em = at.emission(info, i + x).min(15);
+                    let cell_info = row[x];
+                    dest[x] = cell_info as u16;
+                    if cell_info > 0xFFFF {
+                        let em = at.emission(cell_info, i + x).min(15);
                         light[p + x] = em;
                         if em > 1 {
                             buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
@@ -721,8 +748,13 @@ fn light_chunk_with_scratch(
 
     // Heights vary by whole sections. Growing geometrically for one taller
     // neighbour can leave nearly twice the region in every pooled scratch.
-    scratch.states.clear();
-    scratch.states.reserve_exact(total);
+    // `states_of` below writes every cell of the sections it visits, and the
+    // ranges it skips (above a chunk's top section, a missing chunk's
+    // columns, uniform-air sections) are cleared explicitly there, so the
+    // pooled states are not cleared whole: growing only zeroes the new tail.
+    if scratch.states.capacity() < total {
+        scratch.states.reserve_exact(total - scratch.states.len());
+    }
     scratch.states.resize(total, 0);
     scratch.light.clear();
     scratch.light.reserve_exact(total);
@@ -738,19 +770,36 @@ fn light_chunk_with_scratch(
         for (dz, row) in region.iter().enumerate() {
             let z_base = dz * 16;
             for (dx, chunk) in row.iter().enumerate() {
-                let Some(chunk) = chunk else { continue };
                 let x_base = dx * 16;
                 let ct = chunk_top[dz * 3 + dx];
-                for (si, section) in chunk.sections.iter().enumerate().take(ct) {
-                    if section.is_uniform(0) {
-                        continue;
+                // Above this chunk's top section (every column of a missing
+                // chunk, whose top is 0) nothing visits the cells, so they
+                // are cleared here instead of in the pooled states above.
+                for y in ct * 16..h {
+                    let y_off = y * (W * W);
+                    for lz in 0..16 {
+                        let row_start = y_off + (z_base + lz) * W + x_base;
+                        states[row_start..row_start + 16].fill(0);
                     }
+                }
+                let Some(chunk) = chunk else { continue };
+                for (si, section) in chunk.sections.iter().enumerate().take(ct) {
                     let at = At {
                         x: x_base,
                         y: si * 16,
                         z: z_base,
                         dynamic: &chunk.dynamic_emission,
                     };
+                    if section.is_uniform(0) {
+                        for ly in 0..16 {
+                            let mut p = at.row(ly << 4);
+                            for _ in 0..16 {
+                                states[p..p + 16].fill(0);
+                                p += W;
+                            }
+                        }
+                        continue;
+                    }
                     states_of(section, tables, at, states, light, buckets, section_scratch);
                 }
             }

@@ -254,6 +254,11 @@ impl Game<'_> {
             if self.pending_mod_export() {
                 self.poll_export();
             }
+            // A finished readback or PNG write completes without a drawn
+            // frame; take it here too, or a quit held for it in
+            // `poll_closing_save` would wait out its bound for work that
+            // is already done (the event loop may already have ended).
+            self.complete_screenshot_result();
             self.poll_closing_save()?;
             if self.pending_save.is_some() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -288,7 +293,7 @@ impl Game<'_> {
         }
         self.lan_close(false);
         self.free_player_beds()?;
-        self.save_game()?;
+        self.save_game_if_storage_healthy(true)?;
         self.saved_for_exit = true;
         Ok(())
     }

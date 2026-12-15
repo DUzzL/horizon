@@ -38,6 +38,14 @@ impl Game<'_> {
         button: i32,
         input: horizon_client::menu::Input,
     ) -> bool {
+        // CreativeModeInventoryScreen.slotClicked checks before touching a
+        // display slot, hotbar stack or the Survival Inventory tab.
+        if self.screen == Screen::Creative
+            && input == horizon_client::menu::Input::Throw
+            && self.local_throw_limit() == Some(0)
+        {
+            return true;
+        }
         if let Some(slot) = slot
             && slot >= Creative::DISPLAY
             && self.creative_tab_open()
@@ -633,6 +641,7 @@ impl Game<'_> {
             ..self.menu_env()
         };
         menu.creative = creative;
+        menu.throws_left = self.local_throw_limit();
         menu.selected = self.selected;
         menu.levels = self.experience.level;
         if anvil_open {
@@ -835,7 +844,12 @@ impl Game<'_> {
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
             // AbstractFurnaceBlockEntity.setItem: only a new input restarts cooking.
-            f.input_clicked(&self.loop_context, world_recipes!(self), before[0].clone());
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before[0].clone(),
+            );
         }
         match equipment_before {
             Some(before) => self.player_equipment_changed(&before),
@@ -1053,7 +1067,12 @@ impl Game<'_> {
                 .container
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
-            f.input_clicked(&self.loop_context, world_recipes!(self), before);
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before,
+            );
         }
     }
 

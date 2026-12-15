@@ -245,6 +245,54 @@ file = "post.wgsl"
 }
 
 #[test]
+fn naming_any_player_field_exposes_the_group() {
+    let manifest = r#"
+schema = 1
+id = "player_state"
+name = "Player state"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in [
+        "frame.health",
+        "frame.mood",
+        "f32(frame.is_gliding)",
+        "f32(frame.first_person)",
+    ] {
+        let post = format!(
+            "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
+        );
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed =
+            horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("health: f32"));
+        assert!(composed.contains("max_health: f32"));
+        assert!(composed.contains("food: f32"));
+        assert!(composed.contains("air: f32"));
+        assert!(composed.contains("armor: f32"));
+        assert!(composed.contains("mood: f32"));
+        assert!(composed.contains("is_hurt: u32"));
+        assert!(composed.contains("is_burning: u32"));
+        assert!(composed.contains("is_sneaking: u32"));
+        assert!(composed.contains("is_sprinting: u32"));
+        assert!(composed.contains("is_swimming: u32"));
+        assert!(composed.contains("is_gliding: u32"));
+        assert!(composed.contains("is_spectator: u32"));
+        assert!(composed.contains("is_invisible: u32"));
+        assert!(composed.contains("is_riding: u32"));
+        assert!(composed.contains("is_on_ground: u32"));
+        assert!(composed.contains("right_handed: u32"));
+        assert!(composed.contains("first_person: u32"));
+    }
+}
+
+#[test]
 fn a_pack_can_read_lightning_without_requesting_end_flash() {
     let manifest = r#"
 schema = 1
@@ -264,6 +312,34 @@ file = "post.wgsl"
     let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
     assert!(composed.contains("lightning: vec4<f32>"));
     assert!(!composed.contains("end_flash: f32"));
+}
+
+#[test]
+fn naming_either_dynamic_light_field_declares_both() {
+    let manifest = r#"
+schema = 1
+id = "dynamic_lights"
+name = "Dynamic lights"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in [
+        "vec4<f32>(f32(frame.dynamic_light_count))",
+        "frame.dynamic_lights[0]",
+    ] {
+        let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("dynamic_lights: array<vec4<f32>, 16>"));
+        assert!(composed.contains("dynamic_light_count: u32"));
+        assert!(!composed.contains("end_flash: f32"));
+    }
 }
 
 #[test]
@@ -684,6 +760,16 @@ fn entity_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>>
     check(&Pack::from_files(files).unwrap())
 }
 
+/// A pack of the entity stage alone, with `[entity] entity_maps = true`.
+fn entity_maps_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
+    let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [entity]\nfile = \"entity.wgsl\"\nentity_maps = true\n";
+    let files = [(MANIFEST, manifest), ("entity.wgsl", entity)]
+        .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+        .into();
+    check(&Pack::from_files(files).unwrap())
+}
+
 #[test]
 fn the_entity_stage_is_checked_like_the_material_s() {
     // It reads its input, the frame, the shadow maps and the coloured-light grid.
@@ -761,6 +847,25 @@ fn the_entity_stage_is_checked_like_the_material_s() {
         [("entity.wgsl".into(), 2)],
         "{p:#?}"
     );
+}
+
+/// `entity_normal_map` and `entity_specular_map` are there for a pack that sets
+/// `[entity] entity_maps`, which the renderer then binds (`entity_maps`), and only then:
+/// without the key they are unknown names, and a pack's own definition of one stands.
+#[test]
+fn an_entity_stage_has_the_atlas_maps_under_entity_maps() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 let n = entity_normal_map(input.uv);\n    \
+                 return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n";
+    assert!(entity_maps_pack(reads).unwrap().stages[0].entity_maps());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_maps());
+    assert!(entity_pack(reads).is_err(), "the helpers need the key");
+    let own = "fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {\n    \
+               return vec4<f32>(0.5, 0.5, 1.0, 1.0); }\n\
+               fn entity(input: EntityInput) -> Surface {\n    \
+               return Surface(entity_normal_map(input.uv));\n}\n";
+    assert!(!entity_pack(own).unwrap().stages[0].entity_maps());
 }
 
 /// `EntityInput.entity_material` is there for a pack whose files name it, and only then.

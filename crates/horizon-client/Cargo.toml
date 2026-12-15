@@ -135,6 +135,13 @@ upstream-parallel-mobs = ["horizon-gameplay/upstream-parallel-mobs"]
 default = ["audio", "controllers", "horizon-extras"]
 # Scoped trait-mod installation for a mod's own tests.
 testing = []
+# The deterministic mob-tick microbenchmark harness (game/mobs/mob_tick_bench.rs):
+# off in every shipped build, on only for the mob_tick_bench example.
+mob-tick-bench = []
+# The deterministic commands microbenchmark harness
+# (game/administration/commands_bench.rs): off in every shipped build, on
+# only for the commands_bench example.
+commands-bench = []
 # Per-level-tick state digest for determinism checks (game/state_digest.rs).
 state-digest = []
 # Sound output. Without it (and `controllers`) the program links neither libasound nor libudev on
@@ -168,6 +175,9 @@ alloc-count = ["horizon-threads/alloc-count"]
 # mimalloc with a tag on each block: `horizon-ctl memory` lists the live heap by startup step and
 # thread (`heap_by_tag_mb`). For measuring only: each block costs 16 bytes more.
 alloc-census = ["horizon-threads/alloc-census"]
+# mimalloc that records which thread made each heap: `horizon-ctl memory` lists the heaps, their
+# threads and their big pages (`heaps`). For measuring only.
+heap-owner = ["horizon-threads/heap-owner"]
 # Compatibility with earlier experiment commands: main already uses mimalloc.
 windows-mimalloc = []
 # Opt-in Windows heap experiment; see docs/windows-allocators.md.
@@ -176,6 +186,16 @@ windows-segment-heap = []
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
+
+[[example]]
+name = "mob_tick_bench"
+path = "examples/mob_tick_bench.rs"
+required-features = ["mob-tick-bench"]
+
+[[example]]
+name = "commands_bench"
+path = "examples/commands_bench.rs"
+required-features = ["commands-bench"]
 
 [lints]
 workspace = true
