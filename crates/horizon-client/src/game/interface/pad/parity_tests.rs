@@ -123,6 +123,26 @@ fn keyboard_handoff_keeps_what_the_pad_holds() {
     });
 }
 
+/// Start is the menu key only while nothing is bound to it: a player who maps Start to an
+/// action gets that action in play, not the menu screen.
+#[test]
+#[ignore = "daily"]
+fn a_remapped_start_runs_its_action_in_play() {
+    playing(|game| {
+        game.settings
+            .controller
+            .bind("key.jump", Some(Button::Start));
+        pad_press(game, Button::Start, "key.jump");
+        assert!(
+            game.keys.held(Action::Jump),
+            "Start runs the action bound to it"
+        );
+        assert_eq!(game.screen, Screen::Playing, "the menu did not open");
+        pad_release(game, Button::Start);
+        assert!(!game.keys.held(Action::Jump), "the release ends the action");
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn pad_smooth_camera_binding_toggles_the_cinematic_camera() {
@@ -210,7 +230,55 @@ fn pad_number_actions_select_the_hotbar_as_their_keys_do() {
         // This tests the one-shot number action, not all actions sharing D-pad up
         // (the default chat binding would open a screen before the number action).
         game.pad_action("key.hotbar.3", true).unwrap();
-        assert_eq!(game.hotbar_presses.entries(), [2]);
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 2);
+        game.release_tick_targets();
+
+        // Physical hotbar presses drain in ascending slot order (0..9), at most once per slot per
+        // tick even when `select_queued_hotbar` is called multiple times (before drop/swap/pick).
+        game.key_pressed(KeyCode::Digit7, KeyCode::Digit7).unwrap();
+        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
+        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
+        game.key_pressed(KeyCode::Digit5, KeyCode::Digit5).unwrap();
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 6);
+        // Second drain in the same tick must not consume the repeated Digit2 press.
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 6);
+        assert_eq!(game.physical_hotbar_presses.count(1), 1);
+        game.release_tick_targets();
+        // Next tick consumes the retained repeat of Digit2.
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 1);
+        assert!(game.physical_hotbar_presses.is_empty());
+        game.release_tick_targets();
+
+        // Arrival order across sources: a mod click queued first does not override a physical
+        // press queued after it (the slot a queued drop in the same tick then uses), and a
+        // physical press queued first does not override a later mod click.
+        use mod_api::prelude::ClientInputClientHost;
+        assert_eq!(
+            ClientInputClientHost::click_mapping(game, "key.hotbar.3"),
+            Ok(())
+        );
+        game.key_pressed(KeyCode::Digit8, KeyCode::Digit8).unwrap();
+        game.key_pressed(KeyCode::KeyQ, KeyCode::KeyQ).unwrap();
+        assert_eq!(game.selected, 7);
+        game.key_pressed(KeyCode::Digit4, KeyCode::Digit4).unwrap();
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 7);
+        game.release_tick_targets();
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 3);
+        game.release_tick_targets();
+        game.key_pressed(KeyCode::Digit2, KeyCode::Digit2).unwrap();
+        assert_eq!(
+            ClientInputClientHost::click_mapping(game, "key.hotbar.8"),
+            Ok(())
+        );
+        game.select_queued_hotbar();
+        assert_eq!(game.selected, 7);
+        game.release_tick_targets();
     });
 }
 

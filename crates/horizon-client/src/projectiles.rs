@@ -376,6 +376,11 @@ pub struct Projectile {
     pub left_owner: bool,
     /// Non-arrow Projectile.hasBeenShot, independent of entity age.
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: the decoded adventure-mode break predicate
+    /// (`AdventureModePredicate`), independent of any item stack the
+    /// projectile carries; saved as the top-level `can_break` key. None
+    /// until a spawn-from-item application or a load sets it.
+    pub can_break: Option<horizon_core::nbt::Tag>,
     shoot_event: Option<Vec3>,
     /// This tick's fire hurt destroyed the projectile (`ShulkerBullet.hurtServer`
     /// discards a bullet for any damage, the on-fire tick included): the caller
@@ -448,6 +453,21 @@ pub fn new_own_random() -> (horizon_core::random::EntityRandom, [i32; 4]) {
     let mut random = horizon_core::random::EntityRandom::own(crate::random_source::entity());
     let uuid = crate::save::insecure_uuid(&mut random);
     (random, uuid)
+}
+/// `AdventureModePredicate.CODEC`'s admitted saved/component form: one
+/// block predicate compound, or a nonempty list of them. Anything else
+/// (a scalar, an empty list) decodes to no predicate.
+pub fn can_break_predicate(tag: &horizon_core::nbt::Tag) -> Option<horizon_core::nbt::Tag> {
+    use horizon_core::nbt::Tag;
+    match tag {
+        Tag::Compound(_) => Some(tag.clone()),
+        Tag::List(list)
+            if !list.is_empty() && list.iter().all(|p| matches!(p, Tag::Compound(_))) =>
+        {
+            Some(tag.clone())
+        }
+        _ => None,
+    }
 }
 /// `ThrownEnderpearl.isAllowedToTeleportOwner(owner, level)` for an owner in
 /// the pearl's own dimension: vanilla reaches
@@ -747,11 +767,24 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> u8 {
     });
     crate::mobs::finalize::variant_index(crate::mobs::Species::Chicken, name)
 }
+/// A stack's `minecraft:can_break` component as a projectile predicate
+/// (`Projectile.applyImplicitComponents`): the component's own tag, when it
+/// is one a predicate codec would read.
+pub fn can_break_from_stack(stack: &crate::items::ItemStack) -> Option<horizon_core::nbt::Tag> {
+    stack
+        .data()
+        .and_then(|d| d.other("minecraft:can_break"))
+        .and_then(can_break_predicate)
+}
 impl Projectile {
     /// `Entity.getBoundingBox`: its type's square box standing on its position,
     /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
     pub fn bounds(&self) -> Aabb {
-        let (p, half) = (self.position, self.kind.size() / 2.0);
+        self.bounds_at(self.position)
+    }
+    /// This projectile's box standing at p (makeBoundingBox).
+    fn bounds_at(&self, p: Vec3) -> Aabb {
+        let half = self.kind.size() / 2.0;
         let height = self.kind.size();
         let bottom = match self.kind {
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge => {
@@ -763,6 +796,30 @@ impl Projectile {
             Vec3::new(p.x - half, bottom, p.z - half),
             Vec3::new(p.x + half, bottom + height, p.z + half),
         )
+    }
+    /// Projectile.checkLeftOwner: the owner is left once this projectile's box at the given
+    /// position, widened along its motion and inflated by one block, meets no box of its owner
+    /// (here the target box of the owner or of its vehicle). Vanilla runs it in Projectile.tick
+    /// after the move, so it governs the next tick's search; the shulker bullet's runs before its
+    /// search, and the call below keeps Horizon's later tick for it.
+    fn refresh_left_owner(&mut self, w: &impl ProjectileWorld, at: Vec3) {
+        if self.left_owner {
+            return;
+        }
+        let Some(owner) = self.collision_owner() else {
+            self.left_owner = true;
+            return;
+        };
+        let owner_box = w
+            .targets()
+            .iter()
+            .find(|(who, _)| *who == owner)
+            .map(|(_, b)| *b);
+        let expanded = self
+            .bounds_at(at)
+            .expand_towards(self.velocity)
+            .inflate(Vec3::new(1.0, 1.0, 1.0));
+        self.left_owner = owner_box.is_none_or(|b| !expanded.intersects(b));
     }
     /// The collision target of the owner, independent of living damage credit.
     pub fn collision_owner(&self) -> Option<Who> {
@@ -815,6 +872,7 @@ impl Projectile {
             stuck_speed: Vec3::ZERO,
             left_owner: false,
             has_been_shot: false,
+            can_break: None,
             shoot_event: None,
             fire_destroyed: false,
             lava_destroyed: false,
@@ -1348,6 +1406,18 @@ impl Projectile {
         self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
         self
     }
+    /// `AbstractArrow(type, mob, level, pickupItemStack, ...)`: the stack the
+    /// arrow (or a mob's trident) was shot as, with the implicit components it
+    /// carries applied (`Projectile.canBreak` from `minecraft:can_break`).
+    /// Only an arrow-family projectile applies them, as vanilla's
+    /// `AbstractArrow` constructor does; a throwable or hurting projectile
+    /// dispensed from the same stack (`set_thrown_stack`) never does.
+    pub fn set_arrow_item(&mut self, item: &crate::items::ItemStack) {
+        if let Some(a) = self.arrow.as_mut() {
+            a.set_item(item);
+            self.can_break = can_break_from_stack(item);
+        }
+    }
     /// `Snowball(level, owner, stack)` / `ThrownEgg(level, owner, stack)` /
     /// `ThrownEnderpearl(level, owner, stack)` /
     /// `ThrownExperienceBottle(level, owner, stack)`: the stack it is thrown
@@ -1407,6 +1477,18 @@ impl Projectile {
                 .clone()
                 .unwrap_or_else(|| crate::items::ItemStack::new(default, 1)),
         )
+    }
+    /// `Entity.applyComponentsFromItemStack`'s `Projectile` slice
+    /// (`applyImplicitComponentIfPresent(CAN_BREAK)`): an arrow-family
+    /// projectile made from an item stack takes the stack's `can_break`
+    /// component as its break predicate. `AbstractArrow`'s pickup
+    /// constructor calls it on the ammo stack; the throwable and fireball
+    /// constructors do not, so only arrow-family spawns call this.
+    pub fn apply_can_break_from_stack(&mut self, stack: &crate::items::ItemStack) {
+        self.can_break = stack
+            .data()
+            .and_then(|d| d.other("minecraft:can_break"))
+            .and_then(can_break_predicate);
     }
     /// `ThrowableItemProjectile.setItem`: one of the stack, which the save
     /// writes back as `Item`.
@@ -1729,15 +1811,7 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner =
-                owner_box.is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(from));
-        }
+        self.refresh_left_owner(w, from);
         if impact && let Some((who, at, _)) = best {
             self.position = at;
             return (false, Hit::Entity { who, at });
@@ -2159,16 +2233,19 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            // Leave the owner once no target box (the owner's) contains us.
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner = owner_box
-                .is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(self.position));
-        }
+        // Projectile.tick's checkLeftOwner runs after the move, at the position it ends at (the
+        // hit's location on a hit): the owner is left for the next tick's search once the widened
+        // box there meets none of the owner's.
+        let end_at = if impact {
+            match (&best, &block) {
+                (Some((_, at, _)), _) => *at,
+                (None, Some((at, _, _))) => *at,
+                (None, None) => to,
+            }
+        } else {
+            to
+        };
+        self.refresh_left_owner(w, end_at);
         // `AbstractHurtingProjectile.tick` turns the projectile
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit
         // that leaves it alive (a breeze's deflection, a dragon fireball's own
@@ -2368,6 +2445,54 @@ mod tests {
             egg_chicken_variant(&blue),
             variant_index(Species::Chicken, "temperate")
         );
+    }
+
+    /// `AbstractArrow`'s pickup constructor applies the ammo stack's
+    /// `CAN_BREAK` component as the arrow's break predicate
+    /// (`Projectile.applyImplicitComponent`); a stack without one, or
+    /// with a value the predicate codec cannot read, leaves none. The
+    /// drawn (intangible-marked) copy keeps the component, as vanilla
+    /// applies components before removing `INTANGIBLE_PROJECTILE`.
+    #[test]
+    fn an_arrow_spawned_from_a_stack_takes_its_can_break_component() {
+        use horizon_core::nbt::Tag;
+        let ammo_with = |predicate: Tag| {
+            let mut stack = crate::items::ItemStack::new("minecraft:arrow", 1);
+            stack
+                .data_mut()
+                .set_other("minecraft:can_break", Some(predicate));
+            stack
+        };
+        let arrow = |stack: &crate::items::ItemStack| {
+            let mut p = Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::ZERO,
+                None,
+            );
+            p.apply_can_break_from_stack(stack);
+            p.can_break.clone()
+        };
+        let single = Tag::compound([("blocks", Tag::String("minecraft:chorus_flower".into()))]);
+        assert_eq!(arrow(&ammo_with(single.clone())), Some(single.clone()));
+        assert_eq!(
+            arrow(&crate::arrows::drawn_ammo(&ammo_with(single.clone()), true)),
+            Some(single)
+        );
+        let list = Tag::List(vec![Tag::compound([(
+            "blocks",
+            Tag::String("minecraft:stone".into()),
+        )])]);
+        assert_eq!(arrow(&ammo_with(list.clone())), Some(list));
+        assert_eq!(
+            arrow(&crate::items::ItemStack::new("minecraft:arrow", 1)),
+            None
+        );
+        assert_eq!(arrow(&ammo_with(Tag::Int(3))), None);
+        assert_eq!(arrow(&ammo_with(Tag::List(vec![]))), None);
     }
 
     struct Empty(Vec<(Who, Aabb)>);
@@ -3190,6 +3315,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Projectile.checkLeftOwner after the move (AbstractHurtingProjectile.tick's super.tick):
+    /// a charge thrown from inside its owner's box at a fast gliding pace (its own shot plus the
+    /// known movement it inherits) leaves the owner in one tick once the box it ends at, widened
+    /// along its motion and inflated by one block, no longer meets the owner's; a slow one still
+    /// has the owner in range. The owner is not hit on the first tick either way.
+    #[test]
+    fn a_wind_charge_leaves_its_owner_once_its_widened_box_clears_the_owner() {
+        let owner = Aabb::new(Vec3::new(-0.3, 100.0, -0.3), Vec3::new(0.3, 100.6, 0.3));
+        for (velocity_y, left) in [(-3.0, true), (-0.5, false)] {
+            let mut charge = Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::new(0.0, 100.4, 0.0),
+                Some(Who::Player),
+            );
+            charge.velocity = Vec3::new(0.0, velocity_y, 0.0);
+            let (keep, hit) = charge.tick(&Wall(vec![(Who::Player, owner)]));
+            assert!(keep, "the charge flies on");
+            assert_eq!(hit, Hit::None, "the owner is not hit on its first tick");
+            assert_eq!(charge.left_owner, left, "velocity {velocity_y}");
+        }
     }
 
     /// A wall of blocks across x = 1.

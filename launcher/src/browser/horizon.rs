@@ -440,8 +440,7 @@ pub fn trust_and_capabilities(
         lines.push(
             tr("Native code: it is built into the game and runs with full access to your computer. Its source was reviewed before it was listed").to_string(),
         );
-        if let Some(v) = p.versions.iter().find(|v| v.game == GAME) {
-            let pin = v.api.split('/').nth(1).unwrap_or_default();
+        if let Some(pin) = installable(&index, p).and_then(native_pin) {
             lines.push(
                 instance
                     .and_then(|i| crate::native_fit::line(i, pin))
@@ -514,8 +513,12 @@ fn blocked(index: &Index, p: &index::Project) -> Option<Blocked> {
     if for_game.is_empty() || installable(index, p).is_some() {
         return None;
     }
-    if for_game.iter().all(|v| needs_other_shader_api(p, v)) {
-        return Some(Blocked::OtherShaderApi(for_game[0].api.clone()));
+    if p.kind == index::Kind::Shader {
+        // Relax only the API check for browsing, keeping revocations and capability checks.
+        let apis: Vec<_> = for_game.iter().map(|v| v.api.as_str()).collect();
+        if let Some(v) = index.installable_for(p, GAME, &apis) {
+            return Some(Blocked::OtherShaderApi(v.api.clone()));
+        }
     }
     let revoked = for_game
         .iter()
@@ -528,11 +531,39 @@ fn blocked(index: &Index, p: &index::Project) -> Option<Blocked> {
     })
 }
 
+fn native_pin(v: &index::Version) -> Option<&str> {
+    let (pin, _) = v.api.strip_prefix("native-1/")?.split_once('/')?;
+    (!pin.is_empty()).then_some(pin)
+}
+
+fn built_for(index: &Index, p: &index::Project, blocked: Option<&Blocked>) -> Option<String> {
+    let v = installable(index, p).or_else(|| p.versions.iter().find(|v| v.game == GAME))?;
+    match p.kind {
+        index::Kind::NativeMod => {
+            let pin = native_pin(v)?;
+            let build = crate::native_mods::sdk_cache::name_of(pin)
+                .unwrap_or_else(|| pin.chars().take(7).collect());
+            Some(trf("Built for {build}", &[("build", &build)]))
+        }
+        index::Kind::Mod => Some(trf("Mod API {api}", &[("api", &v.api)])),
+        index::Kind::Shader => {
+            let api = match blocked {
+                Some(Blocked::OtherShaderApi(api)) => api,
+                _ => &v.api,
+            };
+            Some(trf("Shader API {api}", &[("api", api)]))
+        }
+        _ => None,
+    }
+}
+
 fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
     let mut game_versions: Vec<String> = p.versions.iter().map(|v| v.game.clone()).collect();
     game_versions.dedup();
     // Versions for this game, none of which this Horizon may install: say why, once, here.
-    let blocked = blocked(index, p).map(|why| match why {
+    let why = blocked(index, p);
+    let built_for = built_for(index, p, why.as_ref());
+    let blocked = why.map(|why| match why {
         Blocked::TakenDown(reason) => {
             trf("Taken down: {reason}", &[("reason", &reason)]).to_string()
         }
@@ -555,6 +586,7 @@ fn project_of(index: &Index, p: &index::Project) -> Option<Project> {
         kind: kind_of(&p.kind)?,
         game_versions,
         loaders: vec![LOADER.into()],
+        built_for,
         blocked,
     })
 }
@@ -689,18 +721,38 @@ fn search(index: &Index, query: &Query) -> Vec<Project> {
         }),
         _ => found.sort_by_key(|p| std::cmp::Reverse(p.downloads)),
     }
-    // What can't be installed here is left out (the note above the list counts it), or with
-    // `everything` goes after what can, each in the order asked for.
-    let mut found: Vec<Project> = found
+    // Filter before paging. Compare the version Install would pick, not an older pin
+    // the user would never receive. An unknown local revision cannot rule a mod out.
+    let plays = query
+        .plays
+        .as_ref()
+        .filter(|_| query.filters.works_on && !query.everything);
+    let mut found: Vec<_> = found
         .into_iter()
-        .filter_map(|p| project_of(index, p))
-        .filter(|p| query.everything || p.blocked.is_none())
+        .filter(|p| match (p.kind == index::Kind::NativeMod, plays) {
+            (true, Some(plays)) => installable(index, p)
+                .and_then(native_pin)
+                .is_none_or(|pin| {
+                    crate::native_fit::fit(pin, plays) == crate::native_fit::Fit::Fits
+                }),
+            _ => true,
+        })
+        .filter_map(|p| {
+            let unavailable = match blocked(index, p) {
+                None => false,
+                Some(_) if query.everything => true,
+                Some(Blocked::OtherShaderApi(_)) if !query.filters.works_on => true,
+                _ => return None,
+            };
+            Some((p, unavailable))
+        })
         .collect();
-    found.sort_by_key(|p| p.blocked.is_some());
+    found.sort_by_key(|(_, blocked)| *blocked);
     found
         .into_iter()
         .skip(query.offset)
         .take(query.limit)
+        .filter_map(|(p, _)| project_of(index, p))
         .collect()
 }
 
@@ -1190,6 +1242,57 @@ fn install_version_guarded(
     guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
 ) -> Result<installed::Entry, String> {
+    install_version_with_jars((index, files), p, v, home, guard, progress, |home, reqs| {
+        crate::jars::prepare(home, reqs, crate::jars::Permission::Allow)
+    })
+}
+
+fn ensure_mod_jars(
+    home: &Path,
+    name: &str,
+    package_path: &Path,
+    prepare_jars: &mut impl FnMut(
+        &Path,
+        &[horizon_platform::mod_package::manifest::JarRequirement],
+    ) -> Result<(), crate::jars::PrepareError>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<(), String> {
+    let package = horizon_platform::mod_package::Package::read_with(
+        package_path,
+        horizon_platform::mod_package::manifest::Rules::Built,
+    )?;
+    if package.manifest.jar.is_empty() {
+        return Ok(());
+    }
+    let requirements = horizon_platform::mod_package::manifest::collect_jar_requirements([(
+        package.manifest.id.as_str(),
+        package.manifest.jar.as_slice(),
+    )])
+    .map_err(|error| crate::jars::LaunchError::Conflict(error).to_string())?;
+    progress(
+        &trf("Fetching original jars for {name}…", &[("name", name)]),
+        0.0,
+    );
+    prepare_jars(home, &requirements).map_err(|error| {
+        trf(
+            "Could not fetch original jars for {name}: {error}",
+            &[("name", name), ("error", &error.to_string())],
+        )
+    })
+}
+
+fn install_version_with_jars(
+    (index, files): (&Index, &Files),
+    p: &index::Project,
+    v: &index::Version,
+    home: &Path,
+    guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
+    progress: &dyn Fn(&str, f32),
+    mut prepare_jars: impl FnMut(
+        &Path,
+        &[horizon_platform::mod_package::manifest::JarRequirement],
+    ) -> Result<(), crate::jars::PrepareError>,
+) -> Result<installed::Entry, String> {
     let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
     let project =
         project_of(index, p).ok_or_else(|| format!("{} can't be installed here.", p.name))?;
@@ -1237,7 +1340,12 @@ fn install_version_guarded(
     }
     if stale.is_none() && old.as_ref().is_some_and(|o| o.version == v.version) {
         let old = old.expect("checked");
-        if let (Kind::Mod, Some(on)) = (project.kind, guard(&home.join(&old.file))?) {
+        let installed_path = home.join(&old.file);
+        let enabled = guard(&installed_path)?;
+        if project.kind == Kind::Mod {
+            ensure_mod_jars(home, &p.name, &installed_path, &mut prepare_jars, progress)?;
+        }
+        if let (Kind::Mod, Some(on)) = (project.kind, enabled) {
             java::set_enabled(home, &p.id, on)?;
         }
         return Ok(old);
@@ -1287,6 +1395,14 @@ fn install_version_guarded(
     } else {
         None
     };
+    if project.kind == Kind::Mod {
+        ensure_mod_jars(home, &p.name, &path, &mut prepare_jars, progress)?;
+    }
+    let old_jars = old
+        .as_ref()
+        .filter(|o| o.kind == Kind::Mod && stale.is_none())
+        .map(|o| crate::jars::listed_in_package(&home.join(&o.file)))
+        .unwrap_or_default();
     if let (Some(Stale::Retired), Some(old)) = (stale, &old) {
         check_retired(home, old, list.entries.iter().filter(|e| !ours(e)))?;
     }
@@ -1324,6 +1440,7 @@ fn install_version_guarded(
             let _ = fs::remove_file(backup);
         }
     })?;
+    crate::jars::prune_unused(home, &old_jars);
     if let Some(backup) = displaced {
         eprintln!(
             "{}: kept your previous {} as {}",
@@ -1425,6 +1542,8 @@ fn before_play_with(home: &Path, sync: impl FnOnce(&Path) -> Option<String>) {
 }
 
 pub mod auto;
+#[cfg(test)]
+mod jar_tests;
 pub(super) mod list;
 pub mod pack;
 #[cfg(test)]

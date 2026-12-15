@@ -21,6 +21,8 @@ pub struct PrimedTnt {
     pub position: Vec3,
     pub previous: Vec3,
     pub velocity: Vec3,
+    /// Ticks lived, independent of the initial or synchronized fuse.
+    pub ticks: u32,
     pub fuse: i32,
     pub on_ground: bool,
     /// `Entity.fallDistance` (`fall_distance` in its save).
@@ -141,7 +143,7 @@ impl PrimedTnt {
         // Entity.checkInsideBlocks: a column pushes it from every block the
         // move went through, not only those its box ends in.
         let mut tops = Vec::new();
-        let stuck = horizon_client::falling_block::apply_effects_from_blocks(
+        let effects = horizon_client::falling_block::apply_effects_from_blocks(
             from,
             self.position,
             original,
@@ -150,7 +152,12 @@ impl PrimedTnt {
             &mut tops,
             |p| {
                 use horizon_client::falling_block::Inside;
-                match &*facts.get(world.block(p.x, p.y, p.z)).name {
+                let state = world.block(p.x, p.y, p.z);
+                // Plain air is none of them: the name and the column are not looked up.
+                if state == world.air {
+                    return Inside::Nothing;
+                }
+                match &*facts.get(state).name {
                     "minecraft:powder_snow" => Inside::PowderSnow,
                     "minecraft:cobweb" => Inside::Cobweb,
                     _ => horizon_client::motion::bubble_column_at(
@@ -164,7 +171,7 @@ impl PrimedTnt {
                 }
             },
         );
-        if let Some(multiplier) = stuck {
+        if let Some(multiplier) = effects.stuck {
             self.stuck = multiplier;
         }
         tops
@@ -209,6 +216,7 @@ impl PrimedTnt {
         blocks: Option<&horizon_world::movement_properties::BoundMovementProperties>,
         entities: &[Aabb],
     ) -> Result<(Vec<BlockPos>, Option<f64>)> {
+        self.ticks += 1;
         self.previous = self.position;
         self.velocity.y -= self.get_gravity();
         let wanted = self.velocity;

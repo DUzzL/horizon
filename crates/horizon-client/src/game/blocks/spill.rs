@@ -4,7 +4,7 @@
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
 use super::api_values::TryIntoApi;
-use super::{Game, GameLevel, Screen, storage::is_shulker_box};
+use super::{Game, GameLevel, storage::is_shulker_box};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
@@ -52,7 +52,7 @@ impl Pending {
         block: &str,
     ) {
         let key = (pos[0], pos[1], pos[2]);
-        let name = world.block_names.get(&key).cloned();
+        let name = world.block_name(key).cloned();
         self.record(pos, entity, block, name, world.block_lock(key));
         if is_shulker_box(block) {
             let id = world.block_stack_id(key);
@@ -771,7 +771,7 @@ impl GameLevel<'_> {
         let at = [pos.x, pos.y, pos.z];
         let mut copied = Pending::default();
         if let Some(block_entity) = self.world.block_entities.get(&key) {
-            let name = self.world.block_names.get(&key).cloned();
+            let name = self.world.block_name(key).cloned();
             copied.record(
                 at,
                 block_entity,
@@ -956,7 +956,9 @@ impl GameLevel<'_> {
             self.positions.gateways.remove(&[pos.x, pos.y, pos.z]);
         }
         if self.remove_saved_entity(pos, old, side_effects) {
-            self.positions.hoppers.remove(&key);
+            self.positions
+                .hoppers
+                .remove(&self.world.block_entities.stored(key));
             return 0;
         }
         // Sculk blocks and creaking hearts notice their removal on their own tick.
@@ -984,8 +986,10 @@ impl GameLevel<'_> {
                 .put(lease, BlockEntity::Mod(entity));
         }
         let entity = self.world.block_entities.remove(&key);
-        self.positions.hoppers.remove(&key);
-        self.world.block_names.remove(&key);
+        self.positions
+            .hoppers
+            .remove(&self.world.block_entities.stored(key));
+        self.world.set_block_name(key, None);
         let id = self.world.take_block_entity_source_stack_id(key);
         if id.is_tracked() {
             let item = self.facts.get(old).item.clone();
@@ -1492,11 +1496,7 @@ impl Game<'_> {
             if matches!(entity, BlockEntity::Jukebox(_)) {
                 self.jukebox_removed(pos);
             }
-            if self.container == Some(key) {
-                self.container_opener_event(key, false);
-                self.container = None;
-                self.set_screen(Screen::Playing);
-            }
+            self.container_block_removed(key, entity);
         }
     }
 }
@@ -2061,7 +2061,7 @@ mod crafter_drop_name_tests {
                     "minecraft:stone"
                 );
                 assert_eq!(
-                    game.world.block_names.get(&key),
+                    game.world.block_name(key),
                     name.map(|n| Tag::String(n.into())).as_ref()
                 );
                 let entity = game

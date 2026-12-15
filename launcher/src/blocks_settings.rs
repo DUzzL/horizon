@@ -35,12 +35,12 @@ impl Launcher {
                 cx.notify();
             }),
         );
-        let horizon = match (&self.updates.horizon, &self.update_error) {
-            (Some(r), _) => trf("{version} available", &[("version", update_name(r))]),
-            (None, Some(e)) => e.clone(),
-            (None, None) if self.checked.is_some() => tr("Up to date").to_string(),
-            _ => tr("Checking…").to_string(),
-        };
+        let horizon = horizon_row_status(
+            self.updates.horizon.as_ref().map(update_name),
+            self.update_error.as_deref(),
+            self.checked.is_some(),
+            self.checking_updates,
+        );
         let horizon_action = self
             .updates
             .horizon
@@ -90,23 +90,15 @@ impl Launcher {
                 backend::VERSION,
                 trf("the update failed: {error}", &[("error", e)])
             ),
-            SelfUpdate::Idle => match &self.updates.launcher {
-                Some(r) => format!(
-                    "{}  ·  {}",
-                    backend::VERSION,
-                    trf(
-                        "{version} available",
-                        &[(
-                            "version",
-                            backend::launcher_version(&r.tag).unwrap_or_default()
-                        )]
-                    )
-                ),
-                None if self.checked.is_some() && self.update_error.is_none() => {
-                    format!("{}  ·  {}", backend::VERSION, tr("up to date"))
-                }
-                None => backend::VERSION.to_string(),
-            },
+            SelfUpdate::Idle => launcher_idle_status(
+                self.updates
+                    .launcher
+                    .as_ref()
+                    .map(|r| backend::launcher_version(&r.tag).unwrap_or_default()),
+                self.checked.is_some(),
+                self.checking_updates,
+                self.update_error.is_some(),
+            ),
         };
         let launcher_action = match &self.self_update {
             SelfUpdate::Ready(_) => Some(
@@ -155,7 +147,11 @@ impl Launcher {
                 // The glass look's Updates tile has the mockup's filled button.
                 button(
                     "check",
-                    "Check now",
+                    if self.checking_updates {
+                        "Checking…"
+                    } else {
+                        "Check now"
+                    },
                     if t.glass {
                         Kind::Secondary
                     } else {
@@ -293,6 +289,38 @@ impl Launcher {
             .children(self.agents_section(cx))
     }
 
+    pub(crate) fn native_mod_named(
+        &self,
+        mod_id: &str,
+        manifest_name: Option<&str>,
+    ) -> native_consent::NamedMod {
+        if let Some(row) = self
+            .instance_mods
+            .list
+            .iter()
+            .find(|r| r.native_id() == Some(mod_id))
+        {
+            // Only a row the browser tracks (`entry`) may show the registry title as-is: a
+            // hand-dropped `.hmod` reusing a registry id has no entry, so its manifest name
+            // stays untracked (`Name (id)`) and cannot pass as the registry mod.
+            if let Some(entry) = &row.entry {
+                if !entry.title.trim().is_empty() {
+                    return native_consent::NamedMod::new(mod_id, &entry.title);
+                }
+            }
+            let name = row
+                .native
+                .as_ref()
+                .map(|n| n.display_name())
+                .unwrap_or(row.name.as_str());
+            return native_consent::NamedMod::untracked(mod_id, name);
+        }
+        if let Some(name) = manifest_name.map(str::trim).filter(|n| !n.is_empty()) {
+            return native_consent::NamedMod::untracked(mod_id, name);
+        }
+        native_consent::NamedMod::untracked(mod_id, mod_id)
+    }
+
     pub(crate) fn request_native_build_consent(&mut self) {
         self.native_consent_build = None;
         let home = self.mods.home();
@@ -314,14 +342,13 @@ impl Launcher {
         // Name the mods never consented to as they now stand; a build refused for having
         // no permission at all has every enabled mod in that set. None left (a stale call)
         // names them all, as before.
-        let mut ids = native_status::unconsented_enabled(&self.settings, &home);
-        if ids.is_empty() {
-            ids = native_status::enabled(&home)
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect();
-        }
-        self.pending_consent = Some(PendingConsent::Build(ids, home));
+        let unconsented = native_status::unconsented_enabled(&self.settings, &home);
+        let mods = native_status::enabled_names(&home)
+            .into_iter()
+            .filter(|(id, _)| unconsented.is_empty() || unconsented.contains(id))
+            .map(|(id, manifest_name)| self.native_mod_named(&id, Some(&manifest_name)))
+            .collect();
+        self.pending_consent = Some(PendingConsent::Build(mods, home));
     }
 
     /// Cancel and Escape share the transition; neither can execute a pending action.
@@ -347,7 +374,22 @@ impl Launcher {
         let name = self
             .pending_consent
             .as_ref()
-            .map(PendingConsent::name)
+            .map(|pending| match pending {
+                // The Installed variant carries only (source, id), so its title cannot come
+                // from `InstallRequest::display_name` (every other variant carries its
+                // Project); it is looked up in the registry entries this sheet can see.
+                PendingConsent::Install(crate::mods_page::InstallRequest::Installed(
+                    source,
+                    id,
+                )) => self
+                    .mods
+                    .installed
+                    .iter()
+                    .find(|e| e.source == *source && e.project == *id && !e.title.trim().is_empty())
+                    .map(|e| e.title.trim().to_owned())
+                    .unwrap_or_else(|| pending.name()),
+                _ => pending.name(),
+            })
             .filter(|name| !name.is_empty());
         let build = matches!(self.pending_consent, Some(PendingConsent::Build(..)));
         let bytes = horizon_launcher::rust_toolchain::host().map(|host| host.download_bytes());
@@ -358,7 +400,7 @@ impl Launcher {
             .child(plate(&t).w(px(520.)).p(px(28.)).bg(t.surface).rounded(px(16.)).border_1().border_color(t.rule).shadow_lg().flex().flex_col().gap(px(18.))
                 .child(div().size(px(48.)).rounded(px(12.)).bg(t.warn.opacity(0.12)).flex().items_center().justify_center().child(crate::glass_ui::icon("information-circle", 26., t.warn)))
                 .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child(tr("Allow native mods?")))
-                .children(name.map(|name| div().font_weight(FontWeight::BOLD).child(name)))
+                .children(name.map(|name| div().w_full().font_weight(FontWeight::BOLD).child(name)))
                 .child(tr("These mods are programs that run inside your game. Like any program you install, they can read and change your files. Allow them only if you trust who made them."))
                 .children(horizon_launcher::rust_toolchain::installed().is_none().then(|| trf("Horizon will first download a compiler ({size}) to build them.", &[("size", &size)])))
                 .children(bytes.is_some().then(|| {
@@ -390,8 +432,8 @@ impl Launcher {
                                 PendingConsent::Toggle(entry) => this.mods_switch(&entry),
                                 PendingConsent::Install(request) => this.mods_install(request),
                                 PendingConsent::Github(found, only) => this.github_install(found, only),
-                                PendingConsent::Local(id) => {
-                                    this.mods.message = horizon_launcher::browser::java::set_enabled(&this.mods.home(), &id, true).err().map(Err);
+                                PendingConsent::Local(m) => {
+                                    this.mods.message = horizon_launcher::browser::java::set_enabled(&this.mods.home(), &m.id, true).err().map(Err);
                                     this.instance_mods_changed();
                                 }
                             } }
@@ -918,5 +960,83 @@ impl Launcher {
             None => tr("Another account").to_owned(),
         };
         (title, detail, action)
+    }
+}
+
+/// The Horizon row's status: an available update wins, then an in-flight
+/// check, then the last error, then the last check's outcome.
+fn horizon_row_status(
+    available: Option<&str>,
+    error: Option<&str>,
+    checked: bool,
+    checking: bool,
+) -> String {
+    match available {
+        Some(version) => trf("{version} available", &[("version", version)]),
+        None if checking => tr("Checking…").to_string(),
+        None => match error {
+            Some(e) => e.to_string(),
+            None if checked => tr("Up to date").to_string(),
+            None => tr("Checking…").to_string(),
+        },
+    }
+}
+
+/// The launcher row's status while no self-update is running: an available
+/// update wins, then an in-flight check, then the last check's outcome.
+fn launcher_idle_status(
+    available_version: Option<&str>,
+    checked: bool,
+    checking: bool,
+    has_error: bool,
+) -> String {
+    match available_version {
+        Some(version) => format!(
+            "{}  ·  {}",
+            backend::VERSION,
+            trf("{version} available", &[("version", version)])
+        ),
+        None if checking => format!("{}  ·  {}", backend::VERSION, tr("Checking…")),
+        None if checked && !has_error => {
+            format!("{}  ·  {}", backend::VERSION, tr("up to date"))
+        }
+        None => backend::VERSION.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{horizon_row_status, launcher_idle_status};
+    use crate::backend;
+
+    #[test]
+    fn an_in_flight_check_says_checking_not_the_last_outcome() {
+        // #24102's shape: a check already completed once (checked), a new
+        // one is running, and no update was found yet. The tiles must say
+        // so instead of repeating the previous "up to date".
+        assert_eq!(horizon_row_status(None, None, true, true), "Checking…");
+        assert_eq!(
+            launcher_idle_status(None, true, true, false),
+            format!("{}  ·  Checking…", backend::VERSION)
+        );
+        // A stale error does not mask the in-flight check either.
+        assert_eq!(
+            horizon_row_status(None, Some("boom"), true, true),
+            "Checking…"
+        );
+    }
+
+    #[test]
+    fn a_finished_check_says_its_outcome() {
+        assert_eq!(horizon_row_status(None, None, true, false), "Up to date");
+        assert_eq!(horizon_row_status(None, Some("boom"), false, false), "boom");
+        assert_eq!(
+            launcher_idle_status(Some("v0.2.110"), true, false, false),
+            format!("{}  ·  v0.2.110 available", backend::VERSION)
+        );
+        assert_eq!(
+            launcher_idle_status(None, true, false, true),
+            backend::VERSION.to_string()
+        );
     }
 }

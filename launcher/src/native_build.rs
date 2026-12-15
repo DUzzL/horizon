@@ -48,7 +48,12 @@ impl Launcher {
         // question: Cancel goes back to it and turns just those mods off.
         let unconsented = native_status::unconsented_enabled(&self.settings, &instance.home);
         if !unconsented.is_empty() {
-            self.pending_consent = Some(PendingConsent::Build(unconsented, instance.home.clone()));
+            let mods = native_status::enabled_names(&instance.home)
+                .into_iter()
+                .filter(|(id, _)| unconsented.contains(id))
+                .map(|(id, manifest_name)| self.native_mod_named(&id, Some(&manifest_name)))
+                .collect();
+            self.pending_consent = Some(PendingConsent::Build(mods, instance.home.clone()));
             self.native_consent_build = Some((base, back_up));
             return;
         }
@@ -69,7 +74,7 @@ impl Launcher {
             self.native_error = Some(error);
             return;
         };
-        if let Err(e) = native_mods_to_build(&instance.home) {
+        if let Err(e) = native_mods::installed_mods(&instance.home).and_then(native_mods_to_build) {
             self.native_log_preflight(&e);
             self.native_error = Some(e);
             return;
@@ -192,7 +197,10 @@ impl Launcher {
                 |deliver| {
                     native_mods::build_then(
                         &base,
-                        || native_mods_to_build(&instance.home),
+                        || {
+                            native_mods::stage_for_build(&instance.home)
+                                .and_then(native_mods_to_build)
+                        },
                         true,
                         &instance,
                         None,
@@ -245,9 +253,8 @@ impl Launcher {
     }
 }
 
-/// The native mods folder of the instance at `home`, refused when its mods can't be read.
-fn native_mods_to_build(home: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let folder = native_mods::installed_mods(home)?;
+/// Refuse the staged folder when its mods can't be read.
+fn native_mods_to_build(folder: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
     native_mods::bundles(&folder)?;
     Ok(folder)
 }

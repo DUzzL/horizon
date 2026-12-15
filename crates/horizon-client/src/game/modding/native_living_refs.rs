@@ -700,8 +700,8 @@ impl Game<'_> {
     }
 
     /// `LivingEntity.getKillCredit`: the remembered player takes precedence,
-    /// even if the player cannot be resolved; otherwise the last hurting mob.
-    /// Unlike vanilla, a mob that changed dimension cannot be resolved.
+    /// even if the player cannot be resolved; otherwise the last hurting mob,
+    /// following it across loaded dimensions.
     pub(super) fn living_kill_credit(&self, living: LivingRef) -> Option<EntityRef> {
         let credit = match self.native_living_target(living)? {
             Target::Player => self.combat.player_credit(self.world.game_time),
@@ -715,7 +715,7 @@ impl Game<'_> {
         if let Some(credit) = credit {
             let conn = self.resolve_player_credit(credit)?;
             let id = self.player_entity_id_by_connection(conn)?;
-            return self.entity(u32::try_from(id).ok()?);
+            return self.entity(super::wire_entity_id_to_u32(id));
         }
         self.living_last_attacker(living)
     }
@@ -723,56 +723,23 @@ impl Game<'_> {
     /// `LivingEntity.getLastHurtByMob`: the entity that last hurt this one,
     /// within a hundred ticks of the hurt (the window of
     /// `CombatTracker.getKiller`'s credit and a mob's hurt-by memory, as
-    /// `armadillo.rs` reads it). None for a stale handle, a window that has
-    /// passed, an attacker that is gone, an armor stand, the dragon or a
-    /// client.
+    /// `armadillo.rs` reads it), following a mob attacker across loaded
+    /// dimensions. None for a stale handle, a window that has passed, an
+    /// attacker that is gone, an armor stand, the dragon or a client.
     pub(super) fn living_last_attacker(&self, living: LivingRef) -> Option<EntityRef> {
         match self.native_living_target(living)? {
-            Target::Player => self
-                .combat
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Guest(conn) => self
-                .guest_combat
-                .get(&conn)?
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Mob(id) => {
-                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                let who =
-                    m.ai.last_hurt_by
-                        .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100)?;
-                let attacker = match who {
-                    Who::Mob(id) => Some(id),
-                    // A player's hurt carries no id in `Who`: the hit's
-                    // record names the player (`last_hurt_by_player`), the
-                    // hub the guest's entity. The acting guest is resolved
-                    // without the hub, which their turn takes out; the
-                    // host's own record is displaced for that turn — the
-                    // guest's body stands in as `player`, so the host's id
-                    // is out of reach (the same None the other players'
-                    // handles read while the hub is out).
-                    Who::Player => {
-                        let conn =
-                            self.resolve_player_credit(*self.last_hurt_by_player.get(&id)?)?;
-                        match conn {
-                            None if self.lan_acting.is_some() => None,
-                            None => Some(self.player.as_ref()?.entity_id as u32),
-                            Some(conn) if self.lan_acting == Some(conn) => {
-                                Some(self.lan_acting_entity?)
-                            }
-                            Some(conn) => Some(
-                                self.lan
-                                    .iter()
-                                    .flat_map(|h| h.hub.guests.iter())
-                                    .find(|g| g.conn == conn)?
-                                    .entity_id as u32,
-                            ),
-                        }
-                    }
-                }?;
-                self.entity(attacker)
+            Target::Player => {
+                let (id, uuid) = self.combat.kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
             }
+            Target::Guest(conn) => {
+                let (id, uuid) = self
+                    .guest_combat
+                    .get(&conn)?
+                    .kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
+            }
+            Target::Mob(id) => self.mob_last_attacker_entity(id),
             _ => None,
         }
     }
@@ -1915,6 +1882,32 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn kill_credit_resolves_high_bit_player_id() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let high_bit_id: u32 = 0x8000_0007;
+            let wire_id = super::super::entity_id_to_wire(high_bit_id);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.entity_id = wire_id);
+
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs.push(Mob::new(100, pig, Vec3::ZERO, 0.0));
+            game.as_guest(12, |game| game.remember_mob_player_credit(100))
+                .unwrap();
+
+            let living = game.living(game.entity(100).unwrap()).unwrap();
+            assert_eq!(living.kill_credit(game).map(|e| e.id()), Some(high_bit_id));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_mobs_last_attacker_names_a_mob_the_host_and_none_when_displaced() {
         use horizon_client::mobs::Mob;
         use horizon_client::motion::PlayerMotion;
@@ -1949,6 +1942,7 @@ mod tests {
             game.lan_acting_uuid = Some(456);
             assert_eq!(pig_living.last_attacker(game), None);
         });
+        super::assert_kill_credit_and_last_attacker_follow_mob_attacker_across_dimensions();
     }
 
     #[test]
@@ -3347,3 +3341,5 @@ mod sitting_pose_tests {
         });
     }
 }
+
+include!("native_living_refs/kill_credit_dimensions.rs");

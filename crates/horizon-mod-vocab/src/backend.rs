@@ -43,6 +43,31 @@ impl NoBackend for ActionRefused {
     }
 }
 
+/// Why a mod-initiated `PlayerRef::attack` or `MobRef::do_hurt_target` did nothing at all:
+/// it was refused before any of the attack ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum AttackRefused {
+    /// The attacker or target handle is stale, the entity is gone, or called on a client.
+    Stale,
+    /// The attacker or target is in another level than the one currently in place.
+    OtherLevel,
+    /// Another player's turn, an open transaction, another `attack`, `do_hurt_target` or fake
+    /// `perform_action` is running, or the mob is held out for its own tick.
+    Busy,
+    /// A player attacking itself or an entity with no player-attack path, or a mob attacking
+    /// itself or a target that is neither a player nor a mob.
+    Unsupported,
+}
+
+impl NoBackend for AttackRefused {
+    /// No game: as for a stale handle.
+    fn no_backend() -> Self {
+        Self::Stale
+    }
+}
+
 /// What a fake player's action did once it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -263,6 +288,9 @@ macro_rules! host_attachment_store {
             fn queue_sync(&mut self, holder: Holder, namespace: &str, name: &str) -> AttachmentResult<()> {
                 self.attachments().queue_sync(holder, namespace, name)
             }
+            fn read_only(&mut self, holder: Holder) -> bool {
+                self.attachments().read_only(holder)
+            }
         }
     )+ };
 }
@@ -271,14 +299,16 @@ host_attachment_store!(
     ServerHost,
     ClientHost,
     LevelRandomHost,
-    LevelWriteHost
+    LevelWriteHost,
+    HitHost
 );
 
 macro_rules! level_random_draws {
     ($($host:ident),+) => { $(
         impl dyn $host + '_ {
             /// Draw from the level's own random stream, in vanilla's order: `draw` gets the
-            /// stream and the level keeps it after. None on a non-authoritative level.
+            /// stream and the level keeps it after. Client hooks draw from the client's
+            /// level, independently of the server. None if no stream is available.
             pub fn with_random<T>(&mut self, draw: impl FnOnce(&mut LegacyRandom) -> T) -> Option<T> {
                 let mut random = self.random()?;
                 let drawn = draw(&mut random);
@@ -288,4 +318,4 @@ macro_rules! level_random_draws {
         }
     )+ };
 }
-level_random_draws!(LevelRandomHost, LevelWriteHost);
+level_random_draws!(LevelRandomHost, LevelWriteHost, HitHost);

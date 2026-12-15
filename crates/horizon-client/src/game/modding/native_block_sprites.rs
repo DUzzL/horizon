@@ -3,7 +3,7 @@
 use super::Game;
 use horizon_client::block_sprites::{BlockSprites, Lookup, SpriteRef};
 use horizon_world::registry::BlockStateId;
-use mod_api::{AtlasRegion, EntityRef, Identifier, PlayerSkin};
+use mod_api::{AtlasRegion, EntityRef, Identifier, ItemKey, ItemSprite, ItemSprites, PlayerSkin};
 
 /// The most pixel bytes one `sprite_pixels` call returns: the default texture budget
 /// (`sprites::DEFAULT_TEXTURE_BUDGET`), so with it every layer of the arrays fits in one call.
@@ -27,6 +27,28 @@ impl Game<'_> {
             .map(|state| {
                 self.pack.context.assets.registry.state(*state)?;
                 Some(lookup.state(*state))
+            })
+            .collect()
+    }
+    /// For a client mod: what each item's default GUI model draws (resource packs included),
+    /// resolved for a default stack with no components at seed 0.
+    pub(super) fn item_sprites(&self, items: &[ItemKey]) -> Vec<Option<ItemSprites>> {
+        use horizon_assets::item_model::{DisplayContext, NoEnv, StackView};
+        items
+            .iter()
+            .map(|key| {
+                let id = mod_api::__private::item_key_id(*key)?;
+                self.items().get(id)?;
+                let stack = StackView::new(id, 1);
+                let state = self.pack.item_renderer.resolve(
+                    &stack,
+                    DisplayContext::Gui,
+                    None,
+                    None,
+                    0,
+                    &NoEnv,
+                );
+                Some(item_sprites_from_state(&state))
             })
             .collect()
     }
@@ -114,15 +136,10 @@ impl Game<'_> {
         self.pack.context.render.generation
     }
     /// For a client mod: where GUI sprite `sprite` lies in the GUI atlas and its size, none for one the atlas lacks
-    /// (a server's metrics-only atlas lacks them all). The atlas names vanilla's sprites by path alone
-    /// (`gui/sprites/container/slot`) and a mod's with its namespace (`mymod:gui/panel`).
+    /// (a server's metrics-only atlas lacks them all). Looked up by GUI sprite id (`container/slot`,
+    /// `minecraft:container/slot`, or a mod's `mymod:panel`), as well as dynamic textures and registered atlas sprites.
     pub(super) fn gui_sprite(&self, sprite: &Identifier) -> Option<AtlasRegion> {
-        let r = if sprite.namespace() == "minecraft" {
-            self.gui.atlas.sprites.get(sprite.path())
-        } else {
-            self.gui.atlas.sprites.get(&sprite.to_string())
-        }?;
-        Some(AtlasRegion::new([r.u0, r.v0, r.u1, r.v1], [r.w, r.h]))
+        gui_sprite_region(&self.gui.atlas, sprite)
     }
     /// For a client mod: the player's or mannequin's skin and cape in the GUI atlas and its model,
     /// as this client draws it (`Mob::skin`, `slim`, `cape`, set each frame by `update_remote_skins`).
@@ -148,6 +165,15 @@ impl Game<'_> {
             .map_or(u32::MAX, |r| r.sprite_split());
         Lookup::new(&self.pack.context, split, &self.pack.layer_names)
     }
+}
+
+/// Look up a GUI sprite's [`AtlasRegion`] by GUI id in `atlas`.
+pub(super) fn gui_sprite_region(
+    atlas: &horizon_client::hud::HudAtlas,
+    sprite: &Identifier,
+) -> Option<AtlasRegion> {
+    let r = atlas.gui_lookup(&sprite.to_string())?;
+    Some(AtlasRegion::new([r.u0, r.v0, r.u1, r.v1], [r.w, r.h]))
 }
 
 #[cfg(test)]
@@ -219,6 +245,121 @@ mod texture_atlas_stitched_tests {
         Identifier::parse(text).unwrap()
     }
 
+    struct GuiIdSourceMod;
+
+    #[mod_api::__subscriptions]
+    impl Hooks for GuiIdSourceMod {
+        fn sprite_source(
+            &self,
+            _: &mod_api::RegistrationContext,
+            event: &mut mod_api::SpriteSourceEvent<'_>,
+        ) {
+            if event.source != "guiidtest:source" || *event.atlas != id("minecraft:gui") {
+                return;
+            }
+            event.output.push(mod_api::SpriteSourceOutput::Pixels {
+                sprite: id("guiidtest:badge"),
+                width: 6,
+                height: 4,
+                rgba: [12, 34, 56, 255].repeat(24),
+            });
+            event.output.push(mod_api::SpriteSourceOutput::Remove {
+                sprite: id("minecraft:container/gone"),
+            });
+        }
+    }
+
+    /// `gui_sprite` and `DrawContext::sprite` (`native_sprite`) look up sprites populated by
+    /// `minecraft:gui` sprite sources by GUI id, and refuse removed or unknown ids.
+    #[test]
+    fn gui_sprite_and_draw_context_sprite_resolve_by_gui_id() {
+        use super::gui_sprite_region;
+        use crate::game::client_reload::fixture_png;
+        use crate::game::native_hooks::draw_gui_sprite;
+        use horizon_assets::resource_source::{Resource, ResourceSource};
+        use horizon_client::hud::{HudAtlas, HudBatch};
+        use std::collections::BTreeMap;
+
+        horizon_client_render::mod_sprite_sources::register(vec!["guiidtest:source".into()]);
+        let gui_json = r#"{"sources":[
+            {"type":"directory","source":"gui/sprites","prefix":""},
+            {"type":"guiidtest:source"}
+        ]}"#;
+        let files = BTreeMap::from([
+            (
+                "assets/minecraft/atlases/gui.json".into(),
+                Resource::bytes(gui_json.as_bytes().to_vec()),
+            ),
+            (
+                "assets/minecraft/textures/gui/sprites/container/slot.png".into(),
+                Resource::bytes(fixture_png(18, 18, 128)),
+            ),
+            (
+                "assets/minecraft/textures/gui/sprites/container/gone.png".into(),
+                Resource::bytes(fixture_png(8, 8, 64)),
+            ),
+        ]);
+        let source = ResourceSource::indexed(files);
+        let mods: mod_api::Mods = vec![ModEntry::new("guiidtest", Box::new(GuiIdSourceMod))].into();
+        let atlas = with_mods(mods, || HudAtlas::build(&source).unwrap());
+
+        let badge = gui_sprite_region(&atlas, &id("guiidtest:badge"))
+            .expect("mod sprite source GUI sprite");
+        assert_eq!(badge.size, [6, 4]);
+        let slot = gui_sprite_region(&atlas, &id("container/slot"))
+            .expect("vanilla GUI sprite by unqualified id");
+        assert_eq!(slot.size, [18, 18]);
+        assert_eq!(
+            gui_sprite_region(&atlas, &id("minecraft:container/slot")),
+            Some(slot)
+        );
+        assert_eq!(gui_sprite_region(&atlas, &id("container/gone")), None);
+        assert_eq!(gui_sprite_region(&atlas, &id("guiidtest:missing")), None);
+
+        let mut batch = HudBatch::scratch([128, 128]);
+        assert!(draw_gui_sprite(
+            &atlas,
+            &mut batch,
+            "guiidtest:badge",
+            [0.0, 0.0, 6.0, 4.0],
+            [0.0, 0.0, 6.0, 4.0],
+            None
+        ));
+        assert!(draw_gui_sprite(
+            &atlas,
+            &mut batch,
+            "container/slot",
+            [0.0, 0.0, 18.0, 18.0],
+            [10.0, 0.0, 18.0, 18.0],
+            None
+        ));
+        assert!(draw_gui_sprite(
+            &atlas,
+            &mut batch,
+            "minecraft:container/slot",
+            [0.0, 0.0, 18.0, 18.0],
+            [30.0, 0.0, 18.0, 18.0],
+            None
+        ));
+        assert!(!draw_gui_sprite(
+            &atlas,
+            &mut batch,
+            "container/gone",
+            [0.0, 0.0, 8.0, 8.0],
+            [0.0, 0.0, 8.0, 8.0],
+            None
+        ));
+        assert!(!draw_gui_sprite(
+            &atlas,
+            &mut batch,
+            "guiidtest:missing",
+            [0.0, 0.0, 8.0, 8.0],
+            [0.0, 0.0, 8.0, 8.0],
+            None
+        ));
+        assert_eq!(batch.vertices.len(), 18);
+    }
+
     /// `TextureAtlasStitchedEvent`: the mod hears the blocks' atlas and then the GUI's, finds a
     /// sprite of each, and hears both again after a resource reload.
     #[test]
@@ -247,11 +388,8 @@ mod texture_atlas_stitched_tests {
                     assert!(0.0 <= v0 && v0 < v1 && v1 <= 1.0, "{:?}", slot.uv);
                 }
                 // A mod's namespace is part of the name; one the atlas lacks is none.
-                assert_eq!(
-                    game.gui_sprite(&id("mymod:gui/sprites/container/slot")),
-                    None
-                );
-                assert_eq!(game.gui_sprite(&id("gui/no_such_sprite")), None);
+                assert_eq!(game.gui_sprite(&id("mymod:container/slot")), None);
+                assert_eq!(game.gui_sprite(&id("no_such_sprite")), None);
                 // F3+T: the reload stages on a worker and applies here.
                 kept.lock().unwrap().atlases.clear();
                 game.spawn_pack_reload(super::super::packs::ReloadKind::Selection)
@@ -618,5 +756,204 @@ mod player_skin_tests {
             None
         );
         assert_eq!(skin_regions(&sprites, "skins/gone", false, None), None);
+    }
+}
+
+/// Collect the distinct `(texture, tint_index)` pairs drawn by `state`'s baked-quad layers in draw
+/// order, together with the first layer's particle sprite.
+fn item_sprites_from_state(state: &horizon_client::item_render::ItemRenderState) -> ItemSprites {
+    use horizon_client::item_render::{LayerGeometry, sprite_name};
+    let mut layers = Vec::new();
+    for layer in &state.layers {
+        let LayerGeometry::Quads(baked) = &layer.geometry else {
+            continue;
+        };
+        for quad in &baked.quads {
+            let sprite = ItemSprite::new(
+                sprite_name(&quad.material.sprite).to_owned(),
+                quad.tint_index,
+            );
+            if !layers.contains(&sprite) {
+                layers.push(sprite);
+            }
+        }
+    }
+    let particle = state
+        .layers
+        .first()
+        .map(|layer| layer.particle.clone())
+        .filter(|particle| !particle.is_empty());
+    ItemSprites::new(layers, particle)
+}
+
+#[cfg(test)]
+mod item_sprites_tests {
+    use super::*;
+    use horizon_assets::{
+        bake::ModelQuad,
+        item_bake::BakedItemModel,
+        item_model::{DisplayContext, FoilType, SpecialKind, SpecialModel},
+        model::{Direction, Material},
+    };
+    use horizon_client::item_render::{ItemRenderState, LayerGeometry, LayerRender};
+    use std::sync::Arc;
+
+    fn quad(sprite: &str, tint_index: i32) -> ModelQuad {
+        ModelQuad {
+            positions: [[0.0; 3]; 4],
+            uv: [[0.0; 2]; 4],
+            facing: Direction::North,
+            cull: None,
+            material: Material {
+                sprite: sprite.to_owned(),
+                force_translucent: false,
+            },
+            tint_index,
+            shade_direction_override: None,
+            light_emission: 0,
+            light: [0, 0],
+            color: None,
+            ambient_occlusion: None,
+            render_type: None,
+            shade: true,
+        }
+    }
+
+    fn quad_layer(quads: Vec<ModelQuad>, particle: &str) -> LayerRender {
+        let baked = BakedItemModel {
+            quads,
+            uses_block_light: false,
+            particle: Material {
+                sprite: particle.to_owned(),
+                force_translucent: false,
+            },
+            transforms: std::array::from_fn(|_| None),
+        };
+        LayerRender {
+            geometry: LayerGeometry::Quads(Arc::new(baked)),
+            tints: Vec::new(),
+            foil: FoilType::None,
+            matrix: glam::Mat4::IDENTITY,
+            particle: particle.to_owned(),
+            uses_block_light: false,
+            extents: Arc::new(Vec::new()),
+        }
+    }
+
+    fn special_layer(particle: &str) -> LayerRender {
+        LayerRender {
+            geometry: LayerGeometry::Special {
+                model: SpecialModel {
+                    kind: SpecialKind::Shield,
+                },
+                argument: serde_json::Value::Null,
+            },
+            tints: Vec::new(),
+            foil: FoilType::None,
+            matrix: glam::Mat4::IDENTITY,
+            particle: particle.to_owned(),
+            uses_block_light: false,
+            extents: Arc::new(Vec::new()),
+        }
+    }
+
+    fn state(layers: Vec<LayerRender>) -> ItemRenderState {
+        ItemRenderState {
+            display: DisplayContext::Gui,
+            layers,
+            oversized_in_gui: false,
+            animated: false,
+            cit_glint: None,
+            hdr_tier: 0,
+            hdr_light: 0,
+        }
+    }
+
+    #[test]
+    fn extracts_distinct_sprites_with_tints_and_particle_in_draw_order() {
+        let rendered = state(vec![
+            quad_layer(
+                vec![
+                    quad("minecraft:item/leather_helmet", 0),
+                    quad("minecraft:item/leather_helmet", 0),
+                    quad("minecraft:item/leather_helmet_overlay", 1),
+                ],
+                "item/leather_helmet",
+            ),
+            special_layer("block/oak_planks"),
+            quad_layer(
+                vec![
+                    quad("mymod:item/gem", -1),
+                    quad("minecraft:item/leather_helmet", 0),
+                ],
+                "mymod:item/gem",
+            ),
+        ]);
+        let got = item_sprites_from_state(&rendered);
+        assert_eq!(
+            got,
+            ItemSprites::new(
+                vec![
+                    ItemSprite::new("item/leather_helmet".to_owned(), 0),
+                    ItemSprite::new("item/leather_helmet_overlay".to_owned(), 1),
+                    ItemSprite::new("mymod:item/gem".to_owned(), -1),
+                ],
+                Some("item/leather_helmet".to_owned()),
+            )
+        );
+
+        let empty = item_sprites_from_state(&state(Vec::new()));
+        assert_eq!(empty, ItemSprites::new(Vec::new(), None));
+
+        // A special first layer adds no sprites but still supplies the particle.
+        let special_first = item_sprites_from_state(&state(vec![
+            special_layer("item/shield"),
+            quad_layer(vec![quad("mymod:item/gem", -1)], "mymod:item/gem"),
+        ]));
+        assert_eq!(
+            special_first,
+            ItemSprites::new(
+                vec![ItemSprite::new("mymod:item/gem".to_owned(), -1)],
+                Some("item/shield".to_owned()),
+            )
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_reads_the_sprites_its_default_model_draws() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let key = |id| mod_api::__private::item_key(id).expect(id);
+            let unknown = mod_api::__private::parts_installation::item_key(u32::MAX);
+            let got = game.item_sprites(&[
+                key("minecraft:apple"),
+                key("minecraft:leather_helmet"),
+                key("minecraft:stone"),
+                unknown,
+            ]);
+            assert_eq!(
+                got[0],
+                Some(ItemSprites::new(
+                    vec![ItemSprite::new("item/apple".to_owned(), 0)],
+                    Some("item/apple".to_owned()),
+                ))
+            );
+            let helmet = got[1].as_ref().expect("leather_helmet sprites");
+            assert_eq!(
+                helmet.layers,
+                vec![
+                    ItemSprite::new("item/leather_helmet".to_owned(), 0),
+                    ItemSprite::new("item/leather_helmet_overlay".to_owned(), 1),
+                ]
+            );
+            assert_eq!(
+                got[2],
+                Some(ItemSprites::new(
+                    vec![ItemSprite::new("block/stone".to_owned(), -1)],
+                    Some("block/stone".to_owned()),
+                ))
+            );
+            assert_eq!(got[3], None);
+        });
     }
 }

@@ -322,6 +322,17 @@ impl DynamicTextures {
         atlas.sprites.get(name).copied()
     }
 
+    /// The current atlas sprite for any live dynamic texture of the required size. Unlike
+    /// `owned_sprite` there is no owner check: skins are meant to be shared, so any mod may
+    /// wear another mod's live 64x64 texture as its skin.
+    pub fn live_sprite(&self, atlas: &HudAtlas, name: &str, size: [u32; 2]) -> Option<Rect> {
+        let image = self.images.get(name)?;
+        if image.size != size || !image.named || self.bound != atlas.revision {
+            return None;
+        }
+        atlas.sprites.get(name).copied()
+    }
+
     /// Mod `owner` (none outside a mod's call) creates image `id` of `size` (width, height) from
     /// `rgba`, `width * height` pixels of four bytes, in its half of `atlas`'s page, and names it
     /// among the atlas's sprites. A mod's first image takes the half fewer mods hold images in
@@ -345,7 +356,9 @@ impl DynamicTextures {
         self.rebind(atlas);
         let name = id.to_string();
         if clashes(&name, |key| {
-            self.images.contains_key(key) || atlas.sprites.contains_key(key)
+            self.images.contains_key(key)
+                || atlas.sprites.contains_key(key)
+                || atlas.has_gui_sprite(key)
         }) {
             return Err(DynamicTextureError::NameTaken);
         }
@@ -487,7 +500,10 @@ impl DynamicTextures {
         // Each against the packs' sprites alone, before any image's name goes in.
         for (name, image) in &mut self.images {
             image.dirty = true;
-            image.named = page.is_some() && !clashes(name, |key| atlas.sprites.contains_key(key));
+            image.named = page.is_some()
+                && !clashes(name, |key| {
+                    atlas.sprites.contains_key(key) || atlas.has_gui_sprite(key)
+                });
             if page.is_some() && !image.named {
                 log::warn!(
                     "GUI atlas: dynamic texture {name} is hidden by a resource pack's sprite of that id"
@@ -815,6 +831,15 @@ mod tests {
         assert_eq!(inline(&rebuilt, "a:x"), Some(x));
         let y = texels(rebuilt.sprites["a:gui/sprites/y"]);
         assert_eq!(inline(&rebuilt, "a:y"), Some(y));
+        // A removal with no backing file still blocks the lookup. Don't promise a
+        // drawable name on creation or reinsert a retained image under that name.
+        let mut removed = self::atlas(ORIGIN);
+        removed.gui_sprites.insert("a:x".into(), None);
+        removed.gui_sprites.insert("a:z".into(), None);
+        textures.rebind(&mut removed);
+        assert!(!removed.sprites.contains_key("a:x"));
+        assert!(removed.gui_lookup("a:x").is_none());
+        assert_eq!(create(&mut textures, &mut removed, "a:z"), Err(NameTaken));
         // A pack's sprite under the other form hides an image while that atlas is up, no longer.
         let mut packed = self::atlas(ORIGIN);
         let white = packed.white;

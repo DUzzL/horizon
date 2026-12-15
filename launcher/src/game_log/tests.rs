@@ -2,6 +2,59 @@ use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 
 #[test]
+fn short_names_are_scrubbed_and_empty_ones_do_not_corrupt() {
+    assert_eq!(
+        private("Al went in", None, &["Al".to_string(), String::new()]),
+        "<player> went in"
+    );
+}
+
+#[test]
+fn short_names_collected_from_player_files_are_scrubbed() {
+    // Through `names`, not just `private`: collecting must keep 1-2 character
+    // player names too, or the scrubber never sees them.
+    let homes: Vec<std::path::PathBuf> = ["Al", "Bo"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let home = std::env::temp_dir()
+                .join(format!("horizon-short-names-{}-{i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("horizon-player.txt"), format!("{name}\n")).unwrap();
+            home
+        })
+        .collect();
+    let refs: Vec<&Path> = homes.iter().map(|h| h.as_path()).collect();
+    let collected = names(&refs);
+    assert!(collected.iter().any(|n| n == "Al"), "{collected:?}");
+    assert!(collected.iter().any(|n| n == "Bo"), "{collected:?}");
+    assert_eq!(
+        private("Al went in and Bo stayed", None, &collected),
+        "<player> went in and <player> stayed"
+    );
+    for home in &homes {
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[test]
+fn exotic_case_mappings_do_not_panic_the_scrubber() {
+    // 'İ' grows and the Kelvin sign shrinks under lowercasing: matching
+    // stays in the original text, and a one-letter name inside a longer
+    // token is not a word.
+    assert_eq!(private("İİaK", None, &["a".to_string()]), "İİaK");
+    assert_eq!(
+        private("İ AL total", None, &["al".to_string()]),
+        "İ <player> total"
+    );
+    assert_eq!(
+        private("Already al", None, &["al".to_string()]),
+        "Already <player>"
+    );
+}
+
+#[test]
 fn search_matches_every_word_in_any_case() {
     assert!(matches(
         "[12:00:01] [Render thread/WARN]: Missing texture",
@@ -37,6 +90,32 @@ fn a_long_log_sends_its_end() {
     assert_eq!(sent.lines().count(), MAX_LINES);
     assert!(sent.starts_with("line 5000\n") && sent.ends_with("line 29999\n"));
     assert_eq!(fit("short\n"), "short\n");
+}
+
+#[test]
+fn a_single_huge_line_still_sends_its_end() {
+    let text = "x".repeat(11 << 20);
+    let sent = fit(&text);
+    assert_eq!(sent.len(), MAX_BYTES, "the last 10 MiB of the one line");
+    // 3-byte characters: the cut lands mid-character (12,000,000 - 10,485,760
+    // is 2 mod 3), so keeping the suffix whole exercises the boundary advance.
+    let text = "€".repeat(4_000_000);
+    let sent = fit(&text);
+    assert_eq!(sent.len(), MAX_BYTES - 1, "cut at the next char boundary");
+}
+
+#[test]
+fn an_unterminated_last_line_counts_toward_the_cap() {
+    let mut text = (0..=MAX_LINES)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text.matches('\n').count(), MAX_LINES);
+    let sent = fit(&text);
+    assert_eq!(sent.lines().count(), MAX_LINES);
+    assert!(sent.starts_with("line1\n"), "{:.20}", sent);
+    text.push('\n');
+    assert_eq!(fit(&text).lines().count(), MAX_LINES);
 }
 
 /// A one-request HTTP server that answers `body` and hands back what it was sent.

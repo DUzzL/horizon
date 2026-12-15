@@ -27,6 +27,7 @@ impl Game<'_> {
                 return;
             }
         };
+        let banners = self.stations().banners.synced(&registries).map(Arc::new);
         // The server's biomes the game lacks (a world data pack's) join the
         // game's table, from the data it sent: colours, meshing and the
         // chunk format all go through that table. The window's own server
@@ -57,6 +58,7 @@ impl Game<'_> {
         self.set_server_items(items);
         if let Some(r) = self.remote.as_mut() {
             r.enchantments = enchantments;
+            r.banners = banners;
             let bits = ceil_log2(biomes.len());
             let column = r.chunk_format.layout();
             r.chunk_format =
@@ -103,11 +105,24 @@ impl Game<'_> {
         // A Horizon server's bulk edit sends whole columns with the light
         // from before its relight; any other server's packet light is final.
         let relight_resent = r.quiet_commands;
-        let format = r.level_format(spawn, self.res.environment());
+        let dimension_name = r
+            .registries
+            .name("minecraft:dimension_type", spawn.dimension_type)
+            .unwrap_or("minecraft:overworld");
+        let base = self.res.environment_of(dimension_name);
+        let format = r.level_format(spawn, base);
         let (dimension, shape) = (format.dimension, format.shape);
         r.chunk_format = format.chunk_format;
         r.level_facts = format.facts;
-        r.level_environment = format.environment;
+        let packed = self.pack.environment_of(&spawn.dimension);
+        r.level_environment = format
+            .environment
+            .zip(format.type_data)
+            .map(|(base, data)| {
+                level_format::LevelEnvironment::new(base, data, &spawn.dimension, packed)
+            });
+        // A same-level respawn may replace the type without changing the clock or rain.
+        self.sky_darken_memo.set(None);
         r.dimension = dimension;
         r.resolve_clocks();
         self.world.day_time = r.clock_time(r.default_clock);
@@ -126,7 +141,8 @@ impl Game<'_> {
         // `LevelLoadingScreen`.
         r.level_load.start_client_load(client_millis(), reason);
         r.level_load.set_transition_screen(transition_screen);
-        // A replacement LocalPlayer has a fresh ambient mood and sendPosition baseline.
+        // A replacement LocalPlayer has fresh drop, ambient mood and sendPosition state.
+        r.creative_drops = 0;
         self.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
         r.predictions.clear();
@@ -177,6 +193,7 @@ impl Game<'_> {
                 r.lerps.clear();
                 r.cart_lerps.clear();
                 r.stepped.clear();
+                r.vehicle_step = None;
                 r.head_lerps.clear();
                 r.pending_items.clear();
                 // The entity ids are the old world's; the new dimension's

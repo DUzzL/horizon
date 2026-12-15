@@ -34,6 +34,9 @@ horizon-client game::commands::tp_motion::tp_motion_tests::a_teleport_wakes_a_sl
 horizon-client game::commands::tp_motion::tp_motion_tests::a_waking_teleport_tells_the_mods_where_it_put_the_player lib daily game-boot
 horizon-client game::commands::world_cmds::allay_owner_damage_tests::allay_owner_adapters_compare_the_actual_player_uuid lib daily game-boot
 horizon-client game::commands::world_cmds::swing_command_tests::a_second_swing_inside_a_mobs_first_half_is_refused lib daily resources
+horizon-client game::confirm_link_title_tests::a_title_confirmation_click_answers_it_and_returns_to_options lib daily resources
+horizon-client game::confirm_link_title_tests::escape_answers_the_title_confirmation_back_to_options lib daily resources
+horizon-client game::confirm_link_title_tests::the_title_confirmation_draws_its_buttons_instead_of_the_titles lib daily resources
 horizon-client game::container_loot::tests::commands_clone_and_structures lib daily child-process
 horizon-client game::container_loot::tests::player_and_world_triggers lib daily child-process
 horizon-client game::container_loot::tests::random_selection_streams lib daily resources
@@ -221,6 +224,7 @@ horizon-client game::native_menus::tests::each_menu_items_refusal_has_its_own_na
 horizon-client game::native_passage_cross::tests::a_crossing_into_another_level_is_refused_far_level lib daily resources
 horizon-client game::native_passages::tests::a_destination_level_must_be_open_and_another_level lib daily resources
 horizon-client game::native_passages::tests::a_passage_into_another_level_is_not_sent_to_the_clients lib daily resources
+horizon-client game::native_player_ender_chest_tests::a_replaced_ender_chest_entity_does_not_overwrite_the_open_copy lib daily resources
 horizon-client game::native_player_ender_chest_tests::a_write_while_the_local_ender_chest_is_open_survives_closing_it lib daily resources
 horizon-client game::native_player_ender_chest_tests::a_written_slot_is_what_the_open_ender_chest_menu_shows_and_clicks lib daily resources
 horizon-client game::native_player_ender_chest_tests::an_ender_chest_open_is_heard_and_a_chest_open_is_not lib daily resources
@@ -253,6 +257,7 @@ horizon-client game::natural_spawning::tests::spawning_chunks_match_the_all_pair
 horizon-client game::natural_spawning::tests::spawning_chunks_match_the_all_pairs_version_while_players_move lib daily slow
 horizon-client game::offhand_use_tests::the_prediction_runs_the_off_hands_block_use lib daily game-boot
 horizon-client game::offhand_use_tests::the_prediction_snuffs_the_off_hands_lit_candle lib daily game-boot
+horizon-client game::pad::parity_tests::a_remapped_start_runs_its_action_in_play lib daily resources
 horizon-client game::persist::completion_tests::admitted_families_load_merge_save_and_reload lib daily resources
 horizon-client game::persist::completion_tests::cold_registry_nonmob_uuid_collision_refuses_the_entire_tree lib daily resources
 horizon-client game::persist::completion_tests::generic_seating_tests::generic_root_moves_specialized_vehicle_before_its_mob lib daily resources
@@ -361,6 +366,7 @@ horizon-client game::transaction_entities_tests::exhausted_ids_stop_the_tick_spa
 horizon-client game::transaction_entities_tests::ids_never_go_back_and_a_stale_handle_names_no_later_entity lib daily child-process
 horizon-client game::transaction_entities_tests::late_id_kinds_spawned_then_aborted_are_removed lib daily child-process
 horizon-client game::transaction_entities_tests::outside_a_transaction_joins_and_leaves_are_told_at_the_call lib daily child-process
+horizon-client game::use_on_teleport_tests::a_block_is_not_placed_while_a_teleport_waits_for_its_acceptance lib daily resources
 horizon-client game::vehicle_teleport::teleport_cross_tests::a_cross_level_tp_keeps_only_the_motion_of_its_relative_axes lib daily resources
 horizon-client game::viewed_worlds::switch::tests::a_level_opened_after_login_is_forgotten_once_left lib daily resources
 horizon-client game::visibility_unwind_tests::integrated_save_completes_while_the_client_has_a_render_pass lib daily resources

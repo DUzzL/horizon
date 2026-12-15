@@ -145,7 +145,7 @@ impl Game<'_> {
         let hand_changed = self.use_hand_changed(slot);
         if !self.right || hand_changed || self.screen != Screen::Playing {
             self.using = None;
-            self.release_used_item(&stack, ticks, hand_changed);
+            self.release_used_item(slot, &stack, ticks, hand_changed);
             return;
         }
         // ServerPlayer.updateUsingItem: USING_ITEM every tick of the use.
@@ -327,12 +327,28 @@ impl Game<'_> {
     /// when its hand changed), a spyglass stops scoping, and a mod's own
     /// release follows. A mod's `Stop` may skip the release. `stopUsingItem`
     /// ends the use after it.
-    pub(super) fn release_used_item(&mut self, stack: &ItemStack, ticks: u32, hand_changed: bool) {
+    pub(super) fn release_used_item(
+        &mut self,
+        slot: usize,
+        stack: &ItemStack,
+        ticks: u32,
+        hand_changed: bool,
+    ) {
         let canceled = !hand_changed && !self.use_item_stopped(stack, ticks);
         let (release, spyglass) = item_use::release_parts(canceled, hand_changed);
         match &*stack.item {
             "minecraft:crossbow" if release => {
                 self.release_crossbow(stack, self.ticks_held(stack, ticks));
+                // `LivingEntity.releaseUsingItem`: a `useOnRelease` item
+                // (the crossbow) re-ticks its use once (`updatingUsingItem`)
+                // before `stopUsingItem`, so a charge crossing a sound or
+                // the loading point on this tick still plays and loads.
+                self.tick_crossbow(slot, ticks, stack);
+                // The re-tick set the use active again; the use is over
+                // before the release hooks run (as `release_using_item`'s
+                // `using.take()` leaves it), so a hook that releases again
+                // finds nothing instead of recursing on the revived use.
+                self.using = None;
             }
             "minecraft:trident" if release => self.release_trident(self.ticks_held(stack, ticks)),
             "minecraft:spyglass" if spyglass => self.stop_spyglass(),
@@ -501,6 +517,65 @@ mod tests {
             assert_eq!(
                 game.stats.get("used", "minecraft:goat_horn"),
                 used_before + 3
+            );
+        })
+        .expect("prepared resources");
+    }
+
+    /// A horn carrying a pack-defined instrument (in the world item table,
+    /// not the base resources) starts via `use_instrument` and is held up
+    /// for that instrument's `use_duration`: the held-use tick resolves the
+    /// instrument against the world table too, so the use does not end on
+    /// its first tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pack_defined_horn_is_held_up_for_its_use_duration() {
+        with_game("minecraft:goat_horn", |game| {
+            let mut stack = ItemStack::new("minecraft:goat_horn", 1);
+            stack
+                .data_mut()
+                .set_other("minecraft:instrument", Some(Tag::String("test:horn".into())));
+            assert!(
+                game.res.items().instrument(&stack).is_none(),
+                "the base table has no test:horn instrument"
+            );
+            let mut items = game.items().clone();
+            items.instruments.insert(
+                "test:horn".to_owned(),
+                horizon_client::items::Instrument {
+                    sound: "test:horn_sound".to_owned(),
+                    use_duration: 1.0,
+                    range: 64.0,
+                    durability_damage: 0,
+                },
+            );
+            game.server_items = Some(std::sync::Arc::new(items));
+            assert!(
+                game.items().instrument(&stack).is_some(),
+                "the world table carries test:horn"
+            );
+            *game.held_mut() = Some(stack.clone());
+            game.screen = Screen::Playing;
+            game.right = true;
+            game.lan_acting = Some(1);
+            game.use_instrument(&stack);
+            assert!(game.using.is_some(), "the pack horn's use starts");
+            for tick in 0..5 {
+                game.tick_using();
+                assert!(
+                    game.using.is_some(),
+                    "the pack horn is still held up at tick {tick}"
+                );
+            }
+            for _ in 0..30 {
+                if game.using.is_none() {
+                    break;
+                }
+                game.tick_using();
+            }
+            assert!(
+                game.using.is_none(),
+                "the use ends once the instrument's use duration runs out"
             );
         })
         .expect("prepared resources");

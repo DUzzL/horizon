@@ -89,6 +89,15 @@ impl Game<'_> {
             t.velocity = v;
         } else if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id as u32) {
             o.velocity = v;
+        } else if let Some(row) = self
+            .resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|row| row.id == id as u32)
+        {
+            row.velocity = v;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id as u32) {
             self.carts.update(i, |c| c.velocity = v);
         } else if let Some(i) = self.boats.iter().position(|b| b.id == id as u32) {
@@ -305,10 +314,18 @@ impl Game<'_> {
         }
         self.yaw = yaw;
         self.pitch = pitch;
-        // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
-        // change, so a relative pitch keeps the model's ease and an absolute
-        // one snaps it.
+        // setValuesFromPositionPacket: setOldPosAndRot gives yRotO/xRotO the
+        // same change, so a relative axis keeps the model's ease and an
+        // absolute one snaps it. Head yaw is not written here (vanilla sets
+        // `yHeadRot` only in `Player.aiStep`), so it eases in the next tick.
+        let relative_yaw = p.relatives & rel::Y_ROT != 0;
         if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = if relative_yaw {
+                m.previous_yaw + p.yaw
+            } else {
+                yaw
+            };
+            m.yaw = yaw;
             m.previous_head_pitch =
                 position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
             m.head_pitch = pitch;

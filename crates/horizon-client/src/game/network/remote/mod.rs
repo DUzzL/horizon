@@ -22,7 +22,7 @@ mod block_entity_data;
 #[cfg(test)]
 mod block_entity_data_tests;
 use super::raw_backlog::Received;
-use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
+use super::remote_chunks::{ChunkDecoder, ChunkFormat, Ingress, Next};
 use super::render_tick::{mob_tracking_body, player_tracking_body};
 use super::{Dim, Game, Mining, Screen, level_sounds::LevelSound};
 use crate::game::api_values::TryIntoApi;
@@ -322,6 +322,14 @@ pub(super) fn tracked_kind(kind: &str) -> TrackedKind {
 pub(super) fn passenger_set(passengers: &[i32]) -> std::collections::HashSet<i32> {
     passengers.iter().copied().collect()
 }
+/// One applied edge in the client's riding graph (`SetPassengers`): the
+/// vehicle entity id and the passenger's seat index in packet order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct PassengerSeat {
+    pub(in crate::game) vehicle: u32,
+    pub(in crate::game) index: usize,
+}
+
 /// Smooth an entity toward a new position over three ticks (InterpolationHandler).
 #[derive(Clone, Copy)]
 /// `LinearInterpolationHandler`'s target: a position and rotation (yRot,
@@ -589,9 +597,15 @@ pub(super) struct Remote {
     /// The block, item and fluid tags of `registries` by name, as native mods read them
     /// (`install_remote_tags`).
     pub(super) tags: Option<horizon_client::items::Items>,
+    /// Synced data maps sent by the server on join or `/reload` (`install_remote_data_maps`).
+    pub(in crate::game) data_maps: Option<crate::game::native_data_maps::DataMaps>,
+    initial_data_maps: Option<Vec<u8>>,
+    data_map_transfer: horizon_client::data_maps_net::Assembly,
     /// The game's enchantments and the server's that it lacks (a data
     /// pack's), from their synced data; `None` when the server has none.
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
+    /// The host's banner patterns and ordered loom tags, when synchronized.
+    pub(super) banners: Option<Arc<horizon_client::banner::Banners>>,
     pub(super) joined: bool,
     /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
     /// `TransferState`): a failed join is titled `connect.failed.transfer`.
@@ -621,9 +635,9 @@ pub(super) struct Remote {
     /// sent none the game takes): owned by the connection, so entering a level touches no other
     /// level's facts, the integrated server's included.
     pub(in crate::game) level_facts: Option<Arc<horizon_world::dimension_type::DimensionFacts>>,
-    /// The sky, fog and cloud attributes (and timelines) of the level from the server's type, for a
-    /// level of a mod or a pack (`None` for a built-in level, or when the type is refused).
-    pub(in crate::game) level_environment: Option<horizon_client::environment::Environment>,
+    /// The sky, fog and cloud attributes (and timelines) of the level from the server's synced
+    /// dimension type (`None` when the server sent no type data or when the type is refused).
+    pub(in crate::game) level_environment: Option<level_format::LevelEnvironment>,
     /// Connection-owned facts, cached by level and the full named type identity.
     facts_cache: HashMap<
         String,
@@ -647,7 +661,7 @@ pub(super) struct Remote {
     /// biome registry); replaced whenever one of them changes.
     pub(super) chunk_format: Arc<ChunkFormat>,
     /// Decodes chunk packets as they arrive, off the frame.
-    decoder: ChunkDecoder,
+    pub(super) decoder: ChunkDecoder,
     /// Options.serverRenderDistance: the server's view distance from the
     /// login or the last chunk-cache-radius packet.
     pub(super) view_distance: i32,
@@ -718,13 +732,15 @@ pub(super) struct Remote {
     tick_standings: Vec<Option<String>>,
     tick_water_fx: Vec<horizon_client::mobs::MobEvent>,
     /// Complete network riding graph, including invisible plugin seat entities.
-    pub(super) passenger_vehicles: HashMap<u32, u32>,
+    pub(super) passenger_vehicles: HashMap<u32, PassengerSeat>,
     pub(super) lerps: HashMap<i32, Lerp>,
     /// The minecarts the server moves with `ClientboundMoveMinecartPacket`
     /// (`NewMinecartBehavior`), which have no interpolation handler.
     pub(super) cart_lerps: HashMap<i32, CartLerp>,
     /// Living entities' `SteppedInterpolationHandler`s.
     pub(super) stepped: HashMap<i32, SteppedInterpolation>,
+    /// Last interpolated pose before the controlling client's own travel.
+    vehicle_step: Option<(i32, PosRot)>,
     /// `LivingEntity.lerpHeadTo`: the head yaw and the ticks left to reach it.
     pub(super) head_lerps: HashMap<i32, (f32, u32)>,
     /// The happy ghast the player just got off, until the server's teleport
@@ -879,6 +895,8 @@ pub(super) struct Remote {
     /// Inventory, off hand and armour as last synchronised, for creative-mode
     /// slot updates (`creative_sync_stacks`).
     synced: Vec<Option<ItemStack>>,
+    /// `LocalPlayer.dropSpamThrottler`, separate from the server connection's allowance.
+    creative_drops: u32,
     decode_errors: u32,
     /// Connection-owned `ClientClockManager` state, retained across dimensions.
     pub(super) clocks: HashMap<i32, play::ClockState>,
@@ -906,8 +924,8 @@ pub(super) struct Remote {
     pub(super) debug_query: super::debug_keys::DebugQuery,
 }
 
-/// The time a frame spends on chunk packets before it leaves the rest of
-/// the received events for the next frame. A batch of 25 to 60 columns
+/// Between client ticks, spend this long inserting chunks before leaving
+/// the rest for the next poll. A batch of 25 to 60 columns
 /// (0.1 ms each on an M4 Pro) all in one frame was a 3 to 8 ms frame every
 /// time the player crossed a chunk border at 32 chunks; they decode on the
 /// chunk decoder's thread now, and the frame only inserts them.
@@ -963,6 +981,7 @@ mod skins;
 mod tick;
 mod tick_entities;
 mod use_prediction;
+mod vehicle_interpolation;
 mod wire;
 
 // The `Game` methods moved into the files above stay here as the mod points they were, by name, module path and
@@ -2478,9 +2497,7 @@ impl Remote {
         if !self.enforces_secure_chat {
             return Some(false);
         }
-        can_validate_profile_keys(
-            &self.services_keys.lock().unwrap_or_else(|e| e.into_inner()),
-        )
+        can_validate_profile_keys(&self.services_keys.lock().unwrap_or_else(|e| e.into_inner()))
     }
     /// `PlayerInfo.getMessageValidator().updateAndValidate(message)` for `message.sender`.
     fn validate_chat(
@@ -2521,8 +2538,7 @@ impl Remote {
             ServicesKeys::Ready(sets) => sets.player_certificate.is_empty(),
             ServicesKeys::Pending => false,
         };
-        if missing_certificate_keys
-            && self.chat_sessions.get(&sender).is_some_and(Option::is_some)
+        if missing_certificate_keys && self.chat_sessions.get(&sender).is_some_and(Option::is_some)
         {
             log::warn!(
                 "Ignoring chat session from {sender:032x} due to missing Services public key"
@@ -2786,6 +2802,8 @@ mod death_confirm_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(test)]
+mod client_tick_rate_tests;
 #[cfg(test)]
 mod movement_input_tests;
 #[cfg(test)]

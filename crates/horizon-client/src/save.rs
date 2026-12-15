@@ -19,6 +19,8 @@ use backpressure::compress_records;
 pub mod biome_regions;
 pub mod block_entity_encode;
 mod block_entity_order;
+mod conversion;
+pub use conversion::{decode_rest_strict, decode_saved_full_strict};
 pub mod far_changes;
 mod far_lod;
 mod far_summaries;
@@ -228,104 +230,7 @@ pub fn dimension_dir(world: &Path, dimension: &str) -> PathBuf {
         }
     }
 }
-/// `DirectoryLock`: `session.lock` holds "\u{2603}" (UTF-16BE) under an exclusive
-/// file lock for as long as the world is open, so two instances cannot share it.
-pub struct SessionLock(fs::File);
-impl Drop for SessionLock {
-    /// `DirectoryLock.close`: release the lock, then close the file. Closing
-    /// alone keeps the lock while any copy of the descriptor lives on, such as
-    /// the one a process spawned on another thread holds until its `exec`.
-    fn drop(&mut self) {
-        let _ = unlock(&self.0);
-    }
-}
-/// The lock vanilla's `DirectoryLock` takes, `FileChannel.tryLock()`, is a POSIX
-/// record lock (`fcntl`) on Unix. Rust's `File::try_lock` is `flock`, which Linux
-/// keeps apart from it: a world open in vanilla would open in Horizon and the
-/// reverse (#20841). Linux's open file description lock conflicts with Java's,
-/// and unlike a plain `fcntl` lock it belongs to the opened file, not the
-/// process, so a second [`SessionLock::acquire`] or an [`SessionLock::is_locked`]
-/// probe in this process still sees it, and closing the probe doesn't drop it.
-/// The `flock` is taken too, on the same descriptor: a Horizon built before this
-/// takes only that one, and the OFD lock alone would not see it.
-#[cfg(target_os = "linux")]
-fn whole_file_lock(file: &fs::File, kind: nix::libc::c_int) -> nix::Result<()> {
-    use nix::fcntl::{FcntlArg, fcntl};
-    use nix::libc;
-    let whole = libc::flock {
-        l_type: kind as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    };
-    fcntl(file, FcntlArg::F_OFD_SETLK(&whole)).map(drop)
-}
-#[cfg(target_os = "linux")]
-fn try_lock(file: &fs::File) -> std::result::Result<(), fs::TryLockError> {
-    use nix::errno::Errno;
-    match whole_file_lock(file, nix::libc::F_WRLCK) {
-        Ok(()) => {}
-        Err(Errno::EAGAIN | Errno::EACCES) => return Err(fs::TryLockError::WouldBlock),
-        Err(e) => return Err(fs::TryLockError::Error(e.into())),
-    }
-    file.try_lock().inspect_err(|_| {
-        let _ = whole_file_lock(file, nix::libc::F_UNLCK);
-    })
-}
-#[cfg(target_os = "linux")]
-fn unlock(file: &fs::File) -> std::io::Result<()> {
-    let ofd = whole_file_lock(file, nix::libc::F_UNLCK);
-    file.unlock()?;
-    Ok(ofd?)
-}
-#[cfg(not(target_os = "linux"))]
-fn try_lock(file: &fs::File) -> std::result::Result<(), fs::TryLockError> {
-    file.try_lock()
-}
-#[cfg(not(target_os = "linux"))]
-fn unlock(file: &fs::File) -> std::io::Result<()> {
-    file.unlock()
-}
-impl SessionLock {
-    pub fn acquire(world: &Path) -> Result<Self> {
-        use std::io::Write;
-        fs::create_dir_all(world)?;
-        // A `session.lock` that is a link (one a downloaded world planted) is refused, not
-        // emptied and written where it points.
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        let mut file = horizon_core::no_follow::open(&options, &world.join("session.lock"))?;
-        try_lock(&file)
-            .map_err(|_| format!("{} is already open in another instance", world.display()))?;
-        file.set_len(0)?;
-        file.write_all(&[0x26, 0x03])?;
-        file.flush()?;
-        Ok(Self(file))
-    }
-    /// `DirectoryLock.isLocked`: another copy holds the world's `session.lock`.
-    /// A world without the file is not locked; one whose file may not be opened
-    /// is.
-    pub fn is_locked(world: &Path) -> bool {
-        let mut options = fs::OpenOptions::new();
-        options.write(true);
-        let file = match horizon_core::no_follow::open(&options, &world.join("session.lock")) {
-            Ok(file) => file,
-            // A symlink (`InvalidInput`) is refused by `acquire` and reported by
-            // `world_management::symlinks`, not misclassified as another running instance.
-            Err(e) => return e.kind() == std::io::ErrorKind::PermissionDenied,
-        };
-        match try_lock(&file) {
-            Err(fs::TryLockError::WouldBlock) => true,
-            Err(_) => false,
-            // Take the probe's own lock back at once, as `SessionLock` does on drop.
-            Ok(()) => {
-                let _ = unlock(&file);
-                false
-            }
-        }
-    }
-}
+pub use horizon_world::session_lock::SessionLock;
 /// Bring a world last saved by an older game version to the current format, as
 /// 26.3 does when it opens one: the file fixes and level.dat first
 /// (`FileFixerUpper`), then the DataFixers upgrades of every chunk, entity chunk,
@@ -352,6 +257,7 @@ pub fn upgrade_older_world_with(
     world: &Path,
     progress: &horizon_world::datafix::progress::UpgradeProgress,
 ) -> Result<()> {
+    require_no_conversion_journal(world)?;
     let Some(version) = saved_data_version(world) else {
         return Ok(());
     };
@@ -384,7 +290,7 @@ pub fn needs_world_upgrade(world: &Path) -> bool {
     })
 }
 fn saved_data_version(world: &Path) -> Option<i64> {
-    let root = read_dat(&world.join("level.dat"))?;
+    let root = read_current_level_dat(world)?;
     Some(root.get("Data").map_or(i64::from(DATA_VERSION), |d| {
         number(d.get("DataVersion")).unwrap_or(-1) // saves of 1.8 and before have none
     }))
@@ -393,7 +299,7 @@ fn saved_data_version(world: &Path) -> Option<i64> {
 /// first (`BackupStatus.FILE_FIXING_REQUIRED`). Saves of 1.8 and before have no
 /// DataVersion, read as -1.
 pub fn needs_file_fixes(world: &Path) -> bool {
-    let Some(root) = read_dat(&world.join("level.dat")) else {
+    let Some(root) = read_current_level_dat(world) else {
         return false;
     };
     let Some(data) = root.get("Data") else {
@@ -415,7 +321,7 @@ fn saved_version_name(version: Option<&Tag>) -> String {
 /// the current `main` one). None when the world opens; otherwise the saved game
 /// version's name, empty when it has none (`getWorldVersionName`).
 pub fn incompatible_version(world: &Path) -> Option<String> {
-    let root = read_dat(&world.join("level.dat"))?;
+    let root = read_current_level_dat(world)?;
     let version = root.get("Data")?.get("Version");
     let series = text(version.and_then(|v| v.get("Series"))).unwrap_or_else(|| "main".into());
     if series == "main" {
@@ -427,7 +333,7 @@ pub fn incompatible_version(world: &Path) -> Option<String> {
 /// has none) when the world's `Version.Id` is newer than this build's `DataVersion`
 /// (`LevelVersion.parse`: no `Version` reads as 0, no `Id` as the current one).
 pub fn downgraded_from(world: &Path) -> Option<String> {
-    let root = read_dat(&world.join("level.dat"))?;
+    let root = read_current_level_dat(world)?;
     let version = root.get("Data")?.get("Version");
     let id = version.map_or(0, |v| {
         number(v.get("Id")).unwrap_or_else(|| i64::from(DATA_VERSION))
@@ -498,6 +404,19 @@ fn stem_id(tag: Option<&Tag>) -> Option<String> {
         format!("minecraft:{id}")
     })
 }
+/// `WorldDimensions.bake`'s lifecycle over the baked dimensions (key, stem): experimental when a
+/// built-in key is missing (`initialStability`) or any stem fails `checkStability`.
+pub fn dimensions_unstable(dimensions: &std::collections::BTreeMap<String, Tag>) -> bool {
+    let builtin = [
+        "minecraft:overworld",
+        "minecraft:the_nether",
+        "minecraft:the_end",
+    ];
+    builtin.iter().any(|key| !dimensions.contains_key(*key))
+        || dimensions
+            .iter()
+            .any(|(key, dimension)| !dimension_is_vanilla_like(key, dimension))
+}
 /// `WorldDimensions.isVanillaLike`: whether a saved dimension is the stable Overworld, Nether or
 /// End (`isStableOverworld`, `isStableNether`, `isStableEnd`); any other key never is.
 fn dimension_is_vanilla_like(key: &str, dimension: &Tag) -> bool {
@@ -538,7 +457,7 @@ fn dimension_is_vanilla_like(key: &str, dimension: &Tag) -> bool {
 }
 /// A data pack's JSON as the NBT `dimension_is_vanilla_like` reads (what a codec gets from
 /// either one is the same data).
-pub(crate) fn json_tag(value: &serde_json::Value) -> Tag {
+pub fn json_tag(value: &serde_json::Value) -> Tag {
     use serde_json::Value;
     match value {
         Value::Null => Tag::compound(std::iter::empty::<(&str, Tag)>()),
@@ -674,19 +593,13 @@ pub fn world_gen_unstable(world: &Path) -> bool {
     };
     // `baseDimensions.getOptional(key).or(saved)`.
     dimensions.extend(stems);
-    let builtin = [
-        "minecraft:overworld",
-        "minecraft:the_nether",
-        "minecraft:the_end",
-    ];
-    builtin.iter().any(|key| !dimensions.contains_key(*key))
-        || dimensions
-            .iter()
-            .any(|(key, dimension)| !dimension_is_vanilla_like(key, dimension))
+    dimensions_unstable(&dimensions)
 }
 /// Move a world saved by an older Horizon build (pre-26.3 layout with a
 /// DataVersion that keeps vanilla from upgrading it) into the 26.3 layout.
 pub fn migrate_legacy(world: &Path) -> Result<()> {
+    require_no_conversion_journal(world)?;
+    let native = is_native_world(world);
     for (old, dimension) in [
         ("", "minecraft:overworld"),
         ("DIM-1", "minecraft:the_nether"),
@@ -700,12 +613,22 @@ pub fn migrate_legacy(world: &Path) -> Result<()> {
         let to = dimension_dir(world, dimension);
         for folder in ["region", "entities", "poi"] {
             let (src, dst) = (from.join(folder), to.join(folder));
+            if native {
+                if contains_chunk_records(&src)? {
+                    return Err(format!(
+                        "{} contains legacy Anvil records in a native world",
+                        src.display()
+                    )
+                    .into());
+                }
+                continue;
+            }
             if src.is_dir() && !dst.exists() {
                 fs::create_dir_all(&to)?;
                 fs::rename(&src, &dst)?;
             }
         }
-        if !old.is_empty() && from.is_dir() && fs::read_dir(&from)?.next().is_none() {
+        if !native && !old.is_empty() && from.is_dir() && fs::read_dir(&from)?.next().is_none() {
             let _ = fs::remove_dir(&from);
         }
     }
@@ -2301,6 +2224,37 @@ pub fn decode_rest(
     decode_after_sections(root, chunk, registry, tables);
 }
 
+pub(crate) fn retain_entity_metadata(
+    extras: &mut ChunkExtras,
+    names: &mut Vec<((i32, i32, i32), Tag)>,
+    be: &((i32, i32, i32), crate::containers::BlockEntity),
+    entry: Tag,
+) {
+    let e = &entry;
+    // A banner keeps its name in its model (`decode_banner`).
+    let name = match &be.1 {
+        crate::containers::BlockEntity::Banner(_) => None,
+        crate::containers::BlockEntity::Sign(_) | crate::containers::BlockEntity::Mod(_) => {
+            text(e.get("CustomName")).map(|name| string(&name))
+        }
+        _ => e.get("CustomName").and_then(nbt_component),
+    };
+    if let Some(name) = name {
+        names.push((be.0, name));
+    }
+    let randomizable = matches!(be.1, crate::containers::BlockEntity::Chest(_));
+    if randomizable && let Some(pending) = PendingContainerLoot::from_tag(e) {
+        extras.pending_loot.insert(be.0, pending);
+    }
+    let mut source = entry;
+    strip_provenance(&mut source);
+    if randomizable && let Tag::Compound(map) = &mut source {
+        map.remove(&"LootTable".into());
+        map.remove(&"LootTableSeed".into());
+    }
+    extras.block_entity_sources.push((be.0, source));
+}
+
 fn decode_after_sections(
     root: &NamedTag,
     chunk: &mut Chunk,
@@ -2377,29 +2331,7 @@ fn decode_after_sections(
                             horizon_mod_runtime::attachments::Attachments::from_nbt(data.clone()),
                         ));
                     }
-                    // A banner keeps its name in its model (`decode_banner`).
-                    let name = match &be.1 {
-                        crate::containers::BlockEntity::Banner(_) => None,
-                        crate::containers::BlockEntity::Sign(_)
-                        | crate::containers::BlockEntity::Mod(_) => {
-                            text(e.get("CustomName")).map(|name| string(&name))
-                        }
-                        _ => e.get("CustomName").and_then(nbt_component),
-                    };
-                    if let Some(name) = name {
-                        chunk.block_names.push((be.0, name));
-                    }
-                    let randomizable = matches!(be.1, crate::containers::BlockEntity::Chest(_));
-                    if randomizable && let Some(pending) = PendingContainerLoot::from_tag(e) {
-                        extras.pending_loot.insert(be.0, pending);
-                    }
-                    let mut source = entry;
-                    strip_provenance(&mut source);
-                    if randomizable && let Tag::Compound(map) = &mut source {
-                        map.remove(&"LootTable".into());
-                        map.remove(&"LootTableSeed".into());
-                    }
-                    extras.block_entity_sources.push((be.0, source));
+                    retain_entity_metadata(&mut extras, &mut chunk.block_names, &be, entry);
                     chunk.block_entities.push(be);
                 }
                 None => {
@@ -3060,11 +2992,28 @@ pub enum BackendChunk {
     Tag(NamedTag),
 }
 
+#[derive(Debug)]
+pub struct StorageFailed(String);
+
+impl std::fmt::Display for StorageFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StorageFailed {}
+
 /// Replace the region-file storage for a dimension (`region`, `entities`, and `poi`).
 /// `SaveDir` still owns its write queue, writer thread, pending records, POI merge, and
 /// NBT data fixes. `carrier_store`, `horizon-server prune`, the world upgrader, and
 /// `intern_saved_fluids` still assume region files; PR 5 will route those paths.
 pub trait Backend: Send + Sync {
+    /// The permanent storage failure for this open world, if any.
+    fn storage_failure(&self) -> Option<&str> {
+        None
+    }
+    /// A saved record was read but could not be interpreted by SaveDir.
+    fn fail_read(&self, _folder: &str, _x: i32, _z: i32, _error: &dyn std::fmt::Display) {}
     /// The saved chunk in native or complete NBT form, or `None` if absent.
     fn load_chunk(
         &self,
@@ -3087,55 +3036,160 @@ pub trait Backend: Send + Sync {
 /// Chooses a dimension folder's [`Backend`]: `Ok(None)` keeps its region files. An error
 /// means the folder is on a store that could not be opened.
 ///
-/// [`SaveDir::new`] can run more than once for the same folder while another `SaveDir` of
+/// [`SaveDir::for_world`] can run more than once for the same folder while another `SaveDir` of
 /// it is alive (the saved portal ticket probe, then the level itself), so a factory that
 /// locks its store must hand out the store it already opened rather than open it again.
 pub type BackendFactory =
-    Box<dyn Fn(&Path, LevelShape) -> Result<Option<Arc<dyn Backend>>> + Send + Sync>;
+    Box<dyn Fn(&Path, &Path, LevelShape) -> Result<Option<Arc<dyn Backend>>> + Send + Sync>;
 static BACKEND_FACTORY: OnceLock<BackendFactory> = OnceLock::new();
 
-/// The backend a factory's answer gives `root`. A store that could not be opened becomes
-/// one that fails every call rather than the folder falling back to region files, so
-/// nothing is written over it. Its chunks then read as absent ([`SaveDir::load`]), so a
-/// level opened on it generates terrain it cannot save: the code that opens a world on a
-/// store has to check that the store opens before it opens the level.
-fn chosen_backend(
-    root: &Path,
-    chosen: Result<Option<Arc<dyn Backend>>>,
-) -> Option<Arc<dyn Backend>> {
-    match chosen {
-        Ok(backend) => backend,
-        Err(e) => {
-            let reason = format!(
-                "the chunk store of {} could not be opened: {e}",
-                root.display()
-            );
-            log::error!("Horizon: {reason}");
-            Some(Arc::new(Unavailable(reason)))
+/// Register the factory used by [`SaveDir::for_world`]. It can be set once before a world opens.
+pub fn set_backend_factory(factory: BackendFactory) -> bool {
+    BACKEND_FACTORY.set(factory).is_ok()
+}
+
+/// Target format for the installed offline world converter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldStorageFormat {
+    Native,
+    Anvil,
+}
+
+impl WorldStorageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Anvil => "anvil",
         }
     }
 }
 
-/// The backend of a folder whose store could not be opened: every call fails with why.
-struct Unavailable(String);
-impl Backend for Unavailable {
-    fn load_chunk(&self, _: i32, _: i32, _: &BackendContext<'_>) -> Result<Option<BackendChunk>> {
-        Err(self.0.clone().into())
-    }
-    fn read_tag(&self, _: &str, _: i32, _: i32) -> Result<Option<NamedTag>> {
-        Err(self.0.clone().into())
-    }
-    fn write(&self, _: &str, _: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
-        Err(self.0.clone().into())
-    }
-    fn region_chunks(&self, _: i32, _: i32) -> Result<Vec<(i32, i32)>> {
-        Err(self.0.clone().into())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertPhase {
+    Write,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvertProgress<'a> {
+    pub dimension: &'a str,
+    pub phase: ConvertPhase,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldConvertTotals {
+    pub dimensions_converted: usize,
+    pub dimensions_recovered: usize,
+    pub dimensions_already_converted: usize,
+    pub native_chunks: usize,
+    pub nbt_chunks: usize,
+    pub entities: usize,
+    pub poi: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+impl WorldConvertTotals {
+    pub fn verified(self) -> usize {
+        self.native_chunks + self.nbt_chunks + self.entities + self.poi
     }
 }
 
-/// Register the factory used by [`SaveDir::new`]. It can be set once before a world opens.
-pub fn set_backend_factory(factory: BackendFactory) -> bool {
-    BACKEND_FACTORY.set(factory).is_ok()
+pub struct WorldConvertRequest<'a> {
+    pub world: &'a Path,
+    pub into: WorldStorageFormat,
+    pub registry: &'static BlockRegistry,
+    pub biomes: &'a crate::biome::Biomes,
+    pub tables: &'a SaveTables,
+    pub shapes: &'a crate::chunk::LevelShapes,
+    pub keep_staging: bool,
+    pub progress: &'a mut dyn FnMut(ConvertProgress<'_>),
+}
+
+pub type WorldConverter =
+    Box<dyn Fn(&mut WorldConvertRequest<'_>) -> Result<WorldConvertTotals> + Send + Sync>;
+static WORLD_CONVERTER: OnceLock<WorldConverter> = OnceLock::new();
+
+/// Register the offline world converter. It can be set once before converting a world.
+pub fn set_world_converter(converter: WorldConverter) -> bool {
+    WORLD_CONVERTER.set(converter).is_ok()
+}
+
+/// Run the installed offline world converter.
+pub fn convert_world_with_installed(
+    request: &mut WorldConvertRequest<'_>,
+) -> Result<WorldConvertTotals> {
+    let converter = WORLD_CONVERTER
+        .get()
+        .ok_or("This Horizon executable has no native world converter")?;
+    converter(request)
+}
+
+/// Only initial world preparation can opt in, before constructing any SaveDir.
+pub fn prepare_world_storage(
+    world: &Path,
+    level: &mut Level,
+    created: bool,
+    native_requested: bool,
+) -> Result<()> {
+    require_no_conversion_journal(world)?;
+    if !created || (!native_requested && !native_creation_needs_metadata(world)?) {
+        return Ok(());
+    }
+    if BACKEND_FACTORY.get().is_none() {
+        return Err("This Horizon executable has no native chunk backend".into());
+    }
+    require_empty_chunk_storage(world)?;
+    level.write_new_native(world)
+}
+
+fn require_empty_chunk_storage(world: &Path) -> Result<()> {
+    for folder in [
+        "dimensions",
+        "region",
+        "entities",
+        "poi",
+        "DIM-1",
+        "DIM1",
+        NATIVE_STORE,
+    ] {
+        if contains_chunk_records(&world.join(folder))? {
+            return Err(format!(
+                "{} already contains chunk records; refusing to create a native world there",
+                world.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn contains_chunk_records(path: &Path) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if path.file_name().is_some_and(|name| name == NATIVE_STORE) {
+        return Ok(true);
+    }
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if contains_chunk_records(&path)? {
+                return Ok(true);
+            }
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mca") || ext.eq_ignore_ascii_case("mcc"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A queued POI record as it is written: claims kept from the saved one, and
@@ -3155,12 +3209,22 @@ fn resolve_poi(
         .and_then(|old| {
             old.map(|mut old| {
                 upgrade_record(Folder::Poi, &mut old, || None)?;
+                if backend.is_some() {
+                    validate_saved_poi_sections(&old)?;
+                }
                 Ok(old)
             })
             .transpose()
         })
         .unwrap_or_else(|e| {
-            log::warn!("Horizon: could not read the poi record of chunk {x} {z}: {e}");
+            if let Some(backend) = backend
+                && backend.storage_failure().is_none()
+            {
+                backend.fail_read("poi", x, z, &e);
+            }
+            if backend.and_then(Backend::storage_failure).is_none() {
+                log::warn!("Horizon: could not read the poi record of chunk {x} {z}: {e}");
+            }
             None
         });
     let tag = match (
@@ -3195,20 +3259,71 @@ fn read_region_record(
     let Some(region) = cached_region(cache, key, &path, false)? else {
         return Ok(None);
     };
+    read_anvil_record(&region, ChunkPos::new(x, z), |record| {
+        record.nbt(Limits::saved())
+    })
+}
+
+fn read_anvil_record(
+    region: &Mutex<RegionFile>,
+    position: ChunkPos,
+    decode: impl FnOnce(ChunkRecord) -> std::io::Result<NamedTag>,
+) -> Result<Option<NamedTag>> {
     let record = region
         .lock()
         .map_err(|_| "region file poisoned")?
-        .read(ChunkPos::new(x, z))?;
-    Ok(match record {
-        Some(r) => Some(r.nbt(Limits::saved())?),
-        None => None,
-    })
+        .read(position)?;
+    Ok(record.map(decode).transpose()?)
 }
 /// The `__context` the chunk fixes read: the dimension and its generator type
 /// (`ChunkMap.getChunkDataFixContextTag`).
 struct DatafixContext {
     dimension: String,
     generator: Option<String>,
+}
+
+/// Apply SaveDir's read-time data fixes to records read by an offline tool.
+pub struct RecordUpgrader(DatafixContext);
+
+impl RecordUpgrader {
+    pub fn new(world: &Path, dimension: &str) -> Self {
+        let generator = world_gen_settings(world).and_then(|settings| {
+            text(
+                settings
+                    .get("dimensions")?
+                    .get(dimension)?
+                    .get("generator")?
+                    .get("type"),
+            )
+        });
+        Self(DatafixContext {
+            dimension: dimension.to_owned(),
+            generator,
+        })
+    }
+
+    pub fn has_generator_context(&self) -> bool {
+        self.0.generator.is_some()
+    }
+
+    /// `folder` is one of `region`, `entities` or `poi`.
+    pub fn upgrade(&self, folder: &str, record: &mut NamedTag) -> Result<()> {
+        upgrade_record(Folder::of(folder), record, || Some(&self.0))
+    }
+}
+
+/// Decode a full saved column, including the light and legacy entities SaveDir loads.
+pub fn decode_saved_full(root: &NamedTag, context: &BackendContext<'_>) -> Option<Chunk> {
+    let mut chunk = decode_with(
+        root,
+        context.registry,
+        context.biomes,
+        context.tables,
+        context.shape.column(),
+    )?;
+    load_light(&root.tag, &mut chunk, context.shape.sky_light);
+    chunk.entities = horizon_world::chunk::legacy_entities(&root.tag);
+    Some(chunk)
 }
 impl DatafixContext {
     /// From a dimension folder made by [`dimension_dir`] and the world's
@@ -3473,18 +3588,64 @@ impl SaveDir {
             .join("attachments.dat")
     }
 
-    /// The saves of a level of `shape` at `root` (its dimension folder).
+    /// An Anvil-only folder, for remote caches and tools, not a local world's level.
     pub fn new(root: PathBuf, shape: LevelShape) -> Self {
-        let backend = BACKEND_FACTORY
-            .get()
-            .and_then(|factory| chosen_backend(&root, factory(&root, shape)));
-        Self::with_optional_backend(root, shape, backend)
+        Self::with_optional_backend(root, shape, None)
+    }
+
+    /// Open a local dimension using its world's storage policy, before any terrain generates.
+    pub fn for_world(world: &Path, dimension: &str, shape: LevelShape) -> Result<Self> {
+        Self::for_world_with_factory(world, dimension, shape, BACKEND_FACTORY.get())
+    }
+
+    fn for_world_with_factory(
+        world: &Path,
+        dimension: &str,
+        shape: LevelShape,
+        factory: Option<&BackendFactory>,
+    ) -> Result<Self> {
+        require_no_conversion_journal(world)?;
+        let root = dimension_dir(world, dimension);
+        let backend = match factory {
+            Some(factory) => factory(world, &root, shape)?,
+            None if is_native_world(world) || root.join(NATIVE_STORE).exists() => {
+                return Err("This Horizon executable has no native chunk backend".into());
+            }
+            None => {
+                horizon_world::world_storage::require_no_dimension_conversion(&root)?;
+                None
+            }
+        };
+        if backend.is_some() && root.join(NATIVE_STORE).is_dir() && is_native_world(world) {
+            finish_native_creation(world)?;
+        }
+        Ok(Self::with_optional_backend(root, shape, backend))
     }
 
     /// Construct a save folder with a specific backend, mainly for isolated tests.
     /// Production registration should use [`set_backend_factory`].
     pub fn with_backend(root: PathBuf, shape: LevelShape, backend: Arc<dyn Backend>) -> Self {
         Self::with_optional_backend(root, shape, Some(backend))
+    }
+
+    pub fn storage_failure(&self) -> Option<&str> {
+        self.backend.as_deref().and_then(Backend::storage_failure)
+    }
+
+    pub fn check_storage(&self) -> Result<()> {
+        self.storage_failure()
+            .map_or(Ok(()), |error| Err(StorageFailed(error.to_owned()).into()))
+    }
+
+    fn report_read_failure(&self, folder: &str, x: i32, z: i32, error: &dyn std::fmt::Display) {
+        if let Some(backend) = &self.backend
+            && backend.storage_failure().is_none()
+        {
+            backend.fail_read(folder, x, z, error);
+        }
+        if self.storage_failure().is_none() {
+            crate::chunk_io::report_load_failure(&self.root, x, z, error);
+        }
     }
 
     fn with_optional_backend(
@@ -3774,7 +3935,7 @@ impl SaveDir {
         self.try_read_record_raw(folder, x, z).ok().flatten()
     }
     /// `read_record_raw`, telling a record that isn't there (`Ok(None)`) from a read that failed
-    /// (`Err`, already reported): the second may succeed on a later read.
+    /// (`Err`, already reported): the second may succeed on a later Anvil read.
     fn try_read_record_raw(
         &self,
         folder: &str,
@@ -3802,7 +3963,7 @@ impl SaveDir {
                 }
             })
             .map_err(|e| {
-                crate::chunk_io::report_load_failure(&self.root, x, z, &e);
+                self.report_read_failure(folder, x, z, &e);
             })
     }
     fn intern_record_fluids(&self, folder: &str, root: &NamedTag) {
@@ -3823,7 +3984,7 @@ impl SaveDir {
         match self.upgrade_record(Folder::of(folder), &mut record) {
             Ok(()) => Ok(Some(record)),
             Err(e) => {
-                crate::chunk_io::report_load_failure(&self.root, x, z, &e);
+                self.report_read_failure(folder, x, z, &e);
                 Err(())
             }
         }
@@ -3837,7 +3998,11 @@ impl SaveDir {
             self.datafix_context
                 .get_or_init(|| DatafixContext::of(&self.root))
                 .as_ref()
-        })
+        })?;
+        if self.backend.is_some() && folder == Folder::Region {
+            validate_saved_chunk_header(record)?;
+        }
+        Ok(())
     }
     pub fn set_provenance(&self, active: bool) {
         self.provenance
@@ -3864,7 +4029,7 @@ impl SaveDir {
         Ok(self.decode_full_chunk(&root, registry, biomes))
     }
     /// `load`, telling a chunk that isn't saved as a full chunk (`Ok(None)`) from a read that
-    /// failed (`Err`): a later read may succeed.
+    /// failed (`Err`): a later Anvil read may succeed.
     fn try_load(
         &self,
         x: i32,
@@ -3875,9 +4040,8 @@ impl SaveDir {
         let root = if let Some(backend) = &self.backend {
             match self
                 .backend_chunk(backend.as_ref(), x, z, registry, biomes, false)
-                .map_err(|e| {
-                    crate::chunk_io::report_load_failure(&self.root, x, z, &e);
-                })? {
+                .map_err(|e| self.report_read_failure("region", x, z, &e))?
+            {
                 Some(BackendChunk::Chunk(chunk)) => return Ok(Some(*chunk)),
                 Some(BackendChunk::Tag(root)) => root,
                 None => return Ok(None),
@@ -3888,7 +4052,24 @@ impl SaveDir {
             };
             root
         };
-        Ok(self.decode_full_chunk(&root, registry, biomes))
+        let Some(chunk) = self.decode_full_chunk(&root, registry, biomes) else {
+            if self.backend.is_some()
+                && root
+                    .tag
+                    .get("Status")
+                    .and_then(|tag| ChunkStatus::from_nbt(tag).ok())
+                    == Some(ChunkStatus::Full)
+            {
+                self.report_read_failure("region", x, z, &"invalid native full chunk record");
+                return Err(());
+            }
+            return Ok(None);
+        };
+        if self.backend.is_some() && (chunk.x, chunk.z) != (x, z) {
+            self.report_read_failure("region", x, z, &"invalid native chunk coordinates");
+            return Err(());
+        }
+        Ok(Some(chunk))
     }
     fn decode_full_chunk(
         &self,
@@ -3896,13 +4077,17 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Option<Chunk> {
-        let tables = self.tables.get().map(|t| &**t);
-        let mut chunk = crate::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
-            decode_with(root, registry, biomes, tables, self.shape.column())
-        })?;
-        load_light(&root.tag, &mut chunk, self.shape.sky_light);
-        chunk.entities = horizon_world::chunk::legacy_entities(&root.tag);
-        Some(chunk)
+        crate::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
+            decode_saved_full(
+                root,
+                &BackendContext {
+                    registry,
+                    biomes,
+                    tables: self.tables.get().map(|tables| &**tables),
+                    shape: self.shape,
+                },
+            )
+        })
     }
     /// Read a pending snapshot instead of consulting the backend if a write is queued.
     fn backend_chunk(
@@ -3952,6 +4137,7 @@ impl SaveDir {
         match &self.backend {
             Some(backend) => self
                 .backend_chunk(backend.as_ref(), x, z, registry, biomes, true)
+                .inspect_err(|e| self.report_read_failure("region", x, z, e))
                 .ok()?,
             None => self.far_record(x, z).map(BackendChunk::Tag),
         }
@@ -3989,7 +4175,25 @@ impl SaveDir {
     ) -> Option<SavedProto> {
         let root = self.read_record("region", x, z)?;
         let tables = self.tables.get().map(|t| &**t);
-        decode_proto(&root, registry, biomes, tables, self.shape.column())
+        let Some(proto) = decode_proto(&root, registry, biomes, tables, self.shape.column()) else {
+            if self.backend.is_some()
+                && root
+                    .tag
+                    .get("Status")
+                    .and_then(|tag| ChunkStatus::from_nbt(tag).ok())
+                    .is_some_and(|status| {
+                        (ChunkStatus::Terrain..ChunkStatus::Full).contains(&status)
+                    })
+            {
+                self.report_read_failure("region", x, z, &"invalid native proto chunk record");
+            }
+            return None;
+        };
+        if self.backend.is_some() && (proto.column.x, proto.column.z) != (x, z) {
+            self.report_read_failure("region", x, z, &"invalid native proto coordinates");
+            return None;
+        }
+        Some(proto)
     }
     /// Queue proto chunks for the writer thread; loads see them meanwhile.
     pub fn save_protos(
@@ -4028,21 +4232,24 @@ impl SaveDir {
     /// `failed_entity_reads`, so a later entity save skips the chunk instead
     /// of deleting the stored record by writing this empty list over it. A
     /// successful read, present or absent, clears the mark: the next read is
-    /// authoritative again.
+    /// authoritative again. This never clears a native backend's world-wide
+    /// write stop, including when a present record has no valid entity list.
     pub fn load_entities(&self, x: i32, z: i32) -> Vec<Tag> {
-        let mut out = Vec::new();
-        match self.try_read_record("entities", x, z) {
-            Ok(root) => {
-                self.forget_entity_read_failure(x, z);
-                if let Some(root) = root
-                    && let Some(Tag::List(list)) = root.tag.get("Entities")
-                {
-                    out.extend(list.iter().cloned());
-                }
+        let Ok(root) = self.try_read_record("entities", x, z) else {
+            self.note_entity_read_failure(x, z);
+            return Vec::new();
+        };
+        let entities = match root.as_ref().and_then(|root| root.tag.get("Entities")) {
+            Some(Tag::List(list)) => list.clone(),
+            _ if root.is_some() && self.backend.is_some() => {
+                self.report_read_failure("entities", x, z, &"invalid saved entity list");
+                self.note_entity_read_failure(x, z);
+                return Vec::new();
             }
-            Err(()) => self.note_entity_read_failure(x, z),
-        }
-        out
+            _ => Vec::new(),
+        };
+        self.forget_entity_read_failure(x, z);
+        entities
     }
     fn note_entity_read_failure(&self, x: i32, z: i32) {
         self.failed_entity_reads
@@ -4261,8 +4468,8 @@ impl SaveDir {
     /// Copy the region, entity and point-of-interest files that hold any of `chunks`, and the
     /// `.mcc` files of those chunks, into `backups/delete_chunks/<stamp>/<folder>/` of this
     /// dimension folder, after the writer has put everything queued on disk. The copy is
-    /// refused whole when `chunks` span more than `max_regions` regions. Returns how many
-    /// files were copied.
+    /// refused whole when `chunks` span more than `max_regions` regions, and for a level on
+    /// native storage, which has no region files to copy. Returns how many files were copied.
     pub fn back_up_chunks(
         &self,
         chunks: &[(i32, i32)],
@@ -4277,6 +4484,14 @@ impl SaveDir {
                 regions.len()
             )
             .into());
+        }
+        if self.backend.is_some() {
+            // Region files are an Anvil layout: a backend's records are not in them, so copying
+            // them would back up nothing and let the erase go ahead.
+            return Err(
+                "chunk backups need Anvil region files; this level uses native chunk storage"
+                    .into(),
+            );
         }
         self.flush()?;
         let base = self.root.join("backups").join("delete_chunks");
@@ -4344,6 +4559,25 @@ impl SaveDir {
 
 pub fn read_dat(path: &Path) -> Option<Tag> {
     try_read_dat(path).ok()
+}
+/// Reads a `.dat` file under [`Limits::saved`] and returns both its raw on-disk
+/// bytes and its decoded root tag in a single bounded read.
+pub fn try_read_dat_with_bytes(path: &Path) -> std::result::Result<(Vec<u8>, Tag), DatIssue> {
+    // The stored size may exceed the decoded cap by gzip's overhead (see
+    // `Limits::max_stored_bytes`); the decoded cap applies after inflation.
+    let bytes = read_dat_bytes(path, Limits::saved().max_stored_bytes())?;
+    let inflated;
+    let raw: &[u8] = match Compression::Gzip.decode(&bytes, Limits::saved().max_bytes) {
+        Ok(raw) => {
+            inflated = raw;
+            &inflated
+        }
+        Err(_) => &bytes,
+    };
+    let tag = crate::recipe_book::read_saved(raw)
+        .map(|(named, _)| named.tag)
+        .map_err(|e| DatIssue::Unreadable(e.to_string()))?;
+    Ok((bytes, tag))
 }
 /// `PlayerDataStorage.load`: a player file (`players/data/<uuid>.dat`), brought to the current
 /// version by `DataFixTypes.PLAYER.updateToCurrentVersion` as it is read. A world 26.3 has opened
@@ -4417,6 +4651,12 @@ fn read_dat_bytes(path: &Path, max: usize) -> std::result::Result<Vec<u8>, DatIs
         std::io::ErrorKind::NotFound => DatIssue::Missing,
         _ => DatIssue::Unreadable(e.to_string()),
     })?;
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > max as u64)
+    {
+        return Err(DatIssue::Unreadable("file too large".into()));
+    }
     let mut bytes = Vec::new();
     file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
@@ -4429,16 +4669,7 @@ fn read_dat_bytes(path: &Path, max: usize) -> std::result::Result<Vec<u8>, DatIs
 
 /// `read_dat`, with why the file did not read.
 fn try_read_dat(path: &Path) -> std::result::Result<Tag, DatIssue> {
-    // The stored size may exceed the decoded cap by gzip's overhead (see
-    // `Limits::max_stored_bytes`); the decoded cap applies after inflation.
-    let bytes = read_dat_bytes(path, Limits::saved().max_stored_bytes())?;
-    let raw = match Compression::Gzip.decode(&bytes, Limits::saved().max_bytes) {
-        Ok(raw) => raw,
-        Err(_) => bytes,
-    };
-    crate::recipe_book::read_saved(&raw)
-        .map(|(named, _)| named.tag)
-        .map_err(|e| DatIssue::Unreadable(e.to_string()))
+    try_read_dat_with_bytes(path).map(|(_, tag)| tag)
 }
 /// What `LevelStorageAccess.collectIssues` finds wrong with a level.dat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4448,11 +4679,318 @@ pub enum DatIssue {
     /// It exists but does not read as a level: why.
     Unreadable(String),
 }
+
+pub use horizon_world::world_storage::{
+    CONVERT_JOURNAL, NATIVE_LEVEL, NATIVE_STORE, StoreDir, conversion_journal_target,
+    has_conversion_journal, is_native as is_native_world, is_native_store_dir, is_own_native_store,
+    require_no_conversion_journal, store_dir_kind,
+};
+const NATIVE_GUARD_SERIES: &str = "horizon:native";
+const NATIVE_GUARD_VERSION: i32 = 0;
+const NATIVE_INITIALIZING: &str = "HorizonNativeInitializing";
+
+/// Validate the POI schema shared by native loading and offline conversion.
+pub fn validate_saved_poi_sections(record: &NamedTag) -> Result<()> {
+    if !matches!(record.tag.get("Sections"), Some(Tag::Compound(sections))
+        if sections.values().all(|section| matches!(section, Tag::Compound(_))
+            && matches!(section.get("Records"), None | Some(Tag::List(_)))))
+    {
+        return Err("invalid saved POI sections".into());
+    }
+    Ok(())
+}
+
+/// Validate the terrain fields shared by native loading and offline conversion.
+pub fn validate_saved_chunk_header(record: &NamedTag) -> Result<ChunkStatus> {
+    let status = ChunkStatus::from_nbt(
+        record
+            .tag
+            .get("Status")
+            .ok_or("missing saved chunk status")?,
+    )?;
+    if !matches!(
+        record
+            .tag
+            .get("structures")
+            .and_then(|tag| tag.get("starts")),
+        Some(Tag::Compound(_))
+    ) {
+        return Err("invalid saved structure starts".into());
+    }
+    Ok(status)
+}
+
+pub fn level_dat_path(world: &Path) -> PathBuf {
+    world.join(if is_native_world(world) {
+        NATIVE_LEVEL
+    } else {
+        "level.dat"
+    })
+}
+
+pub fn read_current_level_dat(world: &Path) -> Option<Tag> {
+    read_dat(&level_dat_path(world))
+}
+
+/// Decide whether dedicated startup can write new-world settings.
+pub fn dedicated_world_needs_creation(world: &Path) -> Result<bool> {
+    require_no_conversion_journal(world)?;
+    let native = is_native_world(world);
+    let level_dat = world.join("level.dat");
+    let has_store = has_native_store(&world.join("dimensions"), native)?;
+    if native {
+        if let Some(issue) = level_dat_issue(world, false) {
+            return Err(format!(
+                "{}: invalid native world metadata: {issue:?}",
+                world.display()
+            )
+            .into());
+        }
+        if let Some(version) = incompatible_version(world) {
+            return Err(format!(
+                "{}: incompatible native world version {version:?}",
+                world.display()
+            )
+            .into());
+        }
+        if !has_store && !pending_native_guard(world) {
+            return Err(format!(
+                "{}: native world has no native dimension store",
+                world.display()
+            )
+            .into());
+        }
+    } else if native_creation_needs_metadata(world)? {
+        return Ok(true);
+    } else if has_store
+        || read_dat(&level_dat).as_ref().is_some_and(is_native_guard)
+        || [world.to_owned(), world.join("DIM-1"), world.join("DIM1")]
+            .iter()
+            .any(|root| fs::symlink_metadata(root.join(NATIVE_STORE)).is_ok())
+    {
+        return Err(format!("{}: native world metadata is missing", world.display()).into());
+    }
+    Ok(!native && !level_dat.exists())
+}
+
+/// In a native world an empty store still counts: it is a dimension opened before its first save.
+fn has_native_store(path: &Path, native_world: bool) -> std::io::Result<bool> {
+    scan_dimension_storage(path, 0, false, native_world)
+}
+
+fn is_converter_sidecar(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name == "chunks.horizon.backup" || name.starts_with(".chunk-convert-staging-")
+    })
+}
+
+fn scan_dimension_storage(
+    path: &Path,
+    depth: usize,
+    journals: bool,
+    native_world: bool,
+) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => (),
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let mut found = false;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let path = entry.path();
+        if depth >= 2
+            && journals
+            && matches!(
+                name.to_str(),
+                Some(".chunk-convert-to-native" | ".chunk-convert-to-anvil")
+            )
+        {
+            found = true;
+        } else if depth >= 2 && name == NATIVE_STORE {
+            if !kind.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a native store directory",
+                    path.display()
+                )));
+            }
+            match store_dir_kind(&path)? {
+                StoreDir::Native => found = true,
+                StoreDir::Empty => found |= native_world,
+                StoreDir::Dimension => {
+                    found |= scan_dimension_storage(&path, depth + 1, journals, native_world)?;
+                }
+            }
+        } else if kind.is_dir() && !(depth >= 2 && is_converter_sidecar(&name)) {
+            found |= scan_dimension_storage(&path, depth + 1, journals, native_world)?;
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn require_anvil_upload(world: &Path) -> Result<()> {
+    horizon_world::world_storage::require_anvil(world, "upload to Realms")?;
+    if read_dat(&world.join("level.dat"))
+        .as_ref()
+        .is_some_and(is_native_guard)
+        || [world.to_owned(), world.join("DIM-1"), world.join("DIM1")]
+            .iter()
+            .any(|root| {
+                [
+                    NATIVE_STORE,
+                    CONVERT_JOURNAL,
+                    ".chunk-convert-to-native",
+                    ".chunk-convert-to-anvil",
+                ]
+                .iter()
+                .any(|name| fs::symlink_metadata(root.join(name)).is_ok())
+            })
+        || scan_dimension_storage(&world.join("dimensions"), 0, true, false)?
+    {
+        return Err(format!("Cannot upload to Realms: {} uses native Horizon chunk storage or has a pending conversion", world.display()).into());
+    }
+    Ok(())
+}
+
+pub fn is_native_guard(root: &Tag) -> bool {
+    root.get("Data").is_some_and(|data| {
+        data.get("version") == Some(&Tag::Int(NATIVE_GUARD_VERSION))
+            && data
+                .get("Version")
+                .and_then(|version| text(version.get("Series")))
+                .as_deref()
+                == Some(NATIVE_GUARD_SERIES)
+    })
+}
+
+fn pending_native_guard(world: &Path) -> bool {
+    read_dat(&world.join("level.dat")).is_some_and(|root| {
+        is_native_guard(&root)
+            && root
+                .get("Data")
+                .and_then(|data| data.get(NATIVE_INITIALIZING))
+                == Some(&Tag::Byte(1))
+    })
+}
+
+pub fn native_creation_needs_metadata(world: &Path) -> Result<bool> {
+    if is_native_world(world) || !pending_native_guard(world) {
+        return Ok(false);
+    }
+    validate_native_guard(world)?;
+    require_empty_chunk_storage(world)?;
+    Ok(true)
+}
+
+fn finish_native_creation(world: &Path) -> Result<()> {
+    if pending_native_guard(world) {
+        write_dat_atomic(&world.join("level.dat"), native_guard(false))?;
+    }
+    Ok(())
+}
+
+/// Check the vanilla guard before opening a store. A vanilla recovery candidate is unsafe.
+pub fn validate_native_guard(world: &Path) -> Result<()> {
+    if !read_dat(&world.join("level.dat"))
+        .as_ref()
+        .is_some_and(is_native_guard)
+    {
+        return Err(format!(
+            "{}: native chunk storage needs its level.dat guard",
+            world.display()
+        )
+        .into());
+    }
+    match fs::symlink_metadata(world.join("level.dat_old")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(format!(
+            "{}: level.dat_old is unsafe in a native world",
+            world.display()
+        )
+        .into()),
+    }
+}
+
+/// Write or atomically replace `level.dat` with the native guard placeholder, synced to disk.
+/// Refuses if `level.dat_old` exists, since vanilla's recovery screen would restore it.
+pub fn write_native_guard(world: &Path) -> Result<()> {
+    match fs::symlink_metadata(world.join("level.dat_old")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(format!(
+                "{}: remove level.dat_old before writing the native level.dat guard",
+                world.display()
+            )
+            .into());
+        }
+    }
+    let level_dat = world.join("level.dat");
+    match fs::symlink_metadata(&level_dat) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!("{}: level.dat is not a regular file", world.display()).into());
+        }
+        Ok(_) => {}
+    }
+    write_dat_atomic(&level_dat, native_guard(false))?;
+    Ok(())
+}
+
+fn write_level_guard(world: &Path) -> Result<()> {
+    for file in ["level.dat", "level.dat_old", NATIVE_LEVEL] {
+        match fs::symlink_metadata(world.join(file)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(format!("{} already has {file}", world.display()).into()),
+        }
+    }
+    write_dat_atomic(&world.join("level.dat"), native_guard(true))
+}
+
+fn native_guard(initializing: bool) -> Tag {
+    Tag::compound([(
+        "Data",
+        Tag::compound([
+            ("version", Tag::Int(NATIVE_GUARD_VERSION)),
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            (NATIVE_INITIALIZING, Tag::Byte(i8::from(initializing))),
+            (
+                "Version",
+                Tag::compound([
+                    ("Series", string(NATIVE_GUARD_SERIES)),
+                    ("Name", string("Horizon native chunk storage")),
+                ]),
+            ),
+        ]),
+    )])
+}
+
+pub fn write_level_dat(world: &Path, root: Tag) -> Result<()> {
+    require_no_conversion_journal(world)?;
+    if is_native_world(world) {
+        validate_native_guard(world)?;
+        return write_dat_atomic(&world.join(NATIVE_LEVEL), root);
+    }
+    let path = world.join("level.dat");
+    if read_dat(&path).as_ref().is_some_and(is_native_guard) {
+        return Err(
+            "Native level metadata is missing; refusing to replace the level.dat guard".into(),
+        );
+    }
+    write_dat(&path, root)
+}
+
 /// `LevelVersion.parse` + `LevelStorageSource.makeLevelSummary`'s gate: the
 /// `Data` compound's `version` (`asInt(0)` when absent or not a number —
 /// 19132 for the Region format, 19133 for Anvil), anything else throws
 /// `Unknown data version: <hex>` there.
-pub(crate) fn level_data_version(data: &Tag) -> Option<i32> {
+pub fn level_data_version(data: &Tag) -> Option<i32> {
     match number(data.get("version")).unwrap_or(0) as i32 {
         version @ (19132 | 19133) => Some(version),
         _ => None,
@@ -4468,8 +5006,28 @@ pub fn level_dat_issue(dir: &Path, old: bool) -> Option<DatIssue> {
 
 /// Read the storage version from the file being opened, including after a restore.
 pub(crate) fn level_dat_version(dir: &Path, old: bool) -> std::result::Result<i32, DatIssue> {
-    let file = if old { "level.dat_old" } else { "level.dat" };
-    let root = try_read_dat(&dir.join(file))?;
+    if let Err(error) = require_no_conversion_journal(dir) {
+        return Err(DatIssue::Unreadable(error.to_string()));
+    }
+    if is_native_world(dir) {
+        if old {
+            return Err(DatIssue::Missing);
+        }
+        if let Err(error) = validate_native_guard(dir) {
+            return Err(DatIssue::Unreadable(error.to_string()));
+        }
+    }
+    let path = if old {
+        dir.join("level.dat_old")
+    } else {
+        level_dat_path(dir)
+    };
+    let root = try_read_dat(&path)?;
+    // A crash between the guard and the first native metadata write leaves
+    // version 0 by design. Only a verified, empty creation can resume.
+    if !old && is_native_guard(&root) && native_creation_needs_metadata(dir).unwrap_or(false) {
+        return Ok(19133);
+    }
     let Some(data @ Tag::Compound(_)) = root.get("Data") else {
         return Err(DatIssue::Unreadable("Invalid root tag".into()));
     };
@@ -4485,7 +5043,9 @@ pub(crate) fn level_dat_version(dir: &Path, old: bool) -> std::result::Result<i3
 /// level.dat_old is a world not made yet, not a broken one.
 pub fn level_data_needs_recovery(world: &Path) -> Option<DatIssue> {
     match level_dat_issue(world, false)? {
-        DatIssue::Missing if !world.join("level.dat_old").exists() => None,
+        DatIssue::Missing if !is_native_world(world) && !world.join("level.dat_old").exists() => {
+            None
+        }
         issue => Some(issue),
     }
 }
@@ -4495,6 +5055,14 @@ pub fn level_data_needs_recovery(world: &Path) -> Option<DatIssue> {
 /// success even when level.dat_old could not be moved in; here the broken
 /// level.dat goes back and the failure is reported.
 pub fn restore_level_data_from_old(dir: &Path) -> bool {
+    if has_conversion_journal(dir)
+        || is_native_world(dir)
+        || read_current_level_dat(dir)
+            .as_ref()
+            .is_some_and(is_native_guard)
+    {
+        return false;
+    }
     let (current, latest) = (dir.join("level.dat"), dir.join("level.dat_old"));
     let backup = dir.join(format!("level.dat_corrupted_{}", backup_stamp()));
     if current.exists() && fs::rename(&current, &backup).is_err() {
@@ -4517,14 +5085,19 @@ fn backup_stamp() -> String {
 /// (`restoreLevelDataFromOld`). Whether it did; `false` leaves the world as it was, for the
 /// caller to refuse (both files broken, or nothing to fall back to).
 pub fn fall_back_to_level_dat_old(world: &Path) -> bool {
-    level_dat_issue(world, false).is_some()
+    !has_conversion_journal(world)
+        && level_dat_issue(world, false).is_some()
         && world.join("level.dat_old").exists()
         && level_dat_issue(world, true).is_none()
         && restore_level_data_from_old(world)
 }
 /// `LevelStorageSource.readLevelDataTagFixed`: level.dat, else level.dat_old.
 fn read_level_dat(dir: &Path) -> Option<Tag> {
-    read_dat(&dir.join("level.dat")).or_else(|| read_dat(&dir.join("level.dat_old")))
+    read_current_level_dat(dir).or_else(|| {
+        (!is_native_world(dir))
+            .then(|| read_dat(&dir.join("level.dat_old")))
+            .flatten()
+    })
 }
 /// `restoreLevelDataFromOld`: an unreadable level.dat is kept as
 /// `level.dat_corrupted_<time>` and level.dat_old takes its place, so the next
@@ -4603,19 +5176,33 @@ pub fn write_dat_durable(path: &Path, tag: Tag) -> Result<()> {
 
 /// `bytes` written to `path` through `<name>_new` and a rename, synced to the disk as
 /// [`write_dat_durable`] syncs: never a half-written file in place.
+///
+/// Whatever is already at `<name>_new` (a file left by a crash, or a symbolic link) is
+/// unlinked, never opened or followed, and the new file is created there exclusively, so a
+/// link cannot send the write to another file. A folder at `<name>_new` fails the write and
+/// leaves `path` as it was. When writing or renaming fails, the file created at `<name>_new`
+/// is removed again.
 pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(write_durable_io(path, bytes)?)
 }
 
 /// [`write_durable`], keeping the operating system's error (its kind and code).
 pub fn write_durable_io(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
     let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
     let temporary = path.with_file_name(format!("{file}_new"));
-    horizon_core::no_follow::write(&temporary, bytes, true)?;
-    fs::rename(&temporary, path)?;
+    let mut file = horizon_core::no_follow::create(&temporary)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     sync_folder(path)
 }
 
@@ -4638,15 +5225,22 @@ fn sync_folder(path: &Path) -> std::io::Result<()> {
 }
 
 fn write_dat_as(path: &Path, tag: Tag, durable: bool) -> Result<()> {
-    let bytes = nbt::write_named(
+    write_dat_bytes(path, &encode_dat(tag)?, durable)
+}
+
+fn write_dat_atomic(path: &Path, tag: Tag) -> Result<()> {
+    write_durable(path, &Compression::Gzip.encode(&encode_dat(tag)?)?)
+}
+
+fn encode_dat(tag: Tag) -> Result<Vec<u8>> {
+    Ok(nbt::write_named(
         &NamedTag {
             name: "".into(),
             tag,
         },
         Limits::saved(),
     )
-    .map_err(|e| e.to_string())?;
-    write_dat_bytes(path, &bytes, durable)
+    .map_err(|e| e.to_string())?)
 }
 
 fn write_dat_bytes(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
@@ -4706,21 +5300,7 @@ fn put_in_place(path: &Path, temporary: &Path) -> Result<()> {
 }
 mod saved_data;
 use saved_data::{read_saved_data, saved_data_path, write_saved_data};
-/// The world's generator settings: world_gen_settings.dat (26.3) or
-/// level.dat's Data.WorldGenSettings.
-pub fn world_gen_settings(world: &Path) -> Option<Tag> {
-    // A world still to be file-fixed has them in level.dat in an older shape: they are read as
-    // the fixes would leave them, so the questions on opening it are the same ones.
-    if let Ok(Some(settings)) = horizon_world::datafix::files::current_world_gen_settings(world) {
-        return Some(settings);
-    }
-    read_saved_data(world, "world_gen_settings").or_else(|| {
-        read_dat(&world.join("level.dat"))?
-            .get("Data")?
-            .get("WorldGenSettings")
-            .cloned()
-    })
-}
+
 include!("save/preset_saved.rs");
 pub use horizon_client_core::uuid::{uuid_from_text, uuid_text};
 /// A random (version 4) UUID as vanilla's four-int form.
@@ -4997,41 +5577,11 @@ pub struct WorldGen {
 impl WorldGen {
     /// A saved world's choices, from its `world_gen_settings`.
     pub fn read(world: &Path) -> Option<Self> {
-        let settings = world_gen_settings(world)?;
-        let flag = |key: &str, default: bool| number(settings.get(key)).map_or(default, |v| v != 0);
-        let generator = settings
-            .get("dimensions")
-            .and_then(|d| d.get("minecraft:overworld"))
-            .and_then(|o| o.get("generator"));
-        Some(Self {
-            preset: generator.map_or(WorldPreset::Normal, WorldPreset::of_generator),
-            structures: flag("generate_structures", true),
-            bonus_chest: flag("bonus_chest", false),
-        })
+        world_gen_settings(world).map(|s| Self::from_settings(&s))
     }
-    /// The bundled world preset a saved world's overworld was generated
-    /// with, from its generator: `minecraft:amplified` and
-    /// `minecraft:large_biomes` by their noise settings, and
-    /// `minecraft:single_biome_surface` by a fixed biome source. Anything
-    /// else (and any world without settings) is `minecraft:normal`.
+    /// The bundled world preset a saved world's overworld was generated with.
     pub fn preset(world: &Path) -> &'static str {
-        let settings = world_gen_settings(world);
-        let generator = settings
-            .as_ref()
-            .and_then(|s| s.get("dimensions"))
-            .and_then(|d| d.get("minecraft:overworld"))
-            .and_then(|o| o.get("generator"));
-        let noise = text(generator.and_then(|g| g.get("settings")));
-        let fixed_biome = generator
-            .and_then(|g| g.get("biome_source"))
-            .and_then(|b| text(b.get("type")))
-            .is_some_and(|t| t == "minecraft:fixed");
-        match noise.as_deref() {
-            Some("minecraft:amplified") => "minecraft:amplified",
-            Some("minecraft:large_biomes") => "minecraft:large_biomes",
-            Some("minecraft:overworld") if fixed_biome => "minecraft:single_biome_surface",
-            _ => "minecraft:normal",
-        }
+        Self::preset_from_settings(world_gen_settings(world).as_ref())
     }
 }
 impl Default for WorldGen {
@@ -5046,6 +5596,7 @@ impl Default for WorldGen {
 /// Replaces the seed of an existing world's `world_gen_settings`, keeping its options and dimensions. A world with no
 /// such file gets a default one with `seed`.
 pub fn write_world_seed(dir: &Path, seed: i64) -> Result<()> {
+    require_no_conversion_journal(dir)?;
     match read_saved_data(dir, "world_gen_settings") {
         Some(Tag::Compound(mut settings)) => {
             settings.insert("seed".into(), Tag::Long(seed));
@@ -5064,6 +5615,9 @@ include!("save/preset_generation.rs");
 pub struct Level {
     pub name: String,
     pub seed: i64,
+    /// Validated generator-settings snapshot kept in memory through startup and
+    /// written on the first save when `world_gen_settings.dat` is missing or invalid.
+    pub world_gen_settings: Option<Tag>,
     pub creative: bool,
     /// The game mode id (0 survival, 1 creative, 2 adventure, 3 spectator);
     /// `creative` wins when the two disagree.
@@ -5289,11 +5843,11 @@ impl Level {
     ) -> Option<Self> {
         Self::read_root(dir, read_level_dat(dir)?, registry)
     }
-    /// `read` from level.dat alone, without the level.dat_old fallback: what the world list reads.
+    /// Read the current world metadata without falling back to level.dat_old.
     /// `readLevelSummary`: a `Data.version` `makeLevelSummary` rejects makes the
     /// world a corrupted summary, which read+Data alone would miss.
     pub fn read_summary(dir: &Path) -> Option<Self> {
-        let root = read_dat(&dir.join("level.dat"))?;
+        let root = read_current_level_dat(dir)?;
         if !matches!(root.get("Data"), Some(data @ Tag::Compound(_)) if level_data_version(data).is_some())
         {
             return None;
@@ -5309,6 +5863,9 @@ impl Level {
         root: Tag,
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
     ) -> Option<Self> {
+        if is_native_guard(&root) {
+            return None;
+        }
         let data = root.get("Data")?;
         let n = |t: Option<&Tag>| number(t).unwrap_or(0);
         let mut level = Self {
@@ -5906,6 +6463,14 @@ impl Level {
     pub fn write(&mut self, dir: &Path) -> Result<()> {
         self.write_internal(dir, true, false, false)
     }
+
+    /// Initialize metadata before opening the first native dimension. Failure leaves no store.
+    pub fn write_new_native(&mut self, dir: &Path) -> Result<()> {
+        if !native_creation_needs_metadata(dir)? {
+            write_level_guard(dir)?;
+        }
+        self.write_level_files(dir, true, false, false, true)
+    }
     /// Dedicated servers save connected players separately.
     pub fn write_without_player(&mut self, dir: &Path) -> Result<()> {
         self.write_internal(dir, false, false, false)
@@ -5943,9 +6508,36 @@ impl Level {
         upload: bool,
         keep_legacy_player: bool,
     ) -> Result<()> {
+        require_no_conversion_journal(dir)?;
+        let native = is_native_world(dir);
+        if upload {
+            horizon_world::world_storage::require_anvil(dir, "upload to Realms")?;
+        }
+        if native {
+            validate_native_guard(dir)?;
+        }
+        self.write_level_files(dir, write_player, upload, keep_legacy_player, native)
+    }
+
+    fn write_level_files(
+        &mut self,
+        dir: &Path,
+        write_player: bool,
+        upload: bool,
+        keep_legacy_player: bool,
+        native: bool,
+    ) -> Result<()> {
         fs::create_dir_all(dir)?;
-        restore_level_dat(dir);
-        let mut root = compound_or_empty(read_dat(&dir.join("level.dat")));
+        if !native {
+            restore_level_dat(dir);
+        }
+        let path = dir.join(if native { NATIVE_LEVEL } else { "level.dat" });
+        let mut root = compound_or_empty(read_dat(&path));
+        if is_native_guard(&root) {
+            return Err(
+                "Native level metadata is missing; refusing to replace the level.dat guard".into(),
+            );
+        }
         let legacy = root
             .get("Data")
             .is_some_and(|d| d.get("Player").is_some() || d.get("WorldGenSettings").is_some());
@@ -6147,8 +6739,10 @@ impl Level {
             put(&mut clocks, "minecraft:the_end", end);
             write_saved_data(dir, "world_clocks", clocks);
         }
-        if legacy || !saved_data_path(dir, "world_gen_settings").exists() {
-            write_world_gen_settings(dir, self.seed, WorldGen::default())?;
+        let has_valid_gen = read_saved_data(dir, "world_gen_settings")
+            .is_some_and(|s| valid_world_gen_settings(&s));
+        if legacy || !has_valid_gen {
+            self.write_world_gen_snapshot(dir)?;
         }
         if !saved_data_path(dir, "game_rules").exists() || !self.game_rules.is_empty() {
             // Preserve other namespaces even when their mod is not currently loaded.
@@ -6208,8 +6802,11 @@ impl Level {
             self.write_player(dir)?;
         }
         put(&mut root, "Data", data);
-        write_dat(&dir.join("level.dat"), root)?;
-        Ok(())
+        if native {
+            write_dat_atomic(&path, root)
+        } else {
+            write_dat(&path, root)
+        }
     }
 }
 /// Loads saved chunks before falling back to generation.
@@ -6591,6 +7188,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         if let Err(e) = self
             .save
             .save_protos(saved, self.registry.registry, &self.biomes)
+            && !e.is::<StorageFailed>()
         {
             log::warn!("Horizon: failed to save proto chunks: {e}");
         }
@@ -6605,7 +7203,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             .save
             .save_later(&[Arc::new(chunk)], self.registry.registry, &self.biomes)
             .and_then(|_| self.save.save_entities_later(vec![(key, entities)]));
-        if let Err(e) = saved {
+        if let Err(e) = saved
+            && !e.is::<StorageFailed>()
+        {
             log::warn!("Horizon: failed to save chunk {} {}: {e}", key.0, key.1);
         }
     }

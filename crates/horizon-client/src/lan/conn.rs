@@ -33,6 +33,7 @@ use horizon_protocol::{
     text::translatable,
 };
 use mod_api::{PayloadFrameStage, PayloadId, PayloadSendError};
+pub use payloads::{PreparedBundle, PreparedPayload};
 use std::{
     cell::Cell,
     net::TcpStream,
@@ -508,6 +509,7 @@ pub struct PlayerSender {
     wire: Option<Arc<Counters>>,
     /// Registry negotiation belongs to this live connection, never a process-wide UUID cache.
     pub datapack_offer: Option<Arc<[u8]>>,
+    pub(crate) data_map_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The plugin channels the client announced, in configuration and play.
     pub announced: Arc<super::announced_channels::AnnouncedChannels>,
     /// Its `horizon:levels` answer: its revision and the levels besides its own it can view.
@@ -614,6 +616,7 @@ impl PlayerSender {
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -660,6 +663,7 @@ impl PlayerSender {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -685,6 +689,7 @@ impl PlayerSender {
             payload_transport: Transport::empty(),
             hidden_cauldron_kind: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
@@ -750,49 +755,6 @@ impl PlayerSender {
             Some(version) => version.clientbound_body_down(state, body),
             None => Some(body),
         }
-    }
-    /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
-    /// its wire identifier must already be included in `body`.
-    pub fn prepare_payload(
-        &self,
-        body: Vec<u8>,
-        id: &PayloadId,
-    ) -> Result<PreparedPayload, PayloadSendError> {
-        let To::Pool(outbox, _) = &self.to else {
-            return Err(PayloadSendError::Disconnected);
-        };
-        if !outbox.alive() {
-            return Err(PayloadSendError::Disconnected);
-        }
-        let bytes = self
-            .framing
-            .contents_owned(body)
-            .map_err(|e| match e.frame_limit() {
-                Some(d) => PayloadSendError::FrameTooLarge {
-                    id: id.clone(),
-                    stage: match d.stage {
-                        horizon_protocol::frame::FrameSize::Encoded => PayloadFrameStage::Encoded,
-                        horizon_protocol::frame::FrameSize::Uncompressed => {
-                            PayloadFrameStage::Uncompressed
-                        }
-                    },
-                    size: d.size as u64,
-                    limit: d.limit as u64,
-                },
-                None => PayloadSendError::EncodeFailed(e.to_string()),
-            })?;
-        // Bookkeeping for PreparedPayload and the transaction's deferred journal record,
-        // including geometric journal growth (records are at most 256 bytes). This is
-        // retained-memory accounting, not a packet count or application-body cap.
-        let cost = io_pool::charge(bytes.capacity()).saturating_add(512);
-        if !self.reserve(cost) {
-            return Err(PayloadSendError::Backpressure);
-        }
-        Ok(PreparedPayload {
-            sender: self.clone(),
-            bytes: Some(bytes),
-            cost,
-        })
     }
     pub fn send(&self, body: Vec<u8>) {
         self.send_body(body.into());
@@ -1081,11 +1043,18 @@ impl PlayerSender {
             To::Pool(outbox, _) => outbox.send_from(bodies, None),
         }
     }
-    /// Queue a payload that waited for a ruling, with the charge it reserved.
+    /// Queue a payload (or bundle) that waited for a ruling, with the charge it reserved.
     fn publish_late(&self, payload: LatePayload) {
         if let To::Pool(outbox, _) = &self.to {
             // A refused payload gives its charge back itself, as it drops.
-            outbox.publish(payload.bytes, payload.cost);
+            match payload.body {
+                LatePayloadBody::Single(bytes, cost) => {
+                    outbox.publish(bytes, cost);
+                }
+                LatePayloadBody::Bundle(packets) => {
+                    outbox.publish_many(packets);
+                }
+            }
         }
     }
     /// Give back what a body that is not sent was charged.
@@ -1175,64 +1144,16 @@ fn unshared(held: Vec<Body>) -> Out {
     )
 }
 
-/// A prepared payload waiting for a ruling to end: its framed bytes, their charge and `at`, where
+/// A prepared payload or bundle waiting for a ruling to end: its framed bytes, their charge and `at`, where
 /// it sits in the staged order. `at` counts the packets `take_staged` has taken plus the bodies
 /// still held; taking those bodies remaps the held part to packets (see there).
 struct LatePayload {
     at: usize,
-    bytes: Vec<u8>,
-    cost: usize,
+    body: LatePayloadBody,
 }
-
-/// A transaction-owned packet. Dropping it cancels its retained-byte reservation.
-pub struct PreparedPayload {
-    sender: PlayerSender,
-    bytes: Option<Vec<u8>>,
-    cost: usize,
-}
-impl PreparedPayload {
-    /// Publish exactly the bytes prepared earlier, after the transaction commits.
-    pub fn publish(mut self) -> Result<(), PayloadSendError> {
-        let To::Pool(outbox, _) = &self.sender.to else {
-            unreachable!()
-        };
-        {
-            // Under the late list's lock, which `release_ruled` keeps until staging has ended.
-            let mut late = self
-                .sender
-                .late
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.sender.staging() {
-                // Packets wait for a ruling: this one waits behind exactly the ones sent before it.
-                if !outbox.alive() {
-                    return Err(PayloadSendError::Disconnected);
-                }
-                let bytes = self.bytes.take().expect("prepared bytes");
-                let at = self.sender.taken.load(Ordering::Relaxed) + self.sender.held().len();
-                late.push(LatePayload {
-                    at,
-                    bytes,
-                    cost: self.cost,
-                });
-                return Ok(());
-            }
-        }
-        self.sender.deliver_held();
-        let bytes = self.bytes.take().expect("prepared bytes");
-        if outbox.publish(bytes, self.cost) {
-            Ok(())
-        } else {
-            Err(PayloadSendError::Disconnected)
-        }
-    }
-}
-impl Drop for PreparedPayload {
-    fn drop(&mut self) {
-        if self.bytes.is_some() {
-            self.sender.pending.fetch_sub(self.cost, Ordering::Relaxed);
-        }
-    }
+enum LatePayloadBody {
+    Single(Vec<u8>, usize),
+    Bundle(Vec<(Vec<u8>, usize)>),
 }
 
 /// Hand every player's held packets to their network threads, waking each
@@ -2137,6 +2058,7 @@ struct Parts {
     info: ClientInformation,
     brand: String,
     datapack_offer: Option<Vec<u8>>,
+    data_map_generation: u64,
     channels: super::config_payloads::EngineChannels,
 }
 
@@ -2352,8 +2274,10 @@ fn configure(
                     return Err(negotiation_disconnect(c, error));
                 }
                 if payload_transport.epoch().is_none()
-                    && let Err(error) =
-                        payload_transport.accept(payload_negotiation.accepted().unwrap_or_default())
+                    && let Err(error) = payload_transport.accept_negotiated(
+                        payload_negotiation.accepted().unwrap_or_default(),
+                        payload_negotiation.peer_negotiated(),
+                    )
                 {
                     return Err(payload_disconnect(c, error));
                 }
@@ -2522,6 +2446,29 @@ fn configure(
             return Ok(None);
         }
     }
+    let mut data_map_generation = 0;
+    match crate::data_maps_net::server_step(brand == "horizon") {
+        crate::data_maps_net::Step::Nothing => {}
+        crate::data_maps_net::Step::Send(data) => {
+            data_map_generation = data.generation;
+            for data in crate::data_maps_net::chunks(&data.bytes)? {
+                send(
+                    c,
+                    cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::data_maps_net::CHANNEL.into(),
+                        data,
+                    }),
+                )?;
+            }
+        }
+        crate::data_maps_net::Step::Refuse(text) => {
+            let reason =
+                horizon_core::nbt::Tag::String(horizon_core::nbt::JavaString::from(text.as_str()));
+            let _ = send(c, cfg::Clientbound::Disconnect(cfg::Disconnect { reason }));
+            lost(shared, &format!("{name} ({})", uuid_string(uuid)), &text);
+            return Ok(None);
+        }
+    }
     for packet in sync.registry_packets(known_pack, &shared.config.levels) {
         send(c, cfg::Clientbound::RegistryData(packet))?;
     }
@@ -2624,6 +2571,7 @@ fn configure(
         info,
         brand,
         datapack_offer,
+        data_map_generation,
     }))
 }
 
@@ -3062,6 +3010,7 @@ fn play(
         payload_transport: parts.payload_transport.clone(),
         hidden_cauldron_kind: parts.hidden_cauldron_kind,
         datapack_offer: parts.datapack_offer.map(Into::into),
+        data_map_generation: Arc::new(parts.data_map_generation.into()),
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
@@ -3134,8 +3083,19 @@ fn play(
     let report = before_play
         .as_ref()
         .and_then(|before_play| shared.reached_play(before_play));
+    // ServerConnectionListener.startMemoryChannel: configureInMemoryPipeline adds no
+    // ReadTimeoutHandler (only the TCP listener's channels have one), so a memory connection
+    // (the integrated server's own player) never times out on a quiet or busy client.
+    // Its outbox is already uncapped for the same reason (`reserve_body`, `Outbox::new`'s
+    // `capped`): retention is the output queued while the client is stalled, and dropping
+    // it would corrupt the ordered stream while closing it would undo this exemption.
+    let timeout = if c.is_memory() {
+        Duration::MAX
+    } else {
+        READ_TIMEOUT
+    };
     let (socket, reader, writer) = c.detach();
-    io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
+    io_pool::adopt(socket, (reader, writer), outbox, session, timeout);
     // The minute's report, if reaching play made it due, waits until the socket is posted.
     if let Some(report) = report {
         shared.write_report(report);
@@ -6029,6 +5989,13 @@ mod tests {
         let mut c = conn(1, Some(7));
         assert!(matches!(answer(&mut c, 8), Verdict::Go));
         assert_eq!(c.watch.alive.load(Ordering::Relaxed), -1);
+        // keepConnectionAlive: a due keep-alive goes to another player, never to the owner.
+        let mut c = conn(2, None);
+        assert!(c.payload_tick(Instant::now()).is_some());
+        assert!(c.sent_at.is_some());
+        let mut c = conn(1, None);
+        assert!(c.payload_tick(Instant::now()).is_none());
+        assert!(c.sent_at.is_none());
     }
 
     /// `ServerCommonPacketListenerImpl.handleCookieResponse`: the server asks for no cookie, so a
@@ -6149,6 +6116,7 @@ mod outgoing_budget_tests {
             ),
             wire: None,
             datapack_offer: None,
+            data_map_generation: Arc::default(),
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,

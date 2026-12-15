@@ -142,7 +142,7 @@ hooks can run on any loading thread; item default changes must be identical on e
 A few hooks do not run on the thread that ticks the world, and their docs say so. The mesher asks the
 `SectionGeometry`, colour resolver and tint source a mod registers (`add_section_geometry`, `register_color_resolvers`,
 `register_block_tint_sources`) on its worker threads, and a `SkinProcessor` (`register_skin_processors`) runs on the
-skin download workers. The worldgen Part methods (`alter_ground`, `rotate`,
+skin download workers. The worldgen Part methods (`alter_ground`, `mirror`, `rotate`,
 `on_tree_grow`) run on the worldgen worker threads as well as the server thread, and `block_entity_update_tag` runs on
 another thread for a saved chunk sent past the view distance. These get no `Host` that writes, or none at all, so
 keep no mutable state in them that another thread could reach. The worldgen Part methods' `WorldgenHost` reads the
@@ -183,8 +183,14 @@ integrated client, whose server already updated the shared static data. Installi
 announces the bound defaults; it does not rebind those defaults.
 
 `LevelHost` has no random access: a draw from a read-only hook inside a level write would shift the level's random sequence away from vanilla's order. A hook that may draw is given a `LevelRandomHost`.
+`LevelRandomHost::with_random` draws from the level on the side running the hook.
+On the server it advances the same stream as `LevelRef::with_random`. On the client
+it advances the stream used by client effects and local sounds, even in single player.
+Client draws never advance the server's stream, so don't assume both sides draw the
+same value when predicting movement.
+
 `LevelRandomHost` provides vanilla's `Level.random` so
-mod draws come in vanilla's order. `LevelTicksHost` adds scheduling through
+mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
 `send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).

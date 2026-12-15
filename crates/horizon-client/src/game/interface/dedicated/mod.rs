@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod backup_recovery;
 pub(in crate::game) mod ban_screen;
 mod biome_regions;
 mod missing_mods;
@@ -444,18 +445,17 @@ impl ForceUpgrade {
 /// and file fixes `Main` runs first, then [`force_upgrade`], holding the world's `session.lock`
 /// as vanilla's `LevelStorageAccess` does. A world the open refuses (level data that does not read,
 /// another series) is left untouched: the open below refuses it as before.
-fn force_upgrade_existing_world(world_dir: &Path, upgrade: ForceUpgrade) -> Result<()> {
-    // First, as vanilla's `LevelStorageAccess`: a world another instance holds is left unchanged.
-    let _lock = horizon_client::save::SessionLock::acquire(world_dir)?;
-    if horizon_client::save::fall_back_to_level_dat_old(world_dir) {
-        ::log::warn!(
-            "Horizon: level.dat of \"{}\" did not read; level.dat_old took its place",
-            world_dir.display()
-        );
-    }
-    if horizon_client::save::level_data_needs_recovery(world_dir).is_some()
-        || horizon_client::save::incompatible_version(world_dir).is_some()
-    {
+fn force_upgrade_existing_world(
+    world_dir: &Path,
+    upgrade: ForceUpgrade,
+    _lock: horizon_client::save::SessionLock,
+) -> Result<()> {
+    // A native world is refused before anything reads or writes it further: its
+    // `level.dat` is a guard, not level data to upgrade. The caller holds the
+    // session lock (and, for an Anvil world, has already recovered or refused
+    // unreadable level data) before this runs.
+    horizon_world::world_storage::require_anvil(world_dir, "force a world upgrade")?;
+    if horizon_client::save::incompatible_version(world_dir).is_some() {
         return Ok(());
     }
     // `DataFixers.getFileFixer().fix`: an older world is brought to the current layout first.
@@ -1252,6 +1252,7 @@ pub(super) fn preflight(options: &mut Options) -> Result<bool> {
     let started = Instant::now();
     let settings = PathBuf::from("server.properties");
     let props = ServerProperties::from_file(&settings, &mut SystemEntropy::default())?;
+    horizon_world::region::set_sync_chunk_writes(props.sync_chunk_writes);
     for w in &props.warnings {
         log("WARN", w);
     }
@@ -1919,7 +1920,6 @@ pub(super) fn set_auto_save(lists: &Mutex<Lists>, enabled: bool) -> bool {
 const BROADCAST: &[&str] = &[
     "commands.banip.info",
     "commands.banip.success",
-    "commands.kick.success",
     "commands.pardonip.success",
 ];
 
@@ -2001,16 +2001,34 @@ impl Game<'_> {
         // Main.main's `validateAndCreateAccess`, before anything reads or writes the world: a
         // world holding a symbolic link is refused, so no write goes through one.
         horizon_client::title::world_management::validate_world_folder(&world_dir)?;
-        let new_world = !world_dir.join("level.dat").exists();
-        if new_world {
-            self.write_world_gen(&world_dir, &props, bonus_chest)?;
-        } else {
-            // Before anything writes the world: a refusal leaves it as it was saved.
-            self.check_missing_mods(&world_dir, allow_missing_mods)?;
-            // Main.main: after the world's data loads and before the server is made.
-            if let Some(upgrade) = force_upgrade {
-                force_upgrade_existing_world(&world_dir, upgrade)?;
+        let upgrade = force_upgrade
+            .map(|upgrade| {
+                horizon_client::save::SessionLock::acquire(&world_dir).map(|lock| (upgrade, lock))
+            })
+            .transpose()?;
+        // A native world has no `level.dat_old` recovery to run: its guard and
+        // stores are validated read-only first, and only a genuinely new world
+        // gets fresh generator settings written.
+        let new_world = if horizon_client::save::is_native_world(&world_dir) {
+            let new_world = horizon_client::save::dedicated_world_needs_creation(&world_dir)?;
+            if new_world {
+                self.write_world_gen(&world_dir, &props, bonus_chest)?;
+            } else {
+                // Before anything writes the world: a refusal leaves it as it was saved.
+                self.check_missing_mods(&world_dir, allow_missing_mods)?;
             }
+            new_world
+        } else {
+            backup_recovery::prepare_dedicated_level_data(
+                self,
+                &world_dir,
+                &level_name,
+                |g| g.write_world_gen(&world_dir, &props, bonus_chest),
+                |g| g.check_missing_mods(&world_dir, allow_missing_mods),
+            )?
+        };
+        if let Some((upgrade, lock)) = upgrade.filter(|_| !new_world) {
+            force_upgrade_existing_world(&world_dir, upgrade, lock)?;
         }
         // Main.main: the warning, then the safe selection the world loads with (`safe_mode`).
         let safe_mode = safe_mode
@@ -2463,8 +2481,9 @@ impl Game<'_> {
             ),
         );
         // DedicatedServer.initServer ends with saveEverything(false, true, true).
-        self.save_game()?;
-        self.log_saved_levels();
+        if self.save_game_if_storage_healthy(true)? {
+            self.log_saved_levels();
+        }
         if let Some(host) = self.lan.as_mut() {
             host.hub.entity_range_percent = props.entity_broadcast_range_percentage;
         }
@@ -2600,7 +2619,7 @@ impl Game<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                self.save_game()?;
+                self.save_game_if_storage_healthy(true)?;
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's
@@ -2759,10 +2778,11 @@ impl Game<'_> {
                 // world's saved `bonus_chest`. Its chunk loads first (getChunk(FULL)),
                 // and so do the four beside it: a side torch's support can lie there,
                 // and vanilla's level loads that chunk when the torch reads it.
-                if !self.spawn_hook_cancelled
-                    && horizon_client::save::WorldGen::read(&self.world_root)
-                        .is_some_and(|g| g.bonus_chest)
-                {
+                let bonus_chest = self
+                    .level
+                    .world_gen(&self.world_root)
+                    .is_some_and(|g| g.bonus_chest);
+                if !self.spawn_hook_cancelled && bonus_chest {
                     for [dx, dz] in [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]] {
                         let key = ((x >> 4) + dx, (z >> 4) + dz);
                         self.streaming.load_full_chunk(&mut self.world, key);
@@ -2974,19 +2994,6 @@ impl Game<'_> {
         cancel
     }
 
-    /// A player on the server, by name.
-    pub(super) fn online_player(&self, name: &str) -> Option<NameAndId> {
-        let hub = &self.lan.as_ref()?.hub;
-        let g = hub
-            .guests
-            .iter()
-            .find(|g| g.participates_online() && g.name.eq_ignore_ascii_case(name))?;
-        Some(NameAndId {
-            id: g.uuid,
-            name: g.name.clone(),
-        })
-    }
-
     /// `Services.nameToIdCache().get(name)`: the user cache, else the profile
     /// service, else (offline) the offline player.
     pub(super) fn resolve_name(&self, name: &str) -> Option<NameAndId> {
@@ -3106,9 +3113,9 @@ impl Game<'_> {
     /// `DedicatedServer.handleConsoleInputs` and `DedicatedServer.runCommand`: one console or RCON line,
     /// run as the server (permission level 4) through `Commands.performPrefixedCommand`. Horizon's own
     /// console commands and the few vanilla ones not moved to the dispatcher yet are here; everything
-    /// else, `op`, `deop`, `ban`, `pardon`, `whitelist`, `banlist`, `list`, `stop` and `save-*`
-    /// included, goes to the game's dispatcher, where `GameProfileArgument` reads selectors and
-    /// Brigadier refuses what is left over (`command.unknown.argument`).
+    /// else, `op`, `deop`, `ban`, `pardon`, `whitelist`, `banlist`, `list`, `stop`, `kick` and `save-*`
+    /// included, goes to the game's dispatcher, where `GameProfileArgument` and `EntityArgument`
+    /// read selectors and Brigadier refuses what is left over (`command.unknown.argument`).
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
         let line = line.strip_prefix('/').unwrap_or(line);
         if !self.console_line_allowed(line) {
@@ -3270,29 +3277,6 @@ impl Game<'_> {
                     "commands.pardonip.failed"
                 };
                 self.console_reply(Text::translate(key, &[lit(&ip)]));
-            }
-            // A selector's players are the dispatcher's
-            // (`EntityArgument.getPlayers`): this arm is a single online name.
-            "kick" if !rest.is_empty() && self.online_player(rest[0]).is_some() => {
-                let user = self.online_player(rest[0]).expect("the guard found them");
-                let reason = if rest.len() > 1 {
-                    Tag::String(JavaString::from(rest[1..].join(" ").as_str()))
-                } else {
-                    translatable("multiplayer.disconnect.kicked", &[])
-                };
-                self.kick_uuid(user.id, reason);
-                // `KickCommand.kickPlayers` names them by `Player.getDisplayName`.
-                self.console_reply(Text::translate(
-                    "commands.kick.success",
-                    &[
-                        self.player_text(&user.name, user.id),
-                        if rest.len() > 1 {
-                            lit(&rest[1..].join(" "))
-                        } else {
-                            Text::translate("multiplayer.disconnect.kicked", &[])
-                        },
-                    ],
-                ));
             }
             "say" if !rest.is_empty() => {
                 // SayCommand from the console: an unsigned system chat
@@ -3689,6 +3673,7 @@ impl Game<'_> {
         self.lan_recorder_stop();
         std::thread::sleep(Duration::from_millis(100));
         log("INFO", "Saving worlds");
+        let save = self.save.clone();
         // Held past the hub, which the save drops before the regions' last writes: the ledger is
         // marked clean only after those, when the stop isn't a crash's. Every other end (a panic,
         // a failed save) leaves it as after a crash, so the next start checks the world again.
@@ -3697,7 +3682,7 @@ impl Game<'_> {
             .as_ref()
             .and_then(|host| host.hub.provenance_sink());
         let result = self.finish_server_save(crashed);
-        if result.is_ok() {
+        if result.is_ok() && save.storage_failure().is_none() {
             self.log_saved_levels();
             if !crashed && let Some(sink) = provenance {
                 // A player whose latest file didn't land (in an autosave, at logout or now) has
@@ -4417,23 +4402,6 @@ mod tests {
             a[1].contains("Alex") && a[1].contains(", ") && a[1].contains("Steve"),
             "{a:?}"
         );
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn console_name_lookup_skips_fake_players() {
-        crate::game::native_guest_turn_tests::with_guests(|game| {
-            let level = game.level("minecraft:overworld").unwrap();
-            game.fake_player(level, 100, "robot").unwrap();
-            assert!(game.online_player("robot").is_none());
-            assert_eq!(game.online_player("GUEST12").unwrap().id, 12);
-            // A fake with the same name must not hide a real player later in join order.
-            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
-            let index = guests.iter().position(|g| g.uuid == 12).unwrap();
-            guests.update(index, |g| g.name = "robot".into());
-            guests.reverse();
-            assert_eq!(game.online_player("ROBOT").unwrap().id, 12);
-        });
     }
 
     #[test]
@@ -5422,7 +5390,8 @@ mod force_upgrade_tests {
             .unwrap();
 
         let upgrade = ForceUpgrade::requested(true, false, false).unwrap();
-        let lines = capture_log(|| force_upgrade_existing_world(&dir, upgrade).unwrap());
+        let lock = horizon_client::save::SessionLock::acquire(&dir).unwrap();
+        let lines = capture_log(|| force_upgrade_existing_world(&dir, upgrade, lock).unwrap());
 
         let saved = RegionFile::open(&file)
             .unwrap()
@@ -5440,6 +5409,27 @@ mod force_upgrade_tests {
         assert_eq!(
             lines.first().map(String::as_str),
             Some("Forcing world upgrade!")
+        );
+    }
+
+    #[test]
+    fn force_upgrade_refuses_native_world() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-force-upgrade-native-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        horizon_client::save::Level::default()
+            .write_new_native(&dir)
+            .unwrap();
+        let upgrade = ForceUpgrade::requested(true, false, false).unwrap();
+        let lock = horizon_client::save::SessionLock::acquire(&dir).unwrap();
+        let error = force_upgrade_existing_world(&dir, upgrade, lock)
+            .expect_err("native world should refuse --forceUpgrade");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            error.to_string().contains("native Horizon chunk storage"),
+            "{error}"
         );
     }
 }

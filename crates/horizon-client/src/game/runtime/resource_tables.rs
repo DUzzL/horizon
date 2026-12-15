@@ -200,6 +200,16 @@ impl UiResources {
 }
 
 impl PackResources {
+    pub(super) fn environment_of(&self, level: &str) -> Option<&Environment> {
+        let environments = self.environments.as_ref()?;
+        match level {
+            "minecraft:overworld" => Some(&environments[0]),
+            "minecraft:the_nether" => Some(&environments[1]),
+            "minecraft:the_end" => Some(&environments[2]),
+            _ => None,
+        }
+    }
+
     /// Everything a pack overlay at `root` provides, over `assets` and `render`
     /// loaded from it.
     pub(super) fn load(
@@ -238,6 +248,7 @@ impl PackResources {
             item_renderer,
             biomes,
             light,
+            item_data.defaults(),
             true,
         ))
     }
@@ -271,6 +282,7 @@ impl PackResources {
         item_renderer: horizon_client::item_render::ItemRenderer,
         biomes: Arc<Biomes>,
         light: Arc<LightTables>,
+        item_defaults: &horizon_world::item_defaults::ItemDefaults,
         draws: bool,
     ) -> Self {
         // These pack-local resources do not depend on one another. Decode the
@@ -278,7 +290,10 @@ impl PackResources {
         // of the pack assembly on the critical path behind its own files.
         let (names, clouds, forcefield, custom_sky, environments, polytone_particles) =
             std::thread::scope(|scope| {
-                let names = named_scope(scope, "pack.names", || Names::load(root.source()));
+                let names = named_scope(scope, "pack.names", || {
+                    Names::load(root.source())
+                        .with_item_defaults(item_defaults.entries(), assets.registry.block_names())
+                });
                 let clouds = named_scope(scope, "pack.clouds", || load_clouds(root.source()));
                 let forcefield =
                     named_scope(scope, "pack.forcefield", || load_forcefield(root.source()));

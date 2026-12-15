@@ -359,44 +359,30 @@ impl Game<'_> {
                         *dig_face = face;
                     }
                 }
-                3 => {
+                2 | 3 => {
                     let Some(host) = self.lan.as_mut() else {
                         return;
                     };
-                    host.hub.ack(conn, a.sequence);
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
-                        // Too far (handleBlockBreakAction's "too far"): the ack has the client
-                        // undo its prediction, and only the dig drops — `destroy_pos` and the
-                        // ticks since its START stay, so a STOP for the same block after the
-                        // guest comes back into reach counts them (arismoko/horizon#4124).
-                        host.play.entry(conn).or_default().dig_ended();
-                        return;
-                    }
-                    self.guest_stop_digging(conn, a.pos);
-                }
-                2 => {
-                    let Some(host) = self.lan.as_mut() else {
-                        return;
+                    let outcome = {
+                        let play = host.play.entry(conn).or_default();
+                        host.hub.guests.update(gi, |g| {
+                            apply_dig_end_action(g, play, a.action, a.pos, a.sequence)
+                        })
                     };
-                    host.hub.ack(conn, a.sequence);
-                    // handleBlockBreakAction: from out of reach ("too far") an ABORT still ends
-                    // a dig in progress (isDestroyingBlock), and does nothing else.
-                    let digging = host.play.get(&conn).is_some_and(|p| p.digging.is_some());
-                    if !digging && !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
-                        return;
-                    }
-                    // ServerPlayerGameMode.abortDestroyBlock clears the dig and the crack, and
-                    // sends the guest no block (the ack settles its prediction); the clock
-                    // `destroy_pos` names is left to the next START (arismoko/horizon#4124).
-                    host.play.entry(conn).or_default().dig_ended();
-                    self.guest_crack_progress(conn, a.pos, -1);
-                    let Some(host) = self.lan.as_ref() else {
-                        return;
-                    };
-                    if mod_api::__private::listened(mod_api::HookId::BlockDamageAbort) {
-                        let guest = &host.hub.guests[gi];
-                        let (uuid, name) = (guest.uuid, guest.name.clone());
-                        self.native_block_damage_abort(uuid, &name, a.pos);
+                    match outcome {
+                        DigEndAction::Ignored => {}
+                        DigEndAction::Stop => self.guest_stop_digging(conn, a.pos),
+                        DigEndAction::Abort => {
+                            self.guest_crack_progress(conn, a.pos, -1);
+                            let Some(host) = self.lan.as_ref() else {
+                                return;
+                            };
+                            if mod_api::__private::listened(mod_api::HookId::BlockDamageAbort) {
+                                let guest = &host.hub.guests[gi];
+                                let (uuid, name) = (guest.uuid, guest.name.clone());
+                                self.native_block_damage_abort(uuid, &name, a.pos);
+                            }
+                        }
                     }
                 }
                 4 | 5 => {
@@ -641,11 +627,18 @@ impl Game<'_> {
                     return;
                 };
                 host.hub.ack(conn, p.sequence);
+                // Judged by the teleport state when the packet was read, not after the acceptance behind it.
+                host.hub
+                    .guests
+                    .update(gi, |g| g.use_on_waiting = g.use_on_waits.pop_front());
                 let hit = Hit::from_use_item_on(&p);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
                 // An item put in a decorated pot: the ledger sees the hand and the pot.
                 let observation = self.provenance_pot_before(conn, hit.pos);
                 let _ = self.guest_use_item_on(conn, gi, hit, hand);
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.guests.update(gi, |g| g.use_on_waiting = None);
+                }
                 if let Some(observation) = observation {
                     self.provenance_player_after(observation, Cause::Place, None);
                 }
@@ -656,6 +649,31 @@ impl Game<'_> {
                 };
                 host.hub.ack(conn, p.sequence);
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
+                // A `UseItem` notice: the held item's id (minecraft:air only if a client sent
+                // `UseItem` holding nothing; vanilla clients send none with an empty hand).
+                let (player, name, item) = {
+                    let Some(host) = self.lan.as_ref() else {
+                        return;
+                    };
+                    let g = &host.hub.guests[gi];
+                    let held = if hand == Hand::Off {
+                        g.offhand.as_ref()
+                    } else {
+                        g.inventory.get(g.selected).and_then(Option::as_ref)
+                    };
+                    let item = held.map_or_else(|| "minecraft:air".to_owned(), |s| s.item.to_string());
+                    (g.uuid, g.name.clone(), item)
+                };
+                let hand_name = if hand == Hand::Off { "offhand" } else { "mainhand" };
+                // Inside the guest's turn, as documented: listeners see the guest swapped in.
+                let _ = self.as_guest(conn, |g| {
+                    g.native_player_air_right_click(mod_api::__private::PlayerAirRightClickCall {
+                        player,
+                        name: &name,
+                        hand: hand_name,
+                        item: &item,
+                    });
+                });
                 let _ = self.guest_use_item(conn, gi, hand, Some((p.yaw, p.pitch)));
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
@@ -1014,7 +1032,13 @@ impl Game<'_> {
                         difficulty: self.ui.difficulty,
                     });
                     if self.ui.difficulty == 0 {
-                        self.mobs.retain(|m| !m.hostile());
+                        self.mobs.retain(|m| {
+                            let keep = !m.hostile();
+                            if !keep {
+                                self.last_hurt_by_player.remove(&m.id);
+                            }
+                            keep
+                        });
                     }
                     let Some(host) = self.lan.as_mut() else {
                         return;
@@ -1279,18 +1303,11 @@ impl Game<'_> {
                 .menu
                 .as_ref()
                 .map(|m| m.window)
-                .or_else(|| {
-                    menus
-                        .and_then(|m| m.crafting.table.as_ref())
-                        .map(|t| t.0)
-                })
+                .or_else(|| menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0))
                 .or_else(|| menus.and_then(|m| m.station.as_ref()).map(|s| s.window))
                 .or_else(|| play.and_then(|p| p.merchant.as_ref()).map(|m| m.window))
                 .or_else(|| play.and_then(|p| p.lectern.as_ref()).map(|l| l.window))
-                .or_else(|| {
-                    play.and_then(|p| p.mount_window.as_ref())
-                        .map(|m| m.window)
-                })
+                .or_else(|| play.and_then(|p| p.mount_window.as_ref()).map(|m| m.window))
                 .unwrap_or(0)
         };
         if container == current {
@@ -1404,10 +1421,8 @@ impl Game<'_> {
     /// A native mod can raise an item's stack size past 99, and the bound follows it: an ordinary
     /// item's 64 is still bounded to the wire's 99.
     ///
-    /// handleSetCreativeModeSlot's `validData` is the second condition: a stack beyond its own stack
-    /// size is ignored there, not kicked. Neither condition reads the slot or the game mode, so both
-    /// are answered before the callers' filters — where vanilla's decoder stands, ahead of the
-    /// handler's `validSlot` and creative-mode checks.
+    /// `ServerGamePacketListenerImpl.handleSetCreativeModeSlot`: after the codec check,
+    /// ignore disabled items and stacks beyond their own size for both edits and drops.
     pub(super) fn creative_stack_valid(&mut self, gi: usize, s: &ItemStack) -> bool {
         let item_max = self.stack_max_size(s);
         let max = creative_stack_limit(item_max);
@@ -1423,7 +1438,7 @@ impl Game<'_> {
                 .kick(conn, horizon_protocol::text::literal(&reason));
             return false;
         }
-        s.count <= item_max
+        self.item_enabled(&s.item) && s.count <= item_max
     }
 
     pub(super) fn item_from_network(
@@ -1499,6 +1514,55 @@ impl Game<'_> {
     }
 }
 
+/// Outcome of `STOP_DESTROY_BLOCK` (3) or `ABORT_DESTROY_BLOCK` (2) after acknowledging
+/// the packet's sequence and checking `ServerPlayerGameMode.handleBlockBreakAction`'s reach gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigEndAction {
+    /// Out of reach (or ABORT with no active dig): acknowledged and ignored.
+    Ignored,
+    /// In-reach STOP: hand off to `guest_stop_digging`.
+    Stop,
+    /// ABORT (in reach, or out of reach with an active dig): `dig_ended()` has been called;
+    /// clear the crack and fire `BlockDamageAbort`.
+    Abort,
+}
+
+/// Applies `ServerPlayerGameMode.handleBlockBreakAction`'s reach gate and active-dig state
+/// update for `STOP_DESTROY_BLOCK` (3) and `ABORT_DESTROY_BLOCK` (2):
+/// - Both actions acknowledge `sequence` (`ackBlockChangesUpTo`).
+/// - From out of reach ("too far"), STOP is acknowledged and ignored without clearing the
+///   active dig (`digging`/`mining`) or its clock (`destroy_pos`/`dig_start`).
+/// - ABORT clears the active dig (`dig_ended()`) even from out of reach when a dig is active,
+///   leaving `destroy_pos`/`dig_start` for a later START (arismoko/horizon#4124).
+fn apply_dig_end_action(
+    guest: &mut horizon_client::lan::guest::Guest,
+    play: &mut GuestPlay,
+    action: i32,
+    pos: [i32; 3],
+    sequence: i32,
+) -> DigEndAction {
+    if sequence >= 0 {
+        guest.ack_up_to.set(guest.ack_up_to.get().max(sequence));
+    }
+    match action {
+        3 => {
+            if !guest.may_reach_block(pos) {
+                return DigEndAction::Ignored;
+            }
+            DigEndAction::Stop
+        }
+        2 => {
+            let digging = play.digging.is_some();
+            if !digging && !guest.may_reach_block(pos) {
+                return DigEndAction::Ignored;
+            }
+            play.dig_ended();
+            DigEndAction::Abort
+        }
+        _ => DigEndAction::Ignored,
+    }
+}
+
 /// Vanilla's `ExtraCodecs.intRange(1, 99)`: the count `ItemStack.CODEC` carries, so the bound the
 /// packet's codec enforces.
 const CREATIVE_COUNT_LIMIT: u32 = 99;
@@ -1558,3 +1622,7 @@ mod creative_stack_bound_tests;
 #[cfg(test)]
 #[path = "tests/dead_player_packets_tests.rs"]
 mod dead_player_packets_tests;
+
+#[cfg(test)]
+#[path = "tests/stop_dig_reach_tests.rs"]
+mod stop_dig_reach_tests;

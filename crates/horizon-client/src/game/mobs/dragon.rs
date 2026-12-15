@@ -101,6 +101,17 @@ fn breath_victims<T: Copy + PartialEq>(
     hit
 }
 
+/// `DragonStrafePlayerPhase.doServerTick`: narrow the normalized dot before
+/// acos, and the degree result before applying the half-degree bias.
+fn within_strafe_angle(yaw: f32, dx: f64, dz: f64) -> bool {
+    let r = f64::from(yaw * trig::DEG_TO_RAD);
+    let dir = Vec3::new(f64::from(trig::sin(r)), 0.0, f64::from(-trig::cos(r))).normalize();
+    let aim = Vec3::new(dx, 0.0, dz).normalize();
+    let dot = dir.dot(aim) as f32;
+    let angle = horizon_world::view_direction::acos(f64::from(dot)) * f64::from(trig::RAD_TO_DEG);
+    (0.0..10.0).contains(&(angle as f32 + 0.5))
+}
+
 /// `DragonFireball.onHit`: the cloud moves to the first living entity in the
 /// fireball's box inflated by (4, 2, 4) that is within 4 blocks of it.
 /// `feet` is the fireball's position (the bottom of its 1x1x1 box).
@@ -1109,7 +1120,14 @@ impl Dragon {
             position: [self.position.x, self.position.y, self.position.z],
             view: [view.x, view.y, view.z],
         };
-        if level.incoming_canceled(hurting, victim, &mut container) {
+        let max_health = level
+            .attributes()
+            .map_or(MAX_HEALTH, |catalog| self.max_health(catalog));
+        if level
+            .reborrow()
+            .with_victim(self.living_body(max_health))
+            .incoming_canceled(hurting, victim, &mut container)
+        {
             return Hurt::Landed { full: false };
         }
         damage = container.new_damage();
@@ -1154,7 +1172,10 @@ impl Dragon {
         // nothing reduces the hit before Pre.
         let hurting = horizon_client::health::Hurting::Dragon(self.id as i32, source);
         container.enter_pre(dealt);
-        level.damage_pre(hurting, &mut container);
+        level
+            .reborrow()
+            .with_victim(self.living_body(max_health))
+            .damage_pre(hurting, &mut container);
         dealt = container.capture_inflicted();
         self.health -= dealt;
         container.record_health_damage(dealt);
@@ -1189,7 +1210,10 @@ impl Dragon {
         // The last of `LivingEntity.hurtServer` (`reallyHurt`'s `super.hurtServer`):
         // `LivingDamageEvent.Post`, health taken or not.
         let hurting = horizon_client::health::Hurting::Dragon(self.id as i32, source);
-        level.damage_post(hurting, &container);
+        level
+            .reborrow()
+            .with_victim(self.living_body(max_health))
+            .damage_post(hurting, &container);
         if self.phase.sitting() {
             self.sitting_damage += before - self.health.max(0.0);
             if self.sitting_damage > 0.25 * MAX_HEALTH {
@@ -1202,6 +1226,17 @@ impl Dragon {
             }
         }
         Hurt::Landed { full }
+    }
+    fn living_body(&self, max_health: f32) -> horizon_client::health::LivingBody<'_> {
+        horizon_client::health::LivingBody::Dragon(horizon_client::health::SimpleBody {
+            entity_id: self.id as i32,
+            health: self.health,
+            max_health,
+            no_ai: self.no_ai,
+            live: &self.live,
+            equipment: &self.equipment,
+            attachments: None,
+        })
     }
     /// `EnderDragon.knockback`: `LivingEntity.knockback` only when the phase
     /// is not sitting. `(xd, zd)` points at the hit (`dealDefaultKnockback`:
@@ -1843,14 +1878,34 @@ impl Game<'_> {
                 Vec3::new(x + 1.0, y + 2.0, z + 1.0),
             ));
             self.combat.explosion_direct = Some(c.id);
+            // `EndCrystal.hurtServer`: the blast's damage source is
+            // `explosion(this, source.getEntity())`, so the player who
+            // destroyed the crystal carries its blast.
+            let cause = by.and_then(|who| match who {
+                FightWho::Host => Some(super::explosion::ExplosionCause {
+                    entity: (self.own_entity_id() as u32, self.player_display_text()),
+                    player: true,
+                    guest: None,
+                    species: None,
+                }),
+                FightWho::Guest(conn) => self.player_attacker(Some(conn)).map(|entity| {
+                    super::explosion::ExplosionCause {
+                        entity,
+                        player: true,
+                        guest: Some(conn),
+                        species: None,
+                    }
+                }),
+            });
             // `level.explode(this, ...)`: the crystal is the blast's source.
-            let _ = self.server_explode_from(
+            let _ = self.server_explode_from_cause(
                 at,
                 6.0,
                 interaction,
                 false,
                 super::explosion::ExplosionSource::default()
                     .with_entity(c.id, "minecraft:end_crystal"),
+                cause.map(Some),
             );
             self.combat.explosion_direct = None;
             self.combat.explosion_in_water = false;
@@ -2602,7 +2657,9 @@ impl Game<'_> {
         let current = self.closest_node(dp.x, dp.y, dp.z);
         let target = self.closest_node(p.x, p.y, p.z);
         let (fx, fz) = (p.x.floor() as i32, p.z.floor() as i32);
-        let sd = (f64::from(fx) - dp.x).hypot(f64::from(fz) - dp.z);
+        let sd = Vec3::new(f64::from(fx), dp.y, f64::from(fz))
+            .subtract(dp)
+            .horizontal_distance();
         let ho = (f64::from(0.4_f32) + sd / 80.0 - 1.0).min(10.0);
         let last = [fx, (p.y + ho).floor() as i32, fz];
         let mut path = self.dragon_path(current, target, Some(last));
@@ -2731,7 +2788,7 @@ impl Game<'_> {
                     return;
                 };
                 if path.as_ref().is_some_and(|p| p.0.done()) {
-                    let dist = (pp.x - pos.x).hypot(pp.z - pos.z);
+                    let dist = pp.subtract(pos).horizontal_distance();
                     let ho = (f64::from(0.4_f32) + dist / 80.0 - 1.0).min(10.0);
                     *target = Some(Vec3::new(pp.x, pp.y + ho, pp.z));
                 }
@@ -2757,15 +2814,10 @@ impl Game<'_> {
                 if sees {
                     *charge += 1;
                     let d = self.dragon.as_ref().expect("dragon");
-                    let r = f64::from(d.yaw * trig::DEG_TO_RAD);
-                    let dir = glam::DVec2::new(f64::from(trig::sin(r)), f64::from(-trig::cos(r)))
-                        .normalize();
-                    let aim = glam::DVec2::new(pp.x - pos.x, pp.z - pos.z).normalize_or_zero();
-                    let angle = dir.dot(aim).clamp(-1.0, 1.0).acos().to_degrees() + 0.5;
-                    if *charge >= 5 && (0.0..10.0).contains(&angle) {
+                    if *charge >= 5 && within_strafe_angle(d.yaw, pp.x - pos.x, pp.z - pos.z) {
                         // From the head, one block back along the view vector.
                         let head = d.parts[0].0;
-                        let view = super::view_vector(d.yaw, 0.0);
+                        let view = super::pick_view_vector(d.yaw, 0.0);
                         let start =
                             Vec3::new(head.x - view[0], head.y + 0.5 + 0.5, head.z - view[2]);
                         let to = Vec3::new(pp.x - start.x, pp.y + 0.9 - start.y, pp.z - start.z);
@@ -3024,7 +3076,7 @@ impl Game<'_> {
             self.strafe_begin(at);
         }
     }
-    /// `getHeadLookVector`.
+    /// `EnderDragon.getHeadLookVector`.
     fn dragon_look(&self) -> [f64; 3] {
         let Some(d) = self.dragon.as_ref() else {
             return [0.0; 3];
@@ -3042,7 +3094,7 @@ impl Game<'_> {
             _ if d.phase.sitting() => -45.0,
             _ => 0.0,
         };
-        super::view_vector(d.yaw, pitch).map(|v| v)
+        super::pick_view_vector(d.yaw, pitch)
     }
     /// `getHeadLookVector(1).normalize()`, which the phases' `doClientTick`s
     /// take (a look the dragon has never turned from stays the zero vector).

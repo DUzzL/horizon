@@ -90,6 +90,7 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         slots: 37,
         data_slots: 0,
         results: vec![],
+        inputs: vec![],
         links: Some(ModLinks {
             from: 10,
             count: 27,
@@ -151,6 +152,7 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         craft: None,
         links: vec![],
         asks_still_valid: false,
+        block_entity_generation: None,
     });
     game.lan.as_mut().unwrap().hub.guests.push(guest);
     t

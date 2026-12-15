@@ -939,6 +939,12 @@ impl LevelAccess for GameLevel<'_> {
         self.world
             .set_with_notification(pos.x, pos.y, pos.z, state, false)
             .ok()?;
+        if self.client_side
+            && previous != state
+            && mod_api::__private::listened(mod_api::HookId::ClientBlockChanged)
+        {
+            self.client_block_changes.push((pos, previous, state));
+        }
         Some(previous)
     }
     fn send_block_updated(&mut self, pos: BlockPos) {
@@ -967,7 +973,7 @@ impl LevelAccess for GameLevel<'_> {
         self.world.shape.max_y()
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
-        &mut self.world.random
+        self.native_level_random()
     }
     fn game_time(&self) -> i64 {
         self.world.game_time
@@ -995,12 +1001,16 @@ impl LevelAccess for GameLevel<'_> {
     /// (no layer answers) leaves the flower as it is.
     fn eyeblossom_open(&self, pos: BlockPos) -> Option<bool> {
         use horizon_world::environment_attributes::Value;
-        let noise = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4)).map(|chunk| {
-            let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
-            self.environment
-                .biome(&info.name)
-                .unwrap_or(&info.attributes)
-        });
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|chunk| {
+                let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
+                self.environment
+                    .biome(&info.name)
+                    .unwrap_or(&info.attributes)
+            });
         let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
         let weather = if self.world.shape.sky_light
             && !self.world.shape.has_ceiling

@@ -116,6 +116,35 @@ fn biome_source(settings: &DimensionSettings) -> Value {
     }
 }
 
+/// The level stem's `generator`: a `minecraft:flat` one carries its layers in `settings`
+/// (`FlatLevelGeneratorSettings`), as a data pack's flat level stem does; any other names its
+/// noise settings and biome source.
+fn generator(settings: &DimensionSettings) -> Value {
+    if settings.generator == mod_api::FLAT_GENERATOR {
+        let flat = &settings.flat;
+        let layers: Vec<Value> = flat
+            .layers
+            .iter()
+            .map(|layer| json!({"block": layer.block, "height": layer.height}))
+            .collect();
+        return json!({
+            "type": settings.generator,
+            "settings": {
+                "layers": layers,
+                "biome": settings.biome,
+                "features": flat.features,
+                "lakes": flat.lakes,
+                "structure_overrides": flat.structure_sets,
+            },
+        });
+    }
+    json!({
+        "type": settings.generator,
+        "settings": settings.noise_settings,
+        "biome_source": biome_source(settings),
+    })
+}
+
 /// The actual engine dimension-type codec, called before registration is installed.
 pub(in crate::game) fn valid_shape(settings: &DimensionSettings) -> bool {
     LevelHeight::of_json(&dimension_type(settings)).is_some()
@@ -125,14 +154,7 @@ pub(in crate::game) fn installed_dimensions() -> Vec<ModDimension> {
     mod_api::__private::dimension_declarations()
         .into_iter()
         .map(|(id, settings)| {
-            let stem = json!({
-                "type": id,
-                "generator": {
-                    "type": settings.generator,
-                    "settings": settings.noise_settings,
-                    "biome_source": biome_source(&settings),
-                },
-            });
+            let stem = json!({"type": id, "generator": generator(&settings)});
             ModDimension {
                 id,
                 stem: stem.to_string(),
@@ -308,6 +330,142 @@ mod tests {
         assert!(errors[2].contains("test declares invalid identifier \"test:\""));
     }
 
+    /// A `minecraft:flat` level (#23307) needs no chunk generator of the mod's own: its stem is
+    /// a data pack's flat level stem, with the layers bottom up, the settings' biome, and the
+    /// structure sets it allows; with no layers it is a void level.
+    #[test]
+    fn a_flat_dimension_registers_as_a_flat_level_stem() {
+        struct Flat;
+        #[mod_api::__subscriptions]
+        impl Hooks for Flat {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension(
+                    "plain",
+                    mod_api::DimensionSettings {
+                        generator: mod_api::FLAT_GENERATOR.into(),
+                        biome: "minecraft:desert".into(),
+                        flat: mod_api::FlatGenerator {
+                            layers: vec![
+                                mod_api::FlatLayer::new("minecraft:bedrock", 1),
+                                mod_api::FlatLayer::new("minecraft:sandstone", 3),
+                            ],
+                            features: true,
+                            structure_sets: vec!["minecraft:villages".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+                r.register_dimension(
+                    "void",
+                    mod_api::DimensionSettings {
+                        generator: mod_api::FLAT_GENERATOR.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        install_parts(&[ModEntry::new("test", Box::new(Flat))]).unwrap();
+        let dimensions = installed_dimensions();
+        let stem = |id: &str| -> serde_json::Value {
+            let d = dimensions.iter().find(|d| d.id == id).unwrap();
+            serde_json::from_str(&d.stem).unwrap()
+        };
+        assert_eq!(
+            stem("test:plain")["generator"],
+            serde_json::json!({
+                "type": "minecraft:flat",
+                "settings": {
+                    "layers": [
+                        {"block": "minecraft:bedrock", "height": 1},
+                        {"block": "minecraft:sandstone", "height": 3},
+                    ],
+                    "biome": "minecraft:desert",
+                    "features": true,
+                    "lakes": false,
+                    "structure_overrides": ["minecraft:villages"],
+                },
+            })
+        );
+        assert_eq!(
+            stem("test:void")["generator"],
+            serde_json::json!({
+                "type": "minecraft:flat",
+                "settings": {
+                    "layers": [],
+                    "biome": "minecraft:plains",
+                    "features": false,
+                    "lakes": false,
+                    "structure_overrides": [],
+                },
+            })
+        );
+    }
+
+    /// What `FlatLevelGeneratorSettings.CODEC` refuses refuses the mod at startup, naming it: a
+    /// layer outside 0..=4064, layers over 4064 in all, a layer with no block, and any biome
+    /// source but the fixed one. A mod can't take the flat generator's id either.
+    #[test]
+    fn a_flat_dimension_the_codec_refuses_refuses_registration() {
+        fn flat(layers: Vec<mod_api::FlatLayer>) -> mod_api::DimensionSettings {
+            mod_api::DimensionSettings {
+                generator: mod_api::FLAT_GENERATOR.into(),
+                flat: mod_api::FlatGenerator {
+                    layers,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        struct Bad;
+        #[mod_api::__subscriptions]
+        impl Hooks for Bad {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_dimension("deep", flat(vec![mod_api::FlatLayer::new("stone", 4065)]));
+                r.register_dimension("negative", flat(vec![mod_api::FlatLayer::new("stone", -1)]));
+                r.register_dimension(
+                    "tall",
+                    flat(vec![
+                        mod_api::FlatLayer::new("stone", 4000),
+                        mod_api::FlatLayer::new("dirt", 65),
+                    ]),
+                );
+                r.register_dimension("nameless", flat(vec![mod_api::FlatLayer::new("", 1)]));
+                r.register_dimension(
+                    "checkered",
+                    mod_api::DimensionSettings {
+                        biome_source: mod_api::BiomeSourceKind::Checkerboard,
+                        biomes: vec!["minecraft:plains".into()],
+                        ..flat(Vec::new())
+                    },
+                );
+                r.register_chunk_generator("flat", Void);
+            }
+        }
+        let errors = install_parts(&[ModEntry::new("minecraft", Box::new(Bad))]).unwrap_err();
+        assert_eq!(errors.len(), 6, "{errors:?}");
+        for (name, why) in [
+            ("deep", "a height from 0 to 4064"),
+            ("negative", "a height from 0 to 4064"),
+            ("tall", "add up to at most 4064"),
+            ("nameless", "needs a block"),
+            ("checkered", "one fixed biome"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("minecraft:{name} ")) && e.contains(why)),
+                "{name}: {errors:?}"
+            );
+        }
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("minecraft:flat, which is the game's own")),
+            "{errors:?}"
+        );
+    }
+
     /// A mod with vanilla's id can't take over every noise level.
     #[test]
     fn the_noise_generator_refuses_registration() {
@@ -364,10 +522,13 @@ mod tests {
     /// What the engine calls is the mod's own code, under its namespaced id.
     #[test]
     fn a_registered_generator_reaches_the_engine() {
-        use mod_api::{ChunkAccess, ChunkPos};
+        use mod_api::{ChunkAccess, ChunkBiomes, ChunkPos, Compound};
+        use std::borrow::Cow;
         // The engine's chunk: what the worker threads hand the generator.
         use horizon_world::registry::BlockStateId;
-        use horizon_world::worldgen::mod_generators::ChunkAccess as EngineChunk;
+        use horizon_world::worldgen::mod_generators::{
+            ChunkAccess as EngineChunk, ChunkBiomes as EngineChunkBiomes,
+        };
         struct Marker(mod_api::BlockKey);
         impl mod_api::ChunkGenerator for Marker {
             fn build_terrain(&self, chunk: &mut dyn ChunkAccess) {
@@ -378,6 +539,25 @@ mod tests {
                 let invalid =
                     mod_api::BlockState::from(mod_api::BlockStateRecord::new(self.0, u16::MAX));
                 assert!(!chunk.set_block([2, chunk.min_y(), 2], invalid));
+                let mut nbt = Compound::default();
+                nbt.insert(
+                    "id".into(),
+                    horizon_core::nbt::Tag::String("minecraft:chest".into()),
+                );
+                nbt.insert("x".into(), horizon_core::nbt::Tag::Int(1));
+                nbt.insert("y".into(), horizon_core::nbt::Tag::Int(chunk.min_y()));
+                nbt.insert("z".into(), horizon_core::nbt::Tag::Int(2));
+                chunk.set_block_entity_nbt(nbt);
+            }
+            fn create_biomes(&self, chunk: &mut dyn ChunkBiomes) {
+                assert_eq!(chunk.level(), "test:pocket");
+                chunk.fill_biomes_from_noise(&mut |[qx, _, _]| {
+                    if qx & 1 == 0 {
+                        Cow::Borrowed("minecraft:desert")
+                    } else {
+                        Cow::Borrowed("minecraft:plains")
+                    }
+                });
             }
         }
         struct Writes;
@@ -388,13 +568,14 @@ mod tests {
                 r.register_chunk_generator("test:marker", Marker(block));
             }
         }
-        struct Written(
-            Vec<([i32; 3], BlockStateId)>,
-            &'static horizon_world::registry::BlockRegistry,
-        );
+        struct Written {
+            blocks: Vec<([i32; 3], BlockStateId)>,
+            block_entities: Vec<Compound>,
+            registry: &'static horizon_world::registry::BlockRegistry,
+        }
         impl EngineChunk for Written {
             fn registry(&self) -> &'static horizon_world::registry::BlockRegistry {
-                self.1
+                self.registry
             }
             fn pos(&self) -> ChunkPos {
                 ChunkPos::new(0, 0)
@@ -412,14 +593,46 @@ mod tests {
                 384
             }
             fn state(&self, name: &str) -> BlockStateId {
-                horizon_world::worldgen::structure::legacy::block_state(self.1, name, &[])
+                horizon_world::worldgen::structure::legacy::block_state(self.registry, name, &[])
             }
             fn state_with(&self, name: &str, properties: &[(&str, &str)]) -> BlockStateId {
-                horizon_world::worldgen::structure::legacy::block_state(self.1, name, properties)
+                horizon_world::worldgen::structure::legacy::block_state(
+                    self.registry,
+                    name,
+                    properties,
+                )
             }
             fn set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
-                self.0.push((pos, state));
+                self.blocks.push((pos, state));
                 true
+            }
+            fn set_block_entity_nbt(&mut self, nbt: Compound) {
+                self.block_entities.push(nbt);
+            }
+        }
+        struct WrittenBiomes(Vec<String>);
+        impl EngineChunkBiomes for WrittenBiomes {
+            fn pos(&self) -> ChunkPos {
+                ChunkPos::new(0, 0)
+            }
+            fn level(&self) -> &str {
+                "test:pocket"
+            }
+            fn seed(&self) -> i64 {
+                0
+            }
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn height(&self) -> i32 {
+                384
+            }
+            fn fill_biomes_from_noise(
+                &mut self,
+                resolver: &mut dyn FnMut([i32; 3]) -> Cow<'static, str>,
+            ) {
+                self.0.push(resolver([0, 0, 0]).into_owned());
+                self.0.push(resolver([1, 0, 0]).into_owned());
             }
         }
         install_parts(&[ModEntry::new("test", Box::new(Writes))]).unwrap();
@@ -431,14 +644,26 @@ mod tests {
         crate::game::api_values::resolve_block_definitions(registry).unwrap();
         let marker_id = horizon_core::identifier::Identifier::parse("test:marker").unwrap();
         let generator = generators[&marker_id].clone();
-        let writes = std::thread::spawn(move || {
-            let mut chunk = Written(Vec::new(), registry);
+        let (writes, block_entities, biomes) = std::thread::spawn(move || {
+            let mut chunk = Written {
+                blocks: Vec::new(),
+                block_entities: Vec::new(),
+                registry,
+            };
+            let mut biomes = WrittenBiomes(Vec::new());
+            generator.create_biomes(&mut biomes);
             generator.build_terrain(&mut chunk);
-            chunk.0
+            (chunk.blocks, chunk.block_entities, biomes.0)
         })
         .join()
         .unwrap();
         assert_eq!(writes, [([1, -64, 2], BlockStateId(1))]);
+        assert_eq!(block_entities.len(), 1);
+        assert_eq!(
+            block_entities[0].get(&horizon_core::nbt::JavaString::from("id")),
+            Some(&horizon_core::nbt::Tag::String("minecraft:chest".into()))
+        );
+        assert_eq!(biomes, ["minecraft:desert", "minecraft:plains"]);
     }
 
     /// The vanilla levels are in the `minecraft` namespace, so only a mod with

@@ -4,7 +4,7 @@
 use crate::{Result, enchant::Enchantments, items::ItemStack, lang, ui::EditBox};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{BuildHasher, Hasher, RandomState},
     path::Path,
@@ -154,8 +154,10 @@ pub struct Creative {
     shown: Mutex<Option<Shown>>,
     /// SessionSearchTrees.creativeByNameSearch: the lower-cased tooltip lines
     /// of every search item, built on the first search and kept until the
-    /// translations, item list or enchantment registry change.
-    lines_cache: Mutex<Option<(u64, Arc<[Vec<String>]>)>>,
+    /// translations, item list or enchantment registry change. The bool marks
+    /// lines the game supplied from its normal creative tooltip (mod edits
+    /// included), which replace the exported/localized lines outright.
+    lines_cache: Mutex<Option<(u64, bool, Arc<[Vec<String>]>)>>,
     /// The packs' Polytone creative tab modifiers, applied by `rebuild`.
     pack: Vec<crate::polytone_creative_tabs::TabModifier>,
 }
@@ -190,42 +192,94 @@ struct Shown {
     language_generation: u64,
     items: Arc<[ItemStack]>,
 }
-
 mod display_window;
 pub use display_window::DisplayWindow;
-/// Display names from the pinned en_us language file.
+/// Display names from the pinned en_us language file, plus each item's
+/// default `minecraft:item_name` component from its prototype and the set of
+/// registered block ids so hover-name keys are chosen language-independently.
 #[derive(Default)]
 pub struct Names {
-    map: HashMap<String, String>,
+    lang: Option<Arc<lang::Language>>,
+    /// Each known item's prototype `minecraft:item_name` component (`items.json`);
+    /// `None` for a known prototype that carries none (its name then reads empty,
+    /// as `Item.getName`'s `getOrDefault(ITEM_NAME, EMPTY)` does).
+    item_names: HashMap<String, Option<Value>>,
+    /// Registered block ids (for items whose prototype carries no `minecraft:item_name`).
+    blocks: HashSet<String>,
 }
 impl Names {
     pub fn load(root: &horizon_assets::resource_source::ResourceSource) -> Self {
-        let read = |namespace: &str| {
-            root.read(&format!("assets/{namespace}/lang/en_us.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
-                .unwrap_or_default()
+        let mut map = HashMap::new();
+        let mut load = |ns: &str| {
+            if let Ok(bytes) = root.read(&format!("assets/{ns}/lang/en_us.json")) {
+                horizon_client_core::lang::read_lang_file(&bytes, &mut map);
+            }
         };
-        let mut map = read("minecraft");
-        // Content mods' names (docs/modpacks.md); none in a vanilla root.
-        for namespace in root
-            .namespaces("assets")
-            .into_iter()
-            .filter(|ns| ns != "minecraft")
-        {
-            map.extend(read(&namespace));
+        load("minecraft");
+        for ns in root.namespaces("assets") {
+            if ns != "minecraft" {
+                load(&ns);
+            }
         }
-        Self { map }
+        let lang = (!map.is_empty()).then(|| Arc::new(lang::Language::of("en_us", map)));
+        Self {
+            lang,
+            item_names: HashMap::new(),
+            blocks: HashSet::new(),
+        }
+    }
+    /// Attach each item's prototype `minecraft:item_name` component and the
+    /// registered block ids, so [`Self::default_item_text`] never guesses keys
+    /// from a language file.
+    pub fn with_item_defaults<'a>(
+        mut self,
+        defaults: impl IntoIterator<Item = (&'a String, &'a Value)>,
+        blocks: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        self.item_names = defaults
+            .into_iter()
+            .map(|(id, components)| (id.clone(), components.get("minecraft:item_name").cloned()))
+            .collect();
+        self.blocks = blocks.into_iter().map(str::to_owned).collect();
+        self
+    }
+    /// An item's default `minecraft:item_name` component: its prototype's own
+    /// component (which in 26.3 is `Item.getDescriptionId` as a translatable),
+    /// empty for a known prototype that carries none, else a content mod's
+    /// declared default name, else `block.<ns>.<path>` when `id` is a registered
+    /// block, else `item.<ns>.<path>` (`Util.makeDescriptionId`). The key
+    /// fallback only serves callers with no prototype data for `id`.
+    pub fn default_item_text(&self, id: &str) -> crate::text::Text {
+        if let Some(value) = self.item_names.get(id) {
+            return match value {
+                Some(value) => horizon_client_core::scoreboard::comp_text(value),
+                None => crate::text::Text::empty(),
+            };
+        }
+        if let Some(name) = crate::item_data::default_names::of(id) {
+            return name;
+        }
+        let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        let key_path = path.replace('/', ".");
+        let prefix = if self.blocks.contains(id) {
+            "block"
+        } else {
+            "item"
+        };
+        crate::text::Text::translate(&format!("{prefix}.{namespace}.{key_path}"), &[])
+    }
+    /// The pinned English language table when loaded from assets.
+    pub fn fallback_language(&self) -> Option<Arc<lang::Language>> {
+        self.lang.clone()
     }
     pub fn item(&self, id: &str) -> String {
         if let Some(name) = crate::item_data::default_names::of(id) {
             return name.plain();
         }
         let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
-        self.map
-            .get(&format!("item.{namespace}.{path}"))
-            .or_else(|| self.map.get(&format!("block.{namespace}.{path}")))
-            .cloned()
+        self.get(&format!("item.{namespace}.{path}"))
+            .or_else(|| self.get(&format!("block.{namespace}.{path}")))
+            .map(str::to_owned)
             .unwrap_or_else(|| path.replace('_', " "))
     }
     /// An item's display name in the selected language: `item.*` then
@@ -252,7 +306,7 @@ impl Names {
             .or_else(|| self.get(key).map(str::to_owned))
     }
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.map.get(key).map(String::as_str)
+        self.lang.as_deref().and_then(|l| l.get(key))
     }
 }
 
@@ -586,6 +640,10 @@ impl Creative {
     /// when permissions have not changed. The next refresh recollects mod stacks.
     pub fn invalidate_build(&mut self) {
         self.built = false;
+        *self
+            .lines_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.forget_items();
     }
     /// `CreativeModeTabs.buildAllTabContents` with `permissions` and the
@@ -735,6 +793,30 @@ impl Creative {
             self.forget_items();
         }
     }
+    /// The game's normal creative tooltip lines for the search items (mod
+    /// edits included), lower-cased here; they stand in for the exported and
+    /// localized lines until the language, catalog or registry changes.
+    pub fn set_search_tooltip_lines(&mut self, lines: Vec<Vec<String>>) {
+        let lines: Arc<[Vec<String>]> = lines
+            .into_iter()
+            .map(|ls| ls.into_iter().map(|l| java_lower(&l)).collect())
+            .collect();
+        *self
+            .lines_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some((lang::generation(), true, lines));
+        self.forget_items();
+    }
+    /// Whether the game still owes the search its tooltip lines: none
+    /// supplied for the current language and catalog.
+    pub fn search_tooltip_lines_stale(&self) -> bool {
+        let cache = self.lines_cache.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(
+            cache.as_ref(),
+            Some((built, true, lines))
+                if *built == lang::generation() && lines.len() == self.search_items.len()
+        )
+    }
     /// Opening the screen: vanilla rebuilds CreativeModeInventoryScreen, whose
     /// init() makes a fresh search box and a zeroed scrollbar; only the tab
     /// persists (its static selectedTab). selectTab on the reopened screen
@@ -753,24 +835,31 @@ impl Creative {
     pub fn search_results(&self, term: &str, names: &Names) -> Vec<usize> {
         let english = lang::code() == lang::DEFAULT
             && names.display_get("itemGroup.search").as_deref() == names.get("itemGroup.search");
+        let mut provided = false;
         let local = if term.is_empty() || term.starts_with('#') {
-            Arc::from([])
-        } else if english && self.search_index.iter().all(|e| !e.lines.is_empty()) {
-            // The exported English lines are the whole index.
             Arc::from([])
         } else {
             let generation = lang::generation();
             let mut cache = self.lines_cache.lock().unwrap_or_else(|e| e.into_inner());
-            match cache.as_ref().filter(|(built, _)| *built == generation) {
-                Some((_, lines)) => lines.clone(),
+            match cache.as_ref().filter(|(built, _, lines)| {
+                *built == generation && lines.len() == self.search_items.len()
+            }) {
+                Some((_, is_provided, lines)) => {
+                    provided = *is_provided;
+                    lines.clone()
+                }
+                None if english && self.search_index.iter().all(|e| !e.lines.is_empty()) => {
+                    // The exported English lines are the whole index.
+                    Arc::from([])
+                }
                 None => {
                     let lines = self.localized_lines(&|k| names.display_get(k));
-                    *cache = Some((generation, lines.clone()));
+                    *cache = Some((generation, false, lines.clone()));
                     lines
                 }
             }
         };
-        self.search_results_in(term, names, &local, english)
+        self.search_results_in(term, names, &local, english && !provided, provided)
     }
     /// `SessionSearchTrees.getTooltipLines`: the translated tooltip lines for the name search.
     fn localized_lines(&self, translate: &dyn Fn(&str) -> Option<String>) -> Arc<[Vec<String>]> {
@@ -798,6 +887,7 @@ impl Creative {
         names: &Names,
         local: &[Vec<String>],
         english: bool,
+        provided: bool,
     ) -> Vec<usize> {
         let all = 0..self.search_index.len();
         if term.is_empty() {
@@ -836,7 +926,7 @@ impl Creative {
             } else {
                 &e.lines
             };
-            let exported = english || e.lines.is_empty();
+            let exported = !provided && (english || e.lines.is_empty());
             let local = local.get(i).map_or(&[][..], Vec::as_slice);
             let hit = |t: &str| {
                 (exported && any(lines.iter().map(String::as_str), t))
@@ -1578,9 +1668,7 @@ mod tests {
         let mut c = creative(90);
         c.select(2);
         assert!(c.tab().inventory);
-        assert!(!c.can_scroll(&Names {
-            map: HashMap::new()
-        }));
+        assert!(!c.can_scroll(&Names::default()));
     }
 
     #[test]
@@ -1921,9 +2009,7 @@ mod tests {
         );
         // A saved sword in slot 0, an empty slot, then the hint.
         c.set_saved_hotbars(vec![stack("diamond_sword", 1), stack("air", 0), hint]);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         let window = c.display_window(&names);
         assert_eq!(
             window.stack(Creative::DISPLAY).cloned(),
@@ -1973,9 +2059,7 @@ mod tests {
     #[test]
     fn search_matches_vanilla_trees() {
         let c = creative(0);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         let q = |s: &str| c.search_results(s, &names);
         assert_eq!(q(""), [0, 1, 2]);
         assert_eq!(q("ANVIL"), [0]);
@@ -2001,19 +2085,26 @@ mod tests {
     fn search_matches_the_display_name_in_the_selected_language() {
         let c = creative(0);
         let names = Names {
-            map: HashMap::from([
-                ("item.minecraft.anvil".to_owned(), "铁砧".to_owned()),
-                ("item.minecraft.wooden_hoe".to_owned(), "木锄".to_owned()),
-            ]),
+            lang: Some(Arc::new(lang::Language::of(
+                "en_us",
+                [
+                    ("item.minecraft.anvil".to_owned(), "铁砧".to_owned()),
+                    ("item.minecraft.wooden_hoe".to_owned(), "木锄".to_owned()),
+                ],
+            ))),
+            ..Default::default()
         };
         let tr = |k: &str| names.get(k).map(str::to_owned);
         let local = c.localized_lines(&tr);
-        let q = |s: &str| c.search_results_in(s, &names, &local, false);
+        let q = |s: &str| c.search_results_in(s, &names, &local, false, false);
         assert_eq!(q("铁砧"), [0]);
         assert_eq!(q("木锄"), [2]);
         // Only the selected language's lines count outside English.
         assert!(q("anvil").is_empty());
-        assert_eq!(c.search_results_in("anvil", &names, &local, true), [0]);
+        assert_eq!(
+            c.search_results_in("anvil", &names, &local, true, false),
+            [0]
+        );
         // A colon's path searches the display name too.
         assert_eq!(q("minecraft:铁砧"), [0]);
     }
@@ -2027,18 +2118,41 @@ mod tests {
         let ru: HashMap<&str, &str> = HashMap::from([("item.minecraft.anvil", "Наковальня")]);
         let tr = |k: &str| ru.get(k).map(|v| (*v).to_owned());
         let local = c.localized_lines(&tr);
-        let q = |s: &str, english| c.search_results_in(s, &names, &local, english);
+        let q = |s: &str, english| c.search_results_in(s, &names, &local, english, false);
         assert_eq!(q("наков", false), [0]);
         assert!(q("anvil", false).is_empty());
         assert_eq!(q("anvil", true), [0]);
     }
 
     #[test]
+    fn search_uses_the_games_tooltip_lines_when_provided() {
+        // The game hands over its normal creative tooltip lines (mod edits
+        // included): they replace the exported lines outright, while ids
+        // and tags still search as before.
+        let mut c = creative(0);
+        let names = Names::default();
+        assert!(c.search_tooltip_lines_stale());
+        c.set_search_tooltip_lines(vec![
+            vec!["replacement words".to_owned()],
+            vec!["Crafting Table".to_owned()],
+            vec!["Wooden Hoe".to_owned()],
+        ]);
+        assert!(!c.search_tooltip_lines_stale());
+        let q = |s: &str| c.search_results(s, &names);
+        assert_eq!(q("replacement"), [0]);
+        // Stale exported text - the old name and the hoe's lines - is gone.
+        assert!(q("anvil").is_empty());
+        assert!(q("attack speed").is_empty());
+        assert_eq!(q("table"), [1]);
+        // Id and tag searches are unaffected.
+        assert_eq!(q("minecraft:anvil"), [0]);
+        assert_eq!(q("#hoe"), [2]);
+    }
+
+    #[test]
     fn scrollbar_drag_follows_the_mouse_while_held() {
         let mut c = creative(90);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         c.selected = 1;
         // Pressing the track holds the scrollbar without moving it.
         assert!(c.press_scrollbar(180.0, 60.0, &names));
@@ -2071,9 +2185,7 @@ mod tests {
     #[test]
     fn scrollbar_asks_for_the_cursor_its_state_calls_for() {
         use crate::widgets::Cursor;
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         let mut c = creative(90);
         c.selected = 1;
         // Over the track: the hand. Beside it: no request at all.
@@ -2138,9 +2250,7 @@ mod tests {
     #[test]
     fn wheel_moves_one_row_per_notch() {
         let mut c = creative(90);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         c.selected = 1;
         let rows = (93usize.div_ceil(9) - 5) as f32;
         c.wheel(-1.0, &names);
@@ -2221,9 +2331,7 @@ mod tests {
         // Fallback tab: no panic, empty id, not search.
         assert_eq!(c.tab().id, "");
         assert!(!c.tab().search);
-        let names = Names {
-            map: HashMap::new(),
-        };
+        let names = Names::default();
         assert!(c.items(&names).is_empty());
         assert!(c.tab_headers().is_empty());
         assert_eq!(c.search_tab(), None);
@@ -2278,15 +2386,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod source_name_tests {
-    #[test]
-    fn item_names_read_selected_namespace_resources_without_files() {
-        use horizon_assets::resource_source::{Resource, ResourceSource};
-        let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
-            "assets/reader/lang/en_us.json".into(),
-            Resource::bytes(br#"{"item.reader.widget":"Selected widget"}"#.to_vec()),
-        )]));
-        let names = super::Names::load(&source);
-        assert_eq!(names.item("reader:widget"), "Selected widget");
-    }
-}
+#[path = "creative_name_tests.rs"]
+mod source_name_tests;

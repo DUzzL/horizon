@@ -635,6 +635,20 @@ impl Game<'_> {
             }
             Target::Mob(id) => self.mob_command_name(id),
             Target::Dragon(id) => self.dragon_command_name(id),
+            Target::General(id) => {
+                if let Some(name) = self
+                    .resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.custom_name.as_ref())
+                {
+                    return name.clone();
+                }
+                let ty = self.target_type(Target::General(id));
+                Text::translate(&format!("entity.{}", ty.replace(':', ".")), &[])
+            }
             other => {
                 // Entity.getDisplayName: the CustomName component, else the type.
                 // An ominous item spawner keeps its compound in its own `raw`.
@@ -1362,54 +1376,19 @@ impl Game<'_> {
         }
     }
     /// `ItemStack.getHoverName` as `Text`: the custom name, a part's
-    /// `item_name`, else vanilla's hover name (potion contents, lodestone
-    /// compass, `item_name` component, written book title, shield color,
-    /// player head, ominous banner, or the item's translated name).
+    /// `item_name`, else vanilla's hover name (see
+    /// `stations::hover_name_text` for the vanilla order).
     pub(in crate::game) fn stack_hover_name_text(&self, s: &ItemStack) -> Text {
-        let item = &*s.item;
-        if let Some(c) = s.data().and_then(|data| data.custom_name.as_ref()) {
-            return horizon_client::component::name_text(c);
-        }
-        if let Some(name) = self.part_item_name(s) {
+        // A part's `item_name` sits between the custom name and vanilla's
+        // hover chain; `hover_name_text` itself reads the custom name first.
+        if s.data()
+            .and_then(|data| data.custom_name.as_ref())
+            .is_none()
+            && let Some(name) = self.part_item_name(s)
+        {
             return name;
         }
-        if let Some(key) = horizon_client::brewing::contents_name_key(s) {
-            // A potion's or tipped arrow's own name, over its `item_name`.
-            Text::translate(&key, &[])
-        } else if item == "minecraft:compass"
-            && s.data()
-                .is_some_and(|d| d.other("minecraft:lodestone_tracker").is_some())
-        {
-            // `CompassItem.getName`: a lodestone tracker names it, over `item_name`.
-            Text::translate("item.minecraft.lodestone_compass", &[])
-        } else if let Some(name) = s.item_name_text() {
-            // `ItemStack.getItemName`: the `item_name` component wins over the
-            // item's own name (`Item.getName`), so a datapack's or a server's
-            // renaming shows here as it does on the tooltip's first line, and
-            // a content mod's default name for its item as well.
-            name
-        } else if s
-            .data()
-            .is_some_and(|d| d.other("!minecraft:item_name").is_some())
-        {
-            Text::empty()
-        } else if let Some(title) = s
-            .data()
-            .and_then(|d| d.written.as_ref())
-            .map(|w| w.title.clone())
-            .filter(|t| !horizon_core::java_character::is_blank(t))
-        {
-            Text::literal(title)
-        } else if item == "minecraft:shield"
-            && let Some(color) = s.data().and_then(|d| d.base_color.as_deref())
-        {
-            // `ShieldItem.getName`: the banner's base colour names the shield.
-            Text::translate(&format!("item.minecraft.shield.{color}"), &[])
-        } else if let Some(head) = horizon_client::item_tooltip::player_head_name(s) {
-            head.text()
-        } else {
-            Text::translate(&self.item_description_key(item), &[])
-        }
+        horizon_client::stations::hover_name_text(&self.pack.names, s)
     }
     /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
     /// a part's `item_name`, a written book's title, a potion's effect name,
@@ -1583,6 +1562,32 @@ impl Game<'_> {
                 e.velocity_mut().y = 0.0;
                 e.set_on_ground(true);
             });
+            // `Entity.setOnGround` runs `checkSupportingBlock(onGround, null)`
+            // before it returns, so a mob's supporting block is settled at its
+            // new feet this tick (a piston's carry reads it), not left as the
+            // one under where it stood before the teleport — with vanilla's
+            // retain rule for the null movement: a miss stores the empty
+            // result only when `onGroundNoBlocks` was already set, and keeps
+            // the previous block (setting the flag) on a first miss. The trait
+            // write above carries no world, so the refresh is done here, its
+            // only caller.
+            if let Target::Mob(id) = t
+                && let Some((area, from)) = g
+                    .mobs
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.supporting_query())
+            {
+                let found = g
+                    .mob_world_base_without_teams(&[])
+                    .supporting_block(area, from);
+                if let Some(m) = g.mobs.iter_mut().find(|m| m.id == id) {
+                    if found.is_some() || m.on_ground_no_blocks {
+                        m.supporting = found;
+                    }
+                    m.on_ground_no_blocks = found.is_none();
+                }
+            }
         });
     }
     /// Writes `rotation` to the saved compound of an entity whose model has no slot for it (a cloud, a
@@ -1608,8 +1613,9 @@ impl Game<'_> {
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         turn_riders: bool,
+        reset_camera: bool,
     ) {
-        self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders);
+        self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders, reset_camera);
     }
     fn teleport_to_relative(
         &mut self,
@@ -1618,10 +1624,11 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) {
         // An entity in another level is teleported in the level that holds it.
         let _ = self.in_target_level(t, |g| {
-            g.teleport_to_in_level(t, pos, rotation, relative, turn_riders)
+            g.teleport_to_in_level(t, pos, rotation, relative, turn_riders, reset_camera)
         });
     }
     pub(super) fn teleport_to_in_level(
@@ -1631,8 +1638,9 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) {
-        let from = self.place_teleport_filed(t, pos, rotation, relative, turn_riders);
+        let from = self.place_teleport_filed(t, pos, rotation, relative, turn_riders, reset_camera);
         if let (Some(entity), Some(to)) = (self.network_entity_id(t), self.target_position(t))
             && let (true, Some(from)) = (self.options.dedicated.is_some(), from)
         {
@@ -1649,6 +1657,7 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) -> Option<[f64; 3]> {
         use super::entity::Entity;
         let from = self.target_position(t);
@@ -1667,7 +1676,14 @@ impl Game<'_> {
             Target::General(_) => {}
             Target::Guest(_) => {
                 self.for_player(t, |g| {
-                    g.teleport_to_relative(Target::Player, pos, rotation, relative, turn_riders)
+                    g.teleport_to_relative(
+                        Target::Player,
+                        pos,
+                        rotation,
+                        relative,
+                        turn_riders,
+                        reset_camera,
+                    )
                 });
             }
             Target::Player => {
@@ -1682,6 +1698,16 @@ impl Game<'_> {
                 // `Entity.teleportSetPosition` reads `PositionMoveRotation.of(this)`
                 // after the wake.
                 let v = self.tp_wake(v, relative);
+                // ServerPlayer.teleportTo(resetCamera): after the wake and
+                // before the move, setCamera(this) hands the view back to the
+                // player, so the tick camera does not drag them to the watched
+                // entity again. `TeleportCommand.performTeleport` and
+                // `SpreadPlayersCommand` pass true. A guest acting through
+                // this swapped body keeps the host's camera: their own ends
+                // on the teleport counter in their tick (lan_camera.rs).
+                if reset_camera && self.lan_acting.is_none() {
+                    self.set_camera(None);
+                }
                 // ServerPlayer.teleport: removeVehicle before placing the player.
                 self.stop_riding();
                 // A server's player teleported within their level is placed at once;
@@ -2261,7 +2287,8 @@ impl Game<'_> {
                 if !self.teleport_across(t, level, pos, rotation, true, TeleportMotion::Stop)? {
                     // TeleportCommand.teleportToEntity: the destination's angles,
                     // which the riders turn to as well.
-                    self.teleport_to(t, pos, rotation, true);
+                    // TeleportCommand.performTeleport passes resetCamera=true.
+                    self.teleport_to(t, pos, rotation, true, true);
                     self.tp_lands(t);
                 }
             }
@@ -2375,7 +2402,8 @@ impl Game<'_> {
             )? {
                 continue;
             }
-            self.teleport_to_relative(t, pos, rotation, relative, turn_riders);
+            // TeleportCommand.performTeleport passes resetCamera=true.
+            self.teleport_to_relative(t, pos, rotation, relative, turn_riders, true);
             // LookAt.perform after a successful teleportTo.
             if let Some(f) = facing {
                 self.send_player_look_at(t, anchored_eyes, f, facing_entity);
@@ -3110,6 +3138,7 @@ impl Game<'_> {
             .then(|| horizon_client::save::PendingContainerLoot::from_tag(tag))
             .flatten();
         let mut changed = false;
+        let key = self.world.block_entities.stored(key);
         self.world.with_chunk_extras(key, |extras| {
             changed = extras.pending_loot.get(&key) != pending.as_ref();
             extras.pending_loot.remove(&key);
@@ -3123,6 +3152,8 @@ impl Game<'_> {
         key: (i32, i32, i32),
         tag: &mut horizon_core::nbt::Tag,
     ) {
+        // Pending loot is kept at the stored position (`take_loot_table`).
+        let key = world.block_entities.stored(key);
         if !matches!(
             world.block_entities.get(&key),
             Some(horizon_client::containers::BlockEntity::Chest(_))
@@ -4409,22 +4440,11 @@ impl Game<'_> {
             .italic();
             self.feedback_unbroadcast(outgoing);
         }
-        let connections: Vec<u32> = targets
+        let guests: Vec<usize> = targets
             .iter()
-            .filter_map(|t| match t {
-                Target::Guest(conn) => Some(*conn),
-                _ => None,
-            })
+            .filter_map(|&t| self.target_guest(t))
             .collect();
         if let Some(host) = &self.lan {
-            let guests: Vec<usize> = host
-                .hub
-                .guests
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| connections.contains(&g.conn))
-                .map(|(k, _)| k)
-                .collect();
             host.hub.whisper_from_source(
                 &guests,
                 horizon_client::lan::data::component_nbt(&name.component()),
@@ -4432,6 +4452,15 @@ impl Game<'_> {
             );
         }
         targets.len() as i32
+    }
+    /// The guest a player target is: another player by connection, or the player in place while a
+    /// guest's command runs as them. None for the host's own player and anything else.
+    fn target_guest(&self, target: Target) -> Option<usize> {
+        match target {
+            Target::Guest(conn) => self.guest_index(conn),
+            Target::Player => self.guest_index(self.lan_acting?),
+            _ => None,
+        }
     }
     /// MessageArgument: `@p`-style selectors in a message become names.
     pub(in crate::game) fn expand_selectors(&mut self, raw: &str) -> Text {
@@ -4603,11 +4632,25 @@ mod teleport_pitch_tests {
         ] {
             game.yaw = 10.0;
             game.pitch = 20.0;
-            game.teleport_to_in_level(Target::Player, [0.0; 3], Some(rotation), [false; 3], true);
+            game.teleport_to_in_level(
+                Target::Player,
+                [0.0; 3],
+                Some(rotation),
+                [false; 3],
+                true,
+                false,
+            );
             assert_eq!([game.yaw, game.pitch], expected);
             game.mobs[0].yaw = 10.0;
             game.mobs[0].head_pitch = 20.0;
-            game.teleport_to_in_level(Target::Mob(42), [0.0; 3], Some(rotation), [false; 3], true);
+            game.teleport_to_in_level(
+                Target::Mob(42),
+                [0.0; 3],
+                Some(rotation),
+                [false; 3],
+                true,
+                false,
+            );
             assert_eq!([game.mobs[0].yaw, game.mobs[0].head_pitch], expected);
         }
         game.build_registries();
@@ -4681,7 +4724,14 @@ mod teleport_pitch_tests {
             let at = Vec3::new(0.5, 64.0, 0.5);
             game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
 
-            game.teleport_to_in_level(Target::Player, [at.x, at.y, at.z], None, [false; 3], false);
+            game.teleport_to_in_level(
+                Target::Player,
+                [at.x, at.y, at.z],
+                None,
+                [false; 3],
+                false,
+                false,
+            );
 
             assert!(game.player.as_ref().is_some_and(|p| p.teleported));
         });
@@ -4968,6 +5018,7 @@ mod teleport_rider_tests {
                 Some([90.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let vehicle = game.mobs.iter().find(|m| m.id == 42).unwrap();
             assert_eq!(vehicle.position, Vec3::new(10.0, 70.0, -4.0));
@@ -4987,6 +5038,7 @@ mod teleport_rider_tests {
                 Some([180.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(rider.yaw, 210.0, "the rider turns by the vehicle's turn");
@@ -4997,6 +5049,7 @@ mod teleport_rider_tests {
                 Some([0.0, 0.0]),
                 [false; 3],
                 false,
+                false,
             );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(
@@ -5005,7 +5058,14 @@ mod teleport_rider_tests {
             );
             // Entity.teleport's stopRiding(): a target that is itself a passenger
             // leaves its vehicle, or the next sync seats it where it was.
-            game.teleport_to_in_level(Target::Mob(43), [0.0, 64.0, 0.0], None, [false; 3], false);
+            game.teleport_to_in_level(
+                Target::Mob(43),
+                [0.0, 64.0, 0.0],
+                None,
+                [false; 3],
+                false,
+                false,
+            );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(rider.extra.mount, None, "the teleported rider dismounted");
             assert_eq!(rider.position, Vec3::new(0.0, 64.0, 0.0));
@@ -5036,6 +5096,7 @@ mod teleport_rider_tests {
                 Some([40.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();
             assert_eq!(
@@ -5050,6 +5111,7 @@ mod teleport_rider_tests {
                 Some([50.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();
             assert_eq!(
@@ -5062,6 +5124,7 @@ mod teleport_rider_tests {
                 [10.0, 64.0, 10.0],
                 Some([0.0, 0.0]),
                 [false; 3],
+                false,
                 false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();

@@ -144,7 +144,7 @@ impl ModsState {
         }
     }
 
-    pub(super) fn code_owner_enabled(&self, owner: &str) -> bool {
+    pub(in crate::game) fn code_owner_enabled(&self, owner: &str) -> bool {
         let initially_disabled = self.code_switches.as_ref().is_some_and(|switches| {
             !switches.applied.load(std::sync::atomic::Ordering::Acquire)
                 && switches.disabled.contains(owner)
@@ -220,6 +220,25 @@ impl ModsState {
         true
     }
 
+    pub(super) fn stage_enabled_inventory(
+        &self,
+        current_resources: &std::path::Path,
+        vanilla_root: &std::path::Path,
+    ) -> horizon_client::Result<Option<horizon_assets::resource_source::ResourceRoot>> {
+        let previous = horizon_mod_package::enabled::EnabledMods::read(current_resources)?;
+        let next = self.enabled_inventory(|id| previous.client_ids().any(|loaded| loaded == id));
+        if previous == next && !self.condition_root_needs_reload() {
+            return Ok(None);
+        }
+        let base = self
+            .content_base
+            .get()
+            .cloned()
+            .unwrap_or_else(|| vanilla_root.to_path_buf());
+        let jars = horizon_client::logging::game_home().join("jars");
+        Ok(Some(content_overlay(&base, self, &jars)?.root))
+    }
+
     fn report_refusals(&self, rows: &mut [Installed]) {
         let refused = self.refused.lock().unwrap();
         for row in rows {
@@ -280,7 +299,8 @@ pub(super) fn install_registration_data(root: &Path) -> horizon_client::Result<(
             directory,
             crate::entry::runtime_environment::get().clone(),
         )
-        .with_capability_coverage(coverage::builtin, coverage::block_entity),
+        .with_capability_coverage(coverage::builtin, coverage::block_entity)
+        .with_entity_living(coverage::entity_type_is_living),
     );
     Ok(())
 }
@@ -1437,11 +1457,9 @@ fn validate_mob_effect_modifiers(
         let mut seen_ids = std::collections::HashSet::new();
         for m in &e.attribute_modifiers {
             if !known_attributes.contains(&m.attribute) {
-                return Err(format!(
-                    "mob effect {}: unknown attribute {}",
-                    e.id, m.attribute
-                )
-                .into());
+                return Err(
+                    format!("mob effect {}: unknown attribute {}", e.id, m.attribute).into(),
+                );
             }
             if !namespaced_id(&m.id) {
                 return Err(format!(
@@ -1485,15 +1503,16 @@ fn register_mob_effects(
     prepared: &std::path::Path,
     mods: &[horizon_client::mod_content::ContentMod],
 ) -> horizon_client::Result<()> {
-    use horizon_client::brewing::{
-        self, Category, ModEffectModifier, ModEffectRegistration,
-    };
+    use horizon_client::brewing::{self, Category, ModEffectModifier, ModEffectRegistration};
     use horizon_mod_package::content::EffectCategory;
     let effects = horizon_client::mod_content::mob_effects_with_owners(mods);
     if effects.is_empty() {
         return Ok(());
     }
-    if effects.iter().any(|(_, e)| !e.attribute_modifiers.is_empty()) {
+    if effects
+        .iter()
+        .any(|(_, e)| !e.attribute_modifiers.is_empty())
+    {
         let known = known_attribute_ids(prepared)?;
         validate_mob_effect_modifiers(&effects, &known)?;
     }
@@ -1573,6 +1592,7 @@ fn register_menu_types(
     menu_books::validate_registered(&menus)?;
     let set = containers::register_mod_menu_types(menus.iter().map(|m| {
         let results = m.results.iter().map(|&r| usize::from(r)).collect();
+        let inputs = m.inputs.iter().map(|&i| usize::from(i)).collect();
         let crafting = m.crafting.map(|c| containers::ModCrafting {
             grid: c.grid.into(),
             size: c.size.into(),
@@ -1587,6 +1607,7 @@ fn register_menu_types(
             m.slots.into(),
             m.data_slots.into(),
             results,
+            inputs,
             crafting,
             links,
         )
@@ -1809,28 +1830,6 @@ impl Game<'_> {
         }
     }
 
-    /// Stage a fresh root when admission changes or registered conditions need reevaluation.
-    /// The caller publishes it after every server reload listener prepared.
-    pub(super) fn stage_enabled_inventory(
-        &self,
-    ) -> horizon_client::Result<Option<horizon_assets::resource_source::ResourceRoot>> {
-        let previous = horizon_mod_package::enabled::EnabledMods::read(&self.options.resources)?;
-        let next = self
-            .mods
-            .enabled_inventory(|id| previous.client_ids().any(|loaded| loaded == id));
-        if previous == next && !self.condition_root_needs_reload() {
-            return Ok(None);
-        }
-        let base = self
-            .mods
-            .content_base
-            .get()
-            .cloned()
-            .unwrap_or_else(|| self.vanilla_root());
-        let jars = horizon_client::logging::game_home().join("jars");
-        Ok(Some(content_overlay(&base, &self.mods, &jars)?.root))
-    }
-
     /// Lists the installed mods on the Mods page. Content mods load with the resources
     /// (`content_root`); native ones are built into the game (`native_hooks.rs`). Unsupported
     /// files get the same unreadable-file row as any other invalid package.
@@ -2037,6 +2036,9 @@ impl Game<'_> {
             .borrow_mut()
             .retire_disabled(&self.settings.mods.disabled);
         self.toast_holds
+            .retire_disabled(&self.settings.mods.disabled);
+        self.prepared_world_texts
+            .borrow_mut()
             .retire_disabled(&self.settings.mods.disabled);
         self.mods.apply_code_switches(&self.settings.mods.disabled);
     }
@@ -3615,9 +3617,7 @@ mod tests {
 
     #[test]
     fn mob_effect_attribute_modifier_validation_refuses_unknown_attribute_and_duplicates() {
-        use horizon_mod_package::content::{
-            EffectAttributeModifier, EffectCategory, MobEffect,
-        };
+        use horizon_mod_package::content::{EffectAttributeModifier, EffectCategory, MobEffect};
         let known: std::collections::HashSet<String> = [
             "minecraft:movement_speed".to_owned(),
             "minecraft:attack_damage".to_owned(),
@@ -3660,7 +3660,10 @@ mod tests {
         let err = validate_mob_effect_modifiers(&[("ruby", &bad_op)], &known)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unknown attribute modifier operation"), "{err}");
+        assert!(
+            err.contains("unknown attribute modifier operation"),
+            "{err}"
+        );
 
         let dup_id = make(vec![
             EffectAttributeModifier {

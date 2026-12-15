@@ -38,6 +38,52 @@ fn observed_overlay_id(overlays: &[(bool, &'static str)]) -> Option<&'static str
     overlays.iter().find_map(|(open, id)| open.then_some(*id))
 }
 
+fn subtree_has_handler(
+    tree: &horizon_client::command::Dispatcher,
+    start: usize,
+    handler: &str,
+) -> bool {
+    let mut stack = vec![start];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        let entry = &tree.nodes[node];
+        if entry.command == Some(handler) {
+            return true;
+        }
+        stack.extend(entry.children.iter().copied());
+    }
+    false
+}
+
+/// Whether `command` targets a registered client mod command whose permission level exceeds
+/// `registries.permission`: a player below that level neither completes nor runs it.
+pub(in crate::game) fn client_command_withheld_in(
+    tree: &horizon_client::command::Dispatcher,
+    registries: &mut horizon_client::command::Registries,
+    command: &str,
+) -> bool {
+    let level = registries.permission;
+    if level >= 4 || tree.parse(command, registries).executable().is_ok() {
+        return false;
+    }
+    registries.permission = 4;
+    let elevated = tree.parse(command, registries);
+    registries.permission = level;
+    if elevated
+        .executable()
+        .is_ok_and(|(_, id)| id == horizon_client::command::MOD_COMMAND)
+    {
+        return true;
+    }
+    elevated.context.nodes.iter().any(|&(node, _)| {
+        tree.nodes[node].permission > level
+            && subtree_has_handler(tree, node, horizon_client::command::MOD_COMMAND)
+    })
+}
+
 impl Game<'_> {
     fn modal_screen_id(&self) -> Option<&'static str> {
         observed_overlay_id(&[
@@ -135,7 +181,8 @@ impl Game<'_> {
     /// server's, not on a guest's behalf). Otherwise it is a plain assignment.
     fn screen_hooks_heard(&self) -> bool {
         (mod_api::__private::listened(mod_api::HookId::ScreenOpening)
-            || mod_api::__private::listened(mod_api::HookId::ScreenClosing))
+            || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
     }
@@ -349,8 +396,7 @@ impl Game<'_> {
         self.build_screen();
         // Told here, so the frame's `observe_screen` sees no change to announce.
         self.screen_state.observed = self.observed_now();
-        let none = self.screen_change_view(Screen::Playing);
-        self.native_screen_init_post(&screen_view_with_id(&none, id));
+        self.run_screen_init_post_id(id);
         true
     }
 
@@ -424,11 +470,11 @@ impl Game<'_> {
         }
         if let Some(title) = self.title.as_mut() {
             title.mode = mode;
+            title.clear_removed_children();
         }
         self.build_screen();
         self.screen_state.observed = self.observed_now();
-        let none = self.screen_change_view(Screen::Playing);
-        self.native_screen_init_post(&screen_view_with_id(&none, id));
+        self.run_screen_init_post_id(id);
     }
 
     /// Shows `title`, as `Minecraft.setScreen(new TitleScreen())` (or the
@@ -455,6 +501,7 @@ impl Game<'_> {
             self.title_change(None);
         }
         self.title = None;
+        self.screen_state.removed_children.clear();
         self.build_screen();
         self.screen_state.observed = self.observed_now();
     }
@@ -530,14 +577,75 @@ impl Game<'_> {
                 );
             }
             if let Some(new) = &current {
-                self.native_screen_init_post(&new.view());
+                self.run_screen_init_post(&new.view());
             }
         } else if let (Some(old), Some(new)) = (&self.screen_state.observed, &current)
             && old.rect != new.rect
         {
-            self.native_screen_init_post(&new.view());
+            self.run_screen_init_post(&new.view());
         }
         self.screen_state.observed = current;
+    }
+
+    /// Fires `screen_init_post` for an overlay or title screen `id` using the
+    /// full window as its view.
+    pub(super) fn run_screen_init_post_id(&mut self, id: &'static str) {
+        let observed = {
+            let none = self.screen_change_view(Screen::Playing);
+            self.observe_view(screen_view_with_id(&none, id))
+        };
+        self.run_screen_init_post(&observed.view());
+    }
+
+    /// Fires `screen_init_post` with the screen's built controls in
+    /// registration order, applying any removals until the next re-init.
+    pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.native_screen_init_post(screen);
+        if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
+            return;
+        }
+        let is_title = self
+            .title
+            .as_ref()
+            .is_some_and(|title| title.mode.id() == screen.id);
+        self.screen_state.removed_children.clear();
+        let [_, _, rw, rh] = screen.rect;
+        let (w, h) = if rw > 0.0 && rh > 0.0 {
+            (rw, rh)
+        } else {
+            self.screen_state.build.size()
+        };
+
+        let mut children = if let Some(title) = self.title.as_mut().filter(|_| is_title) {
+            title.clear_removed_children();
+            title.mods = self.settings.mods.installed.len();
+            title.init_children(w, h, &self.gui.atlas)
+        } else if screen.id == "paused" {
+            self.pause_init_children(w, h)
+        } else {
+            Vec::new()
+        };
+
+        let initial_ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+        self.native_screen_init_post_v2(screen, &mut children);
+
+        if initial_ids.is_empty() {
+            return;
+        }
+        let kept: std::collections::HashSet<&str> =
+            children.iter().map(|c| c.id.as_str()).collect();
+        let removed: std::collections::HashSet<String> = initial_ids
+            .into_iter()
+            .filter(|id| !kept.contains(id.as_str()))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        if let Some(title) = self.title.as_mut().filter(|_| is_title) {
+            title.set_removed_children(removed);
+        } else if screen.id == "paused" {
+            self.screen_state.removed_children = removed;
+        }
     }
 }
 
@@ -604,21 +712,20 @@ pub(super) struct OpenNativeScreen {
     key: Pos,
     window: i32,
     block: Option<String>,
+    block_origin: Option<Pos>,
     screen: mod_api::Screen,
+    slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
 }
 
 impl OpenNativeScreen {
     /// The block the menu is of: where the server said, else the clicked
-    /// block its slots are under (a server without `horizon:menu_extra`).
+    /// block for a legacy server, independently of the slot storage key.
     fn pos(&self) -> Option<[i32; 3]> {
         match &self.extra {
             Some(extra) => extra.pos,
-            None if self.block.is_some() && self.key.0 != i32::MIN => {
-                Some([self.key.0, self.key.1, self.key.2])
-            }
-            None => None,
+            None => self.block_origin.map(|(x, y, z)| [x, y, z]),
         }
     }
     /// Data slot `id` of window `window`'s menu: false for another window's
@@ -1465,6 +1572,32 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
     cancel
 }
 
+/// `native_living_death_protection` for the damage code: a non-hand protective item stack
+/// supplied after neither hand carried one, or `None` when no listener supplies a non-empty stack
+/// or any listener cancels.
+pub(super) fn death_protection(
+    level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+) -> Option<ItemStack> {
+    if !mod_api::__private::listened(mod_api::HookId::LivingDeathProtection) {
+        return None;
+    }
+    let (entity, kind, source) = hurt_server_args(hurting, level.attack());
+    let mut stack = None;
+    let mut cancel = false;
+    HitLevel::new(level).native_living_death_protection(
+        entity,
+        kind,
+        &source,
+        &mut stack,
+        &mut cancel,
+    );
+    if cancel {
+        return None;
+    }
+    stack.filter(|s| s.count > 0 && !s.item.is_empty())
+}
+
 /// The level a hit or a landing happens in, as its hooks' level host: its blocks, its random and its
 /// own attachments. Not `GameLevel`, which a hit can't build: a mob's hit lands in the mob
 /// tick, where the world is read by every mob and its random is lent out, and building one
@@ -1472,11 +1605,43 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
 pub(super) struct HitLevel<'a>(
     pub(super) DamageLevel<'a>,
     pub(super) Option<&'a mod_api::SweptEntity>,
+    pub(super) Option<horizon_client::health::LivingBody<'a>>,
+    pub(super) Option<horizon_client::health::LivingBody<'a>>,
 );
 
 impl<'a> HitLevel<'a> {
     pub(in crate::game) fn new(level: DamageLevel<'a>) -> Self {
-        Self(level, None)
+        Self(level, None, None, None)
+    }
+    pub(super) fn for_hit(
+        level: DamageLevel<'a>,
+        mob: Option<&'a horizon_client::mobs::Mob>,
+        causing_id: i32,
+    ) -> Self {
+        let victim = mob
+            .map(horizon_client::health::LivingBody::Mob)
+            .or_else(|| level.victim_body());
+        let causing = if causing_id != 0 {
+            victim
+                .filter(|body| body.entity_id() == causing_id)
+                .or_else(|| {
+                    level
+                        .causing_body()
+                        .filter(|body| body.entity_id() == causing_id)
+                })
+        } else {
+            None
+        };
+        Self(level, None, victim, causing)
+    }
+    pub(in crate::game) fn living_party(
+        &self,
+        party: mod_api::LivingParty,
+    ) -> Option<horizon_client::health::LivingBody<'a>> {
+        match party {
+            mod_api::LivingParty::Victim => self.2,
+            mod_api::LivingParty::Causing => self.3,
+        }
     }
 }
 
@@ -1504,7 +1669,7 @@ pub(super) fn invulnerability_check(
 /// `native_living_incoming_damage` for the damage code: whether it
 /// canceled the hit.
 pub(super) fn incoming_damage(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     victim: Victim,
     container: &mut DamageContainer,
@@ -1512,6 +1677,10 @@ pub(super) fn incoming_damage(
     if !mod_api::__private::listened(mod_api::HookId::LivingIncomingDamage) {
         return false;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut canceled = false;
     let attack = level.attack();
@@ -1519,7 +1688,7 @@ pub(super) fn incoming_damage(
         return false;
     };
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_incoming_damage(
+    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_incoming_damage(
         mod_api::__private::LivingIncomingDamageCall {
             entity,
             kind,
@@ -1538,16 +1707,25 @@ pub(super) fn incoming_damage(
 
 /// `native_living_damage_pre` for the damage code.
 pub(super) fn damage_pre(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     container: &mut DamageContainer,
 ) {
     if !mod_api::__private::listened(mod_api::HookId::LivingDamagePre) {
         return;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_damage_pre(entity, kind, &source, &mut snapshot);
+    HitLevel::for_hit(level.reborrow(), mob, source.causing).native_living_damage_pre(
+        entity,
+        kind,
+        &source,
+        &mut snapshot,
+    );
     *container = snapshot
         .try_into_engine(&())
         .expect("scalar damage snapshot");
@@ -1555,16 +1733,21 @@ pub(super) fn damage_pre(
 
 /// `native_living_damage_post` for the damage code.
 pub(super) fn damage_post(
-    level: DamageLevel<'_>,
+    mut level: DamageLevel<'_>,
     hurting: Hurting<'_>,
     container: &DamageContainer,
 ) {
     if !mod_api::__private::listened(mod_api::HookId::LivingDamagePost) {
         return;
     }
+    let mob = match hurting {
+        Hurting::Mob(mob, _) => Some(mob),
+        _ => None,
+    };
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel::new(level).native_living_damage_post(entity, kind, &source, &snapshot);
+    HitLevel::for_hit(level.reborrow(), mob, source.causing)
+        .native_living_damage_post(entity, kind, &source, &snapshot);
 }
 
 /// `native_living_shield_block` for the damage code. Its one
@@ -1706,6 +1889,7 @@ pub(super) const DAMAGE_HOOKS: DamageHooks = DamageHooks {
     post: Some(damage_post),
     knockback: Some(knockback),
     totem: Some(use_totem),
+    death_protection: Some(death_protection),
     shield: Some(shield_block),
     accepted: Some(living_death::capture_hit),
 };
@@ -1746,7 +1930,7 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
             // keeps the caller's collector and write list as they were (arismoko/horizon#2247's
             // rule: a mod's panic never breaks the model).
             let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                HitLevel(level.reborrow(), Some(swept)).native_entity_inside(
+                HitLevel(level.reborrow(), Some(swept), None, None).native_entity_inside(
                     crate::game::native_hooks::fire::EntityInsideCall {
                         dimension,
                         entity: contact.entity,
@@ -2486,15 +2670,9 @@ impl Game<'_> {
         world: &horizon_client::world::World,
         pos: [i32; 3],
     ) -> Vec<[f64; 6]> {
-        self.block_collision_shape_in(world, pos)
-            .boxes()
-            .iter()
-            .map(|bounds| {
-                let min = bounds.min_position();
-                let max = bounds.max_position();
-                [min.x, min.y, min.z, max.x, max.y, max.z]
-            })
-            .collect()
+        crate::game::native_block_state_reads::voxel_shape_boxes(
+            &self.block_collision_shape_in(world, pos),
+        )
     }
     /// The window's width and height in physical pixels, independent of GUI
     /// scale; none on a server or when no window exists.
@@ -3330,10 +3508,9 @@ impl Game<'_> {
         let s = self.shown_native_screen()?;
         s.screen
             .slots
-            .get(slot)
-            .copied()
-            .flatten()
-            .map(|p| (p[0], p[1]))
+            .get(slot)?
+            .as_ref()
+            .map(|s| (s.position[0], s.position[1]))
     }
     /// The container slots the open mod screen shows (300.. ids).
     pub(super) fn native_screen_slots(&self) -> Option<Vec<usize>> {
@@ -3408,6 +3585,7 @@ impl Game<'_> {
         }
         if let Some(block) = &s.block {
             self.native_screen_draw(block, &s.data, batch, [ox, oy]);
+            self.native_screen_draw_v2(block, &s.data, batch, [ox, oy], s.pos());
         }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         if s.screen.own_labels {
@@ -3662,13 +3840,39 @@ impl Game<'_> {
         }
     }
     /// A client mod's command (the `command` hook); a server never asks.
+    ///
+    /// A registered client command whose usage requires a higher permission level than the local
+    /// player's (`ui.registries.permission`) is withheld so it falls through to the server as an
+    /// unknown command would.
     pub(super) fn client_mod_command(&mut self, command: &str) -> bool {
         if self.lan_acting.is_some() {
+            return false;
+        }
+        if self.client_command_withheld(command) {
             return false;
         }
         let mut ran = false;
         self.native_command(command, &mut ran);
         ran
+    }
+
+    fn client_command_withheld(&mut self, command: &str) -> bool {
+        if self.ui.registries.permission >= 4 {
+            return false;
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            return client_command_withheld_in(&remote.chat_tree, &mut self.ui.registries, command);
+        }
+        if !mod_api::__private::listened(mod_api::HookId::RegisterClientCommands) {
+            return false;
+        }
+        // The tree `chat_tree_for(None)` kept when it was built for this connection's start,
+        // so a submission checks the level without re-asking the mods each time.
+        let tree = match &self.local_chat_tree {
+            Some(tree) => tree.clone(),
+            None => self.chat_tree_for(None),
+        };
+        client_command_withheld_in(&tree, &mut self.ui.registries, command)
     }
     /// The zoom in effect while playing (a native mod's); the spyglass's own
     /// view wins.
@@ -4129,6 +4333,7 @@ mod tests {
             257,
             0,
             Vec::new(),
+            Vec::new(),
             None,
             None,
         )]));
@@ -4208,6 +4413,10 @@ mod tests {
                 ),
                 (5, 10, 1, false)
             );
+            assert_eq!(
+                sharpness.description,
+                mod_api::Text::translate("enchantment.minecraft.sharpness", Vec::new())
+            );
             let binding = all
                 .iter()
                 .find(|e| e.id == "minecraft:binding_curse")
@@ -4241,12 +4450,17 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_servers_synced_enchantment_reaches_the_registry_reads() {
-        use crate::game::{execution_role::ExecutionRole, game_tests::tests::server_game};
+        super::super::native_entity_refs::tests::with_game(assert_synced_enchantment_reads);
+    }
+
+    fn assert_synced_enchantment_reads(game: &mut super::Game<'_>) {
+        use crate::game::execution_role::ExecutionRole;
         use horizon_protocol::connection::Pipe;
+        use horizon_protocol::packets::configuration::{
+            RegistryData, RegistryEntry, RegistryTags, TagEntry, UpdateTags,
+        };
         use std::sync::Arc;
 
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "EnchantReadTest").unwrap();
@@ -4278,7 +4492,45 @@ mod tests {
             (drill.max_level, drill.weight, drill.anvil_cost, drill.curse),
             (3, 3, 4, false)
         );
+        assert_eq!(drill.description, mod_api::Text::literal("Drill"));
+        let sharpness = all.iter().find(|e| e.id == "minecraft:sharpness").unwrap();
+        assert_eq!(
+            sharpness.description,
+            mod_api::Text::translate("enchantment.minecraft.sharpness", Vec::new())
+        );
         assert_eq!(game.enchantment_min_cost("fixture:drill", 2), Some(18));
+        let pickaxe = mod_api::__private::item_key("minecraft:diamond_pickaxe").unwrap();
+        assert!(game.enchantment_supports("fixture:drill", pickaxe));
+
+        // The local table doesn't know the server's curse tag. Both its initial
+        // membership and a later replacement use the server's registry order.
+        Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).add(RegistryData {
+            registry: "minecraft:enchantment".into(),
+            entries: vec![
+                RegistryEntry {
+                    id: "minecraft:sharpness".into(),
+                    data: None,
+                },
+                RegistryEntry {
+                    id: "fixture:drill".into(),
+                    data: None,
+                },
+            ],
+        });
+        for (ids, expected) in [(vec![1], true), (vec![], false)] {
+            Arc::make_mut(&mut game.remote.as_mut().unwrap().registries).add_tags(&UpdateTags {
+                registries: vec![RegistryTags {
+                    registry: "minecraft:enchantment".into(),
+                    tags: vec![TagEntry {
+                        name: "minecraft:curse".into(),
+                        ids,
+                    }],
+                }],
+            });
+            let updated = game.enchantments();
+            let drill = updated.iter().find(|e| e.id == "fixture:drill").unwrap();
+            assert_eq!(drill.curse, expected);
+        }
     }
     #[test]
     #[ignore = "daily"]
@@ -5010,6 +5262,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(game.screen_hovered_item(), None);
+        assert_eq!(game.screen_hovered_stack(), None);
     }
 
     /// A mod's own screen opens only over the world, never over another
@@ -5355,8 +5608,10 @@ mod tests {
             layout_revision: 0,
             key: (0, 0, 0),
             window: 4,
+            block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
+            slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,
         };

@@ -184,6 +184,17 @@ pub fn fluid_look(id: &str) -> Option<FluidLook> {
         .cloned()
 }
 
+/// A snapshot of every declared fluid look, for a published resource generation: the
+/// geometry built for a pack keeps this copy, so a later reload's staging (which rewrites
+/// [`FLUID_LOOKS`] before the new pack is published, and is not rolled back when a reload
+/// listener fails) cannot pair staged appearances with the still-active atlas.
+pub fn fluid_looks_snapshot() -> BTreeMap<String, FluidLook> {
+    FLUID_LOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// JSON with its object keys in file order, so a rewritten table differs
 /// from the original only by what was added.
 #[derive(Clone, Debug, PartialEq)]
@@ -1029,6 +1040,9 @@ struct NewItem {
     template: Option<String>,
 }
 
+#[path = "mod_content_lang.rs"]
+mod lang_names;
+
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
     items: Vec<NewItem>,
@@ -1795,18 +1809,10 @@ impl<'a> Plan<'a> {
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
         let mut tabs = Vec::new();
-        let mut lang = BTreeMap::new();
         for m in &sorted {
             tabs.extend(m.content.creative_tabs.iter());
-            for ns in &m.content.namespaces {
-                let Ok(bytes) = m.content.file(&format!("assets/{ns}/lang/en_us.json")) else {
-                    continue;
-                };
-                if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-                    lang.extend(map);
-                }
-            }
         }
+        let lang = lang_names::for_mods(&sorted);
         let (vanilla_contexts, warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
         Ok(Plan {
             blocks,
@@ -1961,6 +1967,12 @@ impl<'a> Plan<'a> {
         }
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
+        }
+        if let Some(v) = p.ignited_by_lava {
+            row.set("ignited_by_lava", J::Bool(v));
+        }
+        if let Some(v) = p.replaceable {
+            row.set("replaceable", J::Bool(v));
         }
         if let Some(shape) = p.render_shape {
             row.set("render_shape", J::Str(shape.name().into()));
@@ -2155,6 +2167,23 @@ impl<'a> Plan<'a> {
             "block-behaviours.json" => {
                 states(doc, "states", false, false)?;
                 block_rules::patch_behaviours_states(&self.blocks, doc);
+                if let Some(J::Arr(state_rows)) = doc.at("states") {
+                    for b in &self.blocks {
+                        let Some(instrument) = b.decl.properties.instrument else {
+                            continue;
+                        };
+                        let first = b.rename.first as usize;
+                        for row in &mut state_rows[first..first + b.order.len()] {
+                            let J::Arr(cols) = row else {
+                                return Err("behaviour state row is not an array".into());
+                            };
+                            if cols.len() <= 8 {
+                                cols.resize(9, J::Null);
+                            }
+                            cols[8] = J::Str(instrument.name().into());
+                        }
+                    }
+                }
                 let Some(J::Arr(blocks)) = doc.at("blocks") else {
                     return Err("no blocks".into());
                 };
@@ -2260,8 +2289,16 @@ impl<'a> Plan<'a> {
                         continue;
                     };
                     // Faces beside a block that occludes nothing are drawn (`Block.shouldRenderFace`).
-                    if !model && b.decl.properties.occludes == Some(false) {
-                        entry.set("can_occlude", J::Bool(false));
+                    if !model {
+                        if b.decl.properties.occludes == Some(false) {
+                            entry.set("can_occlude", J::Bool(false));
+                        }
+                        if let Some(skip) = b.decl.properties.skip_same_block_faces {
+                            entry.set(
+                                "rule",
+                                J::Str(if skip { "same_block" } else { "never" }.into()),
+                            );
+                        }
                     }
                     if model && let Some(schema) = entry.get_mut("schema") {
                         for (property_name, property) in &b.decl.state_properties {
@@ -2676,10 +2713,17 @@ impl<'a> Plan<'a> {
                         else {
                             continue;
                         };
-                        if b.decl.properties.occludes == Some(false)
-                            && let Tag::Byte(flags) = &mut v
-                        {
-                            *flags &= !16;
+                        if let Tag::Byte(flags) = &mut v {
+                            if b.decl.properties.occludes == Some(false) {
+                                *flags &= !16;
+                            }
+                            if let Some(replaceable) = b.decl.properties.replaceable {
+                                if replaceable {
+                                    *flags |= 4;
+                                } else {
+                                    *flags &= !4;
+                                }
+                            }
                         }
                         if let (Some(f), Some(slot)) =
                             (b.decl.properties.friction, v.get_mut("friction"))

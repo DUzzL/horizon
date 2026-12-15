@@ -70,50 +70,77 @@ fn list_file() -> PathBuf {
 
 /// The servers, in the order they were added; folders on this computer that are gone are left out.
 pub fn list() -> Vec<Entry> {
-    let entries: Vec<Entry> = fs::read_to_string(list_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    entries
+    list_in(&list_file())
+}
+
+fn list_in(file: &Path) -> Vec<Entry> {
+    entries_at(file)
+        .unwrap_or_default()
         .into_iter()
         .filter(|e| e.host.is_some() || e.dir.is_dir())
         .collect()
 }
 
+/// Every entry the file holds, readable now or not: a mutation writes this
+/// back, or an unplugged drive's server would be forgotten for good. A file
+/// that is there but cannot be read or parsed is an error rather than an empty
+/// list: rewriting from nothing would drop every server it still holds.
+fn entries_at(file: &Path) -> Result<Vec<Entry>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
 fn save_list(entries: &[Entry]) -> Result<(), String> {
-    let path = list_file();
-    fs::create_dir_all(backend::data_dir()).map_err(|e| e.to_string())?;
+    save_list_at(&list_file(), entries)
+}
+
+fn save_list_at(path: &Path, entries: &[Entry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let text = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    // A torn write would drop every server from the sidebar: write beside
-    // the list, flush it, and rename it into place. Without the flush a
-    // power cut can leave a file of the right length full of zeros.
-    let partial = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&partial).map_err(|e| e.to_string())?;
+    // A torn write would drop every server from the sidebar: write beside the
+    // list, flush it, and rename it into place. Without the flush a power cut
+    // can leave a file of the right length full of zeros; without a private
+    // temporary file (a second window or the CLI saving at the same time), one
+    // writer renames the other's half-written file into place.
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&partial, &path).map_err(|e| e.to_string())
+    file.persist(path).map(drop).map_err(|e| e.to_string())
 }
 
 /// Adds a server folder to the list (once).
 pub fn add(entry: Entry) -> Result<(), String> {
-    let mut all = list();
+    add_in(&list_file(), entry)
+}
+
+fn add_in(file: &Path, entry: Entry) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| (&e.host, &e.dir) != (&entry.host, &entry.dir));
     all.push(entry);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on this computer off the list; its folder stays.
 pub fn forget(dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    forget_in(&list_file(), dir)
+}
+
+fn forget_in(file: &Path, dir: &Path) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| e.host.is_some() || e.dir != dir);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on another computer off the list; nothing there changes.
 pub fn forget_remote(host: &str, dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    let mut all = entries_at(&list_file())?;
     all.retain(|e| e.host.as_deref() != Some(host) || e.dir != dir);
     save_list(&all)
 }
@@ -176,11 +203,30 @@ pub fn slug(name: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "server".into()
+    let out = if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    };
+    if device_slug(&out) {
+        format!("{out}-1")
     } else {
         out
     }
+}
+
+/// Whether a finished slug is a Windows device name (`CON`, `NUL`, `COM1`, …):
+/// Windows opens a device for those whatever the folder, so a slug must not be
+/// one (see `browser::safe_name` for file names). Slugs are lowercase ASCII
+/// with `-` separators and no dots, so the whole slug is the device stem.
+pub(crate) fn device_slug(slug: &str) -> bool {
+    let upper = slug.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|port| {
+            upper
+                .strip_prefix(port)
+                .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// A new folder for a server called `name`, under `servers/` in the data folder.
@@ -781,7 +827,6 @@ fn lease_engine(engine: &Command, data: &Path) -> Result<Vec<crate::run_leases::
 }
 
 fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(), Problem> {
-    use std::io::{BufRead, BufReader, Read};
     let since = log_length(dir);
     let mut child = command
         .stdin(Stdio::null())
@@ -790,18 +835,15 @@ fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(),
         .spawn()
         .map_err(|e| Problem::plain(format!("Couldn't run horizon-server: {e}")))?;
     let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let mut err = child.stderr.take();
+    let err = child.stderr.take();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(e) = &mut err {
-            let _ = e.read_to_string(&mut text);
-        }
+        let text = err.map(crate::process::output_text).unwrap_or_default();
         let _ = tx_err.send(text);
     });
     let (tx_line, rx_line) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for l in crate::process::output_lines(stdout) {
                 if tx_line.send(l).is_err() {
                     break;
                 }
@@ -905,7 +947,10 @@ impl Problem {
                     "Port {port} is already used by another program (maybe another server). Use a free \
                      port instead: friends then add it to the address."
                 ),
-                fix: Some(Fix::UsePort(free_port(port + 1, &[]))),
+                // No verified free port (every candidate taken/unbindable): offer no
+                // suggestion rather than presenting an unverified port as free.
+                fix: free_port(port.checked_add(1).unwrap_or(1024), &ports_taken())
+                    .map(Fix::UsePort),
             };
         }
         if has("no prepared game files") || has("not found next to the resources") {
@@ -1002,17 +1047,26 @@ impl Default for NewServer {
     }
 }
 
-/// A port nobody listens on, from `from` up, and not one of `taken`.
-pub fn free_port(from: u16, taken: &[u16]) -> u16 {
+/// A port nobody listens on, from `from` up, and not one of `taken`; `None` when
+/// no candidate in the searched range is verified free.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
     let bind = if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1")
     {
         "127.0.0.1"
     } else {
         "0.0.0.0"
     };
-    (from..u16::MAX)
-        .find(|p| !taken.contains(p) && std::net::TcpListener::bind((bind, *p)).is_ok())
-        .unwrap_or(from)
+    free_port_by(from, taken, &|p| {
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+/// The search `free_port` runs, with availability asked of `available` (so tests need
+/// no real sockets): from `from` to the top of the range, then from 1024.
+fn free_port_by(from: u16, taken: &[u16], available: &dyn Fn(u16) -> bool) -> Option<u16> {
+    (from..=u16::MAX)
+        .chain(1024..from)
+        .find(|p| !taken.contains(p) && available(*p))
 }
 
 /// The game and panel ports for a new server: distinct — the panel pick
@@ -1194,8 +1248,14 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     Ok(entry)
 }
 
-/// A copy of a world folder, without the lock a running game holds.
-fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy of a world folder, holding its `session.lock` so the game cannot
+/// write it while it is read; the lock file itself stays out of the copy.
+fn copy_world(from: &Path, to: &Path) -> Result<(), String> {
+    let _lock = crate::worlds::lock_world(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    copy_tree(from, to).map_err(|e| e.to_string())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -1205,7 +1265,7 @@ fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let target = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_world(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }

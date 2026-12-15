@@ -246,9 +246,8 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
 }
 /// `Vec3.yRot(-yaw)` of an attachment point.
 fn rotated([x, y, z]: [f64; 3], yaw: f32) -> [f64; 3] {
-    let a = -f64::from(yaw).to_radians();
-    let (sin, cos) = (a.sin(), a.cos());
-    [x * cos + z * sin, y, z * cos - x * sin]
+    let v = Vec3::new(x, y, z).rotate_y(-yaw * trig::DEG_TO_RAD);
+    [v.x, v.y, v.z]
 }
 /// `Entity.positionRider`: the vehicle's position plus its rotated passenger
 /// attachment, less the rider's own vehicle attachment.
@@ -703,17 +702,13 @@ fn controller<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a Seen> {
         })
 }
 /// Vehicle goal flags are independent of whether the rider has a combat target.
-/// Ravager.updateControlFlags permits raiders, unlike Mob.updateControlFlags.
+/// Ravager.updateControlFlags permits riders in `minecraft:raiders`, unlike Mob.updateControlFlags.
 pub fn drive(m: &mut Mob, w: &MobWorld) {
     let rider = controller(m, w);
-    let disabled = rider
-        .is_some_and(|r| m.species() != Species::Ravager || !super::raider::is_raider(r.species));
-    let flags = CONTROLLED
-        | if m.species() == Species::Ravager {
-            TARGET
-        } else {
-            0
-        };
+    let ravager = m.species() == Species::Ravager;
+    let disabled =
+        rider.is_some_and(|r| !ravager || !w.entity_type_is("minecraft:raiders", &r.kind.id));
+    let flags = CONTROLLED | if ravager { TARGET } else { 0 };
     if disabled {
         m.ai.goals.disabled |= flags;
     } else {
@@ -1248,6 +1243,11 @@ mod tests {
         // Facing west (yaw 90), behind is to the east.
         let [x, _, z] = rotated(behind, 90.0);
         assert!((x - 0.0625).abs() < 1e-9 && z.abs() < 1e-9);
+        // 26.3 Vec3.yRot at a non-cardinal yaw.
+        assert_eq!(
+            seat(behind, 0.0, Vec3::ZERO, 37.42),
+            Vec3::new(0.037977829575538635, 2.2625, -0.04963439330458641)
+        );
     }
     fn of(id: u32, species: Species) -> Mob {
         let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();

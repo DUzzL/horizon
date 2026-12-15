@@ -26,6 +26,41 @@ pub trait ClientRenderClientHost {
     #[access(PublishedResources)]
     fn instance_group_destroy(&self, group: InstanceGroupRef) -> Result<(), GroupError>;
     /// Side: client.
+    /// Lay out one line of world text once (font metrics, bidi shaping, glyph lookup, and optional
+    /// name-tag background) and retain its 2D glyph mesh for repeated draws via
+    /// [`WorldDrawContext::prepared_text`].
+    ///
+    /// `color` is packed `0xAARRGGBB` (including alpha), and `background` adds the translucent
+    /// name-tag backdrop behind the glyphs, matching [`WorldText`]. Newly rasterized glyphs upload
+    /// with the next frame. The handle is owned by the calling mod and becomes
+    /// [`PreparedWorldTextError::Stale`] on [`destroy_prepared_world_text`](Self::destroy_prepared_world_text),
+    /// owner mod disable, world close, or any resource, font, or language reload.
+    /// A line may contain up to 256 KiB of UTF-8. Each mod can retain up to 1,024 lines
+    /// and 65,536 quads in total, including backgrounds.
+    #[access(PublishedResources)]
+    fn prepare_world_text(
+        &self,
+        text: &str,
+        color: u32,
+        background: bool,
+    ) -> Result<PreparedWorldTextRef, PreparedWorldTextError>;
+    /// Side: client.
+    /// Query the laid-out font-pixel bounds and quad count of a retained world text line;
+    /// use [`PreparedWorldTextRef::bounds`].
+    #[access(PublishedResources)]
+    fn prepared_world_text_bounds(
+        &self,
+        text: PreparedWorldTextRef,
+    ) -> Result<PreparedWorldTextBounds, PreparedWorldTextError>;
+    /// Side: client.
+    /// Retire a retained world text line and release its cached glyph quads;
+    /// use [`PreparedWorldTextRef::destroy`].
+    #[access(PublishedResources)]
+    fn destroy_prepared_world_text(
+        &self,
+        text: PreparedWorldTextRef,
+    ) -> Result<(), PreparedWorldTextError>;
+    /// Side: client.
     /// Asks `block_render_visibility` again for every state and, when the answers differ
     /// from those in use, remeshes every loaded section with them. Call it when your answer changes (a toggle key, a scan
     /// finishing) and once when the player joins, not every frame: a rebuild takes the workers a
@@ -142,6 +177,16 @@ pub trait ClientRenderClientHost {
     fn block_sprites(&self, blocks: &[BlockState]) -> Vec<Option<BlockSprites>>;
     /// Side: client.
     /// Published asset/data read: available in Setup, Reloading and World.
+    /// For a client mod: the sprites each item's default GUI model draws (resource packs
+    /// included), resolved for a default stack with no components at seed 0.
+    /// `ItemSprites::layers` lists every distinct `(texture, tint_index)` pair drawn by the
+    /// resolved layers' baked quads in draw order; `ItemSprites::particle` is the first layer's
+    /// particle sprite. Layers drawn by a special model renderer have no quads and add nothing.
+    /// `None` for an unknown item.
+    #[access(PublishedResources)]
+    fn item_sprites(&self, items: &[ItemKey]) -> Vec<Option<ItemSprites>>;
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
     /// For a client mod: each texture's sprite by name (`minecraft:block/stone`, `block/stone`), none for one no
     /// model uses. API 380.
     #[access(PublishedResources)]
@@ -163,8 +208,8 @@ pub trait ClientRenderClientHost {
     /// Side: client.
     /// Published asset/data read: available in Setup, Reloading and World.
     /// For a client mod: where GUI sprite `sprite` lies in the GUI atlas and its size, none for one the atlas lacks
-    /// (a server's metrics-only atlas lacks them all). The atlas names vanilla's sprites by path alone
-    /// (`gui/sprites/container/slot`) and a mod's with its namespace (`mymod:gui/panel`).
+    /// (a server's metrics-only atlas lacks them all). Looked up by GUI sprite id (`container/slot`,
+    /// `minecraft:container/slot`, or a mod's `mymod:panel`), as well as dynamic textures and registered atlas sprites.
     #[access(PublishedResources)]
     fn gui_sprite(&self, sprite: &Identifier) -> Option<AtlasRegion>;
     /// Side: client.
@@ -176,6 +221,30 @@ pub trait ClientRenderClientHost {
     /// client shows, and for a stale handle.
     #[access(WorldOnly)]
     fn player_skin(&self, entity: EntityRef) -> Option<PlayerSkin>;
+    /// Side: client.
+    /// Published asset/data read: available in Setup, Reloading and World.
+    /// Still-fluid appearance (stitched blocks-atlas sprite key, `0xAARRGGBB` tint, and block
+    /// light level `0..=15`) resolved for `fluid`, matching [`BlockEntityDrawContext::fluid_box`].
+    ///
+    /// Returns `None` for empty (`amount == 0` or `minecraft:empty`) or unresolved fluids, before
+    /// the blocks atlas is loaded, or on restricted/partial client hosts without fluid-render
+    /// state. Flowing fluid IDs (`minecraft:flowing_water`, `minecraft:flowing_lava`, and a mod
+    /// fluid's flowing form) resolve to their source fluid's still appearance. Stack components
+    /// do not affect the answer.
+    ///
+    /// A mod fluid's appearance is its declared look alone (`data/<mod>/horizon/fluid/<name>.json`
+    /// sprite and tint, light 0): a registered fluid model does not override the sprite here as it
+    /// does in the world and item fluid rendering, and a look naming no sprite — or one the atlas
+    /// lacks — answers `missingno` at the look's tint. A fluid with no declared look answers
+    /// `None`. `fluid_box` itself still draws only `minecraft:water` and `minecraft:lava`.
+    ///
+    /// Pass `look.sprite` directly to [`texture_sprites`](Self::texture_sprites) (for
+    /// `WorldDrawn::block_sprites`), not `quad`/`cube` (which look up the GUI atlas). Callers
+    /// drawing per frame should cache the result and invalidate when
+    /// [`block_sprites_version`](Self::block_sprites_version) changes.
+    #[access(PublishedResources)]
+    #[default_on_unavailable]
+    fn fluid_look(&self, fluid: &FluidStack) -> Option<FluidLook>;
     /// Side: client.
     /// Published asset/data read: available in Setup, Reloading and World.
     /// For a client mod: changes each time the resources load (a resource pack turned on or off can move every

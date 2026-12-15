@@ -940,6 +940,47 @@ pub struct ScreenView<'a> {
     pub partial_tick: f32,
 }
 
+/// A built-in control on a screen reported to [`Hooks::screen_init_post_v2`].
+///
+/// Listeners receive the screen's built controls in registration order and may
+/// remove entries from `event.children` so the screen neither draws nor clicks
+/// them until it initializes again (mode change, screen reopen, or resize).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct ScreenChild {
+    /// Stable identifier of the control on this screen (for example
+    /// `"singleplayer"`, `"options"`, `"quit-game"`,
+    /// `"not-affiliated-with-mojang-or-microsoft"` on the title screen, or
+    /// `"back-to-game"`, `"options"`, `"save-and-quit-to-title"` on the pause
+    /// screen).
+    pub id: String,
+    /// Translation key labelling the control (for example `"menu.singleplayer"`,
+    /// `"menu.options"`, `"horizon.title.not_affiliated"`), or its plain label
+    /// when it has no single translation key.
+    pub label: String,
+    /// The control's bounding box in GUI pixels: `[x, y, width, height]`.
+    pub bounds: [f32; 4],
+    /// Whether the control is currently active (clickable).
+    pub active: bool,
+}
+
+impl ScreenChild {
+    /// Constructs a screen child entry.
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        bounds: [f32; 4],
+        active: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            bounds,
+            active,
+        }
+    }
+}
+
 /// Mouse input about to be handled by a container screen.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, horizon_mod_api_macros::Wire)]
@@ -1006,43 +1047,6 @@ pub struct Minimap {
     pub rotate: bool,
     /// Draw the map as a circle instead of a square.
     pub round: bool,
-}
-
-/// A mod block's screen over its menu (`screen`): its size, where
-/// each of the container's slots is (`Slot.x`, `Slot.y`; none hides the
-/// slot, and so do slots past the list; the server's menu does not have a
-/// hidden slot either, so clicks and shift-clicks skip it), and the player inventory's first
-/// row (vanilla's is 84; the hotbar is 58 below it) and left column, from
-/// its top left.
-#[derive(Clone, Debug, Default, PartialEq)]
-// exhaustive: mods build it with a literal and the game reads every field
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct Screen {
-    /// Vanilla's container screens are 176 wide.
-    pub width: f32,
-    /// The screen's height in GUI pixels; vanilla's is 166.
-    pub height: f32,
-    /// Each menu slot's top-left (x, y), or `None` to hide it.
-    pub slots: Vec<Option<[f32; 2]>>,
-    /// The y of the player inventory's first row; vanilla's is 84.
-    pub inventory_y: f32,
-    /// The inventory's left column (vanilla's is 8).
-    pub inventory_x: f32,
-    /// The mod draws the title and the "Inventory" label itself
-    /// (`screen_draw`); Horizon leaves them out.
-    pub own_labels: bool,
-    /// The mod draws its own background (`screen_draw`), so Horizon
-    /// leaves out the plain panel and the slot frames.
-    pub own_background: bool,
-    /// The registered recipe book hosted beside this menu. Its declarations must
-    /// target this menu; no panel is enabled until authoritative settings arrive.
-    /// Leaving this unset keeps the screen without a recipe book.
-    pub recipe_book: Option<crate::RecipeBookTypeKey>,
-    /// Optional 20 × 18 recipe-book toggle position relative to this menu.
-    /// The screen author reserves this area, as vanilla screen templates do.
-    /// Without an anchor the engine uses an external gutter; if none fits,
-    /// the book is refused with a diagnostic while the menu remains usable.
-    pub recipe_book_toggle: Option<[f32; 2]>,
 }
 
 /// An item the panel shows (`panel_items`): its id

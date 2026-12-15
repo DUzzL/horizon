@@ -353,17 +353,23 @@ impl Launcher {
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it.
+    /// Opens the dialog for a copy of the selected instance, named after it and
+    /// starting on the build it plays: saving would otherwise hand the fresh
+    /// dialog's empty pin and Stable to `create_with_installation`, which
+    /// overwrites the copied values, and the copy would open the worlds it just
+    /// copied in another build. Both stay editable in the dialog.
     pub(super) fn start_copy(&mut self) {
-        let Some(name) = self.selected_instance().map(|i| i.name.clone()) else {
+        let Some(source) = self.selected_instance().cloned() else {
             return;
         };
         self.open_instance_dialog(None);
         self.servers
             .text(Field::InstanceName)
-            .set(format!("{name} copy"));
+            .set(format!("{} copy", source.name));
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
+            d.pin = source.version.clone();
+            d.channel = source.channel;
         }
     }
 
@@ -1086,7 +1092,7 @@ impl Launcher {
             .find(|i| i.id == id)
             .map(|i| i.name.clone());
         match instances::delete_with_selection(id) {
-            Ok((_, saved)) => {
+            Ok((_, store_saved, _selection_saved)) => {
                 if let Some(name) = name {
                     crate::glass_toast::say(trf("Deleted {name}", &[("name", &name)]));
                 }
@@ -1096,7 +1102,13 @@ impl Launcher {
                 if self.settings.instance.as_deref() == Some(id) {
                     self.settings.instance = None;
                     self.save_settings();
-                } else if let Err(error) = saved {
+                    // save_settings just reported its own outcome; a failed
+                    // store save is separate news (the selection save's
+                    // outcome is covered by that save).
+                    if let Err(error) = store_saved {
+                        self.settings_save_error = Some(error);
+                    }
+                } else if let Err(error) = store_saved {
                     self.settings_save_error = Some(error);
                 }
                 self.reload_instances();

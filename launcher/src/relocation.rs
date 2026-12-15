@@ -12,9 +12,22 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-fn remap(value: &mut Value, source: &Roots, target: &Roots) {
+fn remap(value: &mut Value, source: &Roots, target: &Roots, skipped: &[PathBuf]) {
     let Some(text) = value.as_str() else { return };
     let path = Path::new(text);
+    // A path inside a folder the migration does not copy (an instance's
+    // `.horizon-cache`) stays pointing at the source: remapping it would name
+    // a destination that was never built.
+    #[cfg(windows)]
+    let skipped_hit = skipped.iter().any(|skip| {
+        Path::new(&path.to_string_lossy().to_lowercase())
+            .starts_with(skip.to_string_lossy().to_lowercase())
+    });
+    #[cfg(not(windows))]
+    let skipped_hit = skipped.iter().any(|skip| path.starts_with(skip));
+    if skipped_hit {
+        return;
+    }
     // The build directory can be nested in the launcher directory: the most specific wins.
     let mut pairs = [
         (&source.launcher, &target.launcher),
@@ -38,6 +51,9 @@ fn remap(value: &mut Value, source: &Roots, target: &Roots) {
 
 /// Only fields whose schema denotes a filesystem path; never commands, URLs or arbitrary text.
 pub fn prepare_paths(stage: &Roots, source: &Roots, target: &Roots) -> Result<(), String> {
+    // Folders the migration itself leaves behind (each instance's game cache):
+    // a recorded path inside one keeps naming the source it still lives in.
+    let skipped = crate::instances::game_caches(&source.game);
     for name in ["settings.json", "servers.json", "instances.json"] {
         let path = stage.launcher.join(name);
         // A copied relative link must not be written through to another staged file.
@@ -55,7 +71,7 @@ pub fn prepare_paths(stage: &Roots, source: &Roots, target: &Roots) -> Result<()
             "settings.json" => {
                 for key in ["minecraft_dir", "server_dir", "background"] {
                     if let Some(v) = value.get_mut(key) {
-                        remap(v, source, target);
+                        remap(v, source, target, &skipped);
                     }
                 }
             }
@@ -63,7 +79,7 @@ pub fn prepare_paths(stage: &Roots, source: &Roots, target: &Roots) -> Result<()
                 if let Some(entries) = value.as_array_mut() {
                     for entry in entries {
                         if let Some(v) = entry.get_mut("dir") {
-                            remap(v, source, target);
+                            remap(v, source, target, &skipped);
                         }
                     }
                 }
@@ -71,8 +87,12 @@ pub fn prepare_paths(stage: &Roots, source: &Roots, target: &Roots) -> Result<()
             "instances.json" => {
                 if let Some(entries) = value.get_mut("instances").and_then(Value::as_object_mut) {
                     for entry in entries.values_mut() {
-                        if let Some(v) = entry.get_mut("java").and_then(|j| j.get_mut("home")) {
-                            remap(v, source, target);
+                        // Both slots: a Java instance switched to Horizon keeps
+                        // its Java home in `java_kept`, restored on switching back.
+                        for key in ["java", "java_kept"] {
+                            if let Some(v) = entry.get_mut(key).and_then(|j| j.get_mut("home")) {
+                                remap(v, source, target, &skipped);
+                            }
                         }
                     }
                 }
@@ -284,17 +304,34 @@ impl Worker {
     /// the result. A panic in the move is a failed move, still reported. stop set ends the move
     /// before its next file. The exit code.
     pub fn run_and_finish(&self, mut report: impl FnMut(Update), stop: &AtomicBool) -> i32 {
+        let mut steps = Vec::new();
+        let mut relay = |update| {
+            if let Update::Step(step) = update {
+                steps.push(step);
+            }
+            report(update);
+        };
         let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&mut report, stop)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&mut relay, stop)))
                 .unwrap_or_else(|_| {
                     Err(crate::i18n::tr("The move stopped unexpectedly").to_string())
                 });
-        self.finish(&result)
+        // Nothing may change the tree while the worker is verifying its copy.
+        if let Ok((_, root)) = &result {
+            crate::launcher_log::moved(root, &steps, true);
+        } else if !steps.is_empty() {
+            crate::launcher_log::moved(&backend::data_dir(), &steps, false);
+        }
+        self.finish(&result.map(|(backup, _)| backup))
     }
 
-    /// Moves the data, telling `report` what it does. Ok holds the old roots, which the
-    /// reopened launcher offers to remove.
-    fn run(&self, report: &mut impl FnMut(Update), stop: &AtomicBool) -> Result<String, String> {
+    /// Returns both the old roots, which the reopened launcher offers to remove, and
+    /// the new launcher root for the worker's diagnostics.
+    fn run(
+        &self,
+        report: &mut impl FnMut(Update),
+        stop: &AtomicBool,
+    ) -> Result<(String, PathBuf), String> {
         let target = self
             .target
             .as_ref()
@@ -340,7 +377,7 @@ impl Worker {
             },
         )?;
         let _ = writeln!(std::io::stdout(), "{}", destination.launcher.display());
-        Ok(backup)
+        Ok((backup, destination.launcher))
     }
 
     /// Reports the result and, for the launcher's move, opens it again to show it. The exit code.

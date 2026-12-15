@@ -7,7 +7,7 @@ use crate::{
     game_rules_screen::{Exit, RulesScreen},
     hud::{HudAtlas, HudBatch, rgba},
     lang,
-    save::Level,
+    save::{Level, SessionLock},
     text::{Text, format_translation},
 };
 use horizon_core::random::RandomSource;
@@ -17,7 +17,7 @@ use splash::{rolls_user_splash, splash_lines};
 use std::path::{Path, PathBuf};
 use std::{
     cell::{Cell, RefCell},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 mod buffet;
@@ -53,6 +53,16 @@ const LIST_BOTTOM: f32 = 60.0;
 const ROW_HEIGHT: f32 = 36.0;
 const ROW_WIDTH: f32 = 270.0;
 
+/// Native world metadata has no `level.dat_old` to recover from: only a whole-world backup brings
+/// it back, whether the world was picked from the list or opened directly.
+fn native_recovery_message(folder: &str, issue: &crate::save::DatIssue) -> String {
+    let why = match issue {
+        crate::save::DatIssue::Missing => "level.dat is missing",
+        crate::save::DatIssue::Unreadable(why) => why.as_str(),
+    };
+    format!("Failed to load native world \"{folder}\": {why}. Restore a whole-world backup.")
+}
+
 fn edit_top(h: f32) -> f32 {
     ((h.ceil() - 234.0) / 2.0).floor()
 }
@@ -74,7 +84,11 @@ fn recover_info(dir: &Path, old: bool, issue: Option<&crate::save::DatIssue>) ->
     if old && issue == Some(&DatIssue::Missing) {
         return None;
     }
-    let file = dir.join(if old { "level.dat_old" } else { "level.dat" });
+    let file = if old {
+        dir.join("level.dat_old")
+    } else {
+        crate::save::level_dat_path(dir)
+    };
     let date = match std::fs::metadata(file).and_then(|m| m.modified()) {
         Ok(time) => {
             let date: chrono::DateTime<chrono::Local> = time.into();
@@ -336,6 +350,12 @@ pub enum Mode {
     LowDiskSpace {
         world: WorldEntry,
     },
+    /// `WorldOpenFlows.confirmWorldCreation`'s ConfirmScreen over Create New World: the world
+    /// would be created with experimental features. `create` is the Create New World screen
+    /// that Yes creates from and No returns to.
+    ConfirmCreation {
+        create: Box<Mode>,
+    },
     /// A native mod's `request_world`, asked of the player before anything opens: Yes goes through
     /// Play's own checks (`play_from`) when the save is still the one shown, otherwise it is asked again with
     /// the save as it is now; No or Escape returns to the main page with nothing touched.
@@ -488,6 +508,10 @@ pub struct Title {
     caret: RefCell<crate::ui::Caret>,
     scroll: Cell<crate::ui::Scroll>,
     create_return_to_main: bool,
+    /// `CreateWorldScreen.recreated`: Create New World was opened by Re-Create, so
+    /// `confirmWorldCreation` warns about experimental features even when the
+    /// world's registries are stable.
+    create_recreated: bool,
     /// The Generate New World tile's request while the title shows Create New World
     /// (`RealmsCreateWorldFlow.createWorld`): its settings upload into the Realm's slot.
     realms_create: Option<crate::realms::CreateWorldRequest>,
@@ -517,15 +541,15 @@ pub struct Title {
     open_after_mods_backup: bool,
     /// The backup `OptimizeConfirm` asked for starts the optimization when done (with the
     /// Erase Cached Data choice).
-    optimize_after_backup: Option<bool>,
+    optimize_after_backup: Option<(bool, Arc<SessionLock>)>,
     /// The backup `RecoverWorldDataScreen.attemptRestore` makes first; the restore runs when it
     /// is done, whether the backup worked or not.
     restore_after_backup: bool,
     /// Where a native mod request's open returns to after a recovery (`Main`): set by Yes of
     /// `Mode::WorldRequest`, used by Continue of `Mode::Recovered`, cleared by any ordinary Play.
     recover_return: Option<Mode>,
-    /// The running `WorldUpgrader` of `Mode::Optimize`.
-    optimize: Option<WorldUpgrader>,
+    /// Drop the worker first: it joins before the world lock is released.
+    optimize: Option<(WorldUpgrader, Arc<SessionLock>)>,
     /// The Erase Cached Data box as last drawn: x, y, width, height.
     erase_check: Cell<[f32; 4]>,
     /// The folder to open next, once that backup has finished.
@@ -563,6 +587,10 @@ pub struct Title {
     pub mods: usize,
     #[cfg(test)]
     added_buttons_override: Option<&'static [&'static dyn horizon_hooks::title::Button]>,
+    /// Control ids removed by `screen_init_post` listeners for the current
+    /// title initialization; cleared on every re-init (mode change, reopen, or
+    /// resize).
+    removed_children: std::collections::HashSet<String>,
 }
 /// First button id reserved for buttons registered through `horizon_hooks::title`.
 const ADDED_BUTTON_BASE: u8 = 128;
@@ -571,6 +599,7 @@ pub(crate) struct Button {
     y: f32,
     w: f32,
     label: String,
+    label_key: Option<&'static str>,
     enabled: bool,
     id: u8,
     agent_id: Option<&'static str>,
@@ -584,6 +613,11 @@ pub(crate) struct Button {
 impl Button {
     fn identified(mut self, id: &'static str) -> Self {
         self.agent_id = Some(id);
+        self
+    }
+
+    fn key(mut self, key: &'static str) -> Self {
+        self.label_key = Some(key);
         self
     }
 
@@ -665,12 +699,16 @@ fn read_world(path: &Path, folder: String) -> Option<WorldEntry> {
             .filter(|m| m.is_file())
     };
     // getFileModificationTime: level.dat's, else level.dat_old's.
-    let file = file("level.dat").or_else(|| file("level.dat_old"))?;
+    let file = if crate::save::is_native_world(path) {
+        file(crate::save::NATIVE_LEVEL).or_else(|| file("level.dat"))?
+    } else {
+        file("level.dat").or_else(|| file("level.dat_old"))?
+    };
     let modified = file.modified().unwrap_or(std::time::UNIX_EPOCH);
     // readLevelSummary reads level.dat alone; when it fails the world is
     // still listed, as a CorruptedLevelSummary named after its folder.
     let level = Level::read_summary(path);
-    let root = crate::save::read_dat(&path.join("level.dat"));
+    let root = crate::save::read_current_level_dat(path);
     let (Some(level), Some(root)) = (level, root) else {
         return Some(WorldEntry::corrupted(folder, modified));
     };
@@ -711,11 +749,6 @@ fn read_world(path: &Path, folder: String) -> Option<WorldEntry> {
 /// level.dat's `enabled_features` name a known flag other than `minecraft:vanilla`
 /// (unknown names are dropped).
 fn experimental_features(data: &horizon_core::nbt::Tag) -> bool {
-    const EXPERIMENTAL: [&str; 3] = [
-        "minecraft:trade_rebalance",
-        "minecraft:redstone_experiments",
-        "minecraft:minecart_improvements",
-    ];
     let Some(horizon_core::nbt::Tag::List(flags)) = data.get("enabled_features") else {
         return false;
     };
@@ -723,14 +756,23 @@ fn experimental_features(data: &horizon_core::nbt::Tag) -> bool {
         let horizon_core::nbt::Tag::String(name) = flag else {
             return false;
         };
-        let name = name.to_string_lossy();
-        let id = if name.contains(':') {
-            name
-        } else {
-            format!("minecraft:{name}")
-        };
-        EXPERIMENTAL.contains(&id.as_str())
+        experimental_flag(&name.to_string_lossy())
     })
+}
+/// A flag `FeatureFlags.isExperimental` counts: one registered in `FeatureFlags.REGISTRY`
+/// other than `minecraft:vanilla` (`VANILLA_SET`). Unknown names are no flag at all.
+pub fn experimental_flag(name: &str) -> bool {
+    const EXPERIMENTAL: [&str; 3] = [
+        "minecraft:trade_rebalance",
+        "minecraft:redstone_experiments",
+        "minecraft:minecart_improvements",
+    ];
+    let id = if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    };
+    EXPERIMENTAL.contains(&id.as_str())
 }
 /// LevelSummary.createInfo: a hardcore world's mode in red (CommonColors.RED),
 /// else `gameMode.` + its GameType name, then commands and the version.
@@ -856,6 +898,7 @@ impl Mode {
             Self::OptimizeConfirm { .. } => "world_optimize_confirm",
             Self::Optimize { .. } => "world_optimize",
             Self::LowDiskSpace { .. } => "low_disk_space",
+            Self::ConfirmCreation { .. } => "world_create_confirm",
             Self::WorldRequest { .. } => "world_request",
             Self::MissingBiomeRegions { .. } => "missing_biome_regions",
             Self::MissingMods { .. } => "missing_mods",
@@ -938,8 +981,79 @@ impl Title {
             self.requested = Some(mode);
         } else {
             self.requested = None;
+            if mode.id() != self.mode.id() {
+                self.clear_removed_children();
+            }
             self.mode = mode;
         }
+    }
+    /// The child id of the main title screen's bottom notice (`PlainTextButton`).
+    pub const NOTICE_CHILD_ID: &'static str = "not-affiliated-with-mojang-or-microsoft";
+
+    fn child_id(&self, button: &Button) -> std::borrow::Cow<'static, str> {
+        // SelectWorldScreen.updateButtonStatus changes the primary action's label and
+        // automation id without rebuilding the button.
+        if matches!(self.mode, Mode::Select { .. }) && button.id == 10 {
+            return "play-selected-world".into();
+        }
+        button
+            .agent_id
+            .map_or_else(|| format!("button-{}", button.id).into(), Into::into)
+    }
+
+    /// The current mode's full built controls in registration order, before any
+    /// `screen_init_post` removals, for `screen_init_post` listeners.
+    pub fn init_children(&self, w: f32, h: f32, atlas: &HudAtlas) -> Vec<mod_api::ScreenChild> {
+        self.prepare_child_layout(atlas, w.ceil(), h.ceil());
+        let mut children: Vec<mod_api::ScreenChild> = self
+            .raw_buttons(w, h)
+            .into_iter()
+            .map(|b| {
+                mod_api::ScreenChild::new(
+                    self.child_id(&b),
+                    b.label_key.map_or(b.label, str::to_owned),
+                    [b.x, b.y, b.w, 20.0],
+                    b.enabled,
+                )
+            })
+            .collect();
+        if matches!(self.mode, Mode::Main) {
+            let (cw, ch) = (w.ceil(), h.ceil());
+            let notice = lang::get_or(
+                "horizon.title.not_affiliated",
+                "Not affiliated with Mojang or Microsoft",
+            );
+            let tw = HudBatch::text_width(atlas, &notice).ceil();
+            let rect = [cw - tw - 2.0, ch - 10.0, tw, 10.0];
+            self.credits_button.set(rect);
+            children.push(mod_api::ScreenChild::new(
+                Self::NOTICE_CHILD_ID,
+                "horizon.title.not_affiliated",
+                rect,
+                true,
+            ));
+        }
+        children
+    }
+
+    /// Clears all `screen_init_post` control removals (called on every re-init).
+    pub fn clear_removed_children(&mut self) {
+        self.removed_children.clear();
+    }
+
+    /// Records the control ids removed by `screen_init_post` listeners for the
+    /// current initialization.
+    pub fn set_removed_children(&mut self, removed: std::collections::HashSet<String>) {
+        self.removed_children = removed;
+        if self.is_child_removed(Self::NOTICE_CHILD_ID) {
+            self.credits_button.set([0.0; 4]);
+        }
+    }
+
+    /// Whether `id` was removed by a `screen_init_post` listener for the
+    /// current initialization.
+    pub fn is_child_removed(&self, id: &str) -> bool {
+        self.removed_children.contains(id)
     }
     /// The screen `set_mode` left for the game to announce and apply.
     pub fn take_requested(&mut self) -> Option<Mode> {
@@ -1027,6 +1141,7 @@ impl Title {
             caret: RefCell::default(),
             scroll: Cell::default(),
             create_return_to_main: false,
+            create_recreated: false,
             realms_create: None,
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
@@ -1065,6 +1180,7 @@ impl Title {
             mods: 0,
             #[cfg(test)]
             added_buttons_override: None,
+            removed_children: std::collections::HashSet::new(),
         }
     }
     /// Gate idle 3D cursor parallax on the off-by-default `titleBannerParallax` Extra.
@@ -1206,6 +1322,7 @@ impl Title {
         self.scroll.set(crate::ui::Scroll::default());
         let worlds = list_worlds(&self.saves);
         self.create_return_to_main = worlds.is_empty();
+        self.create_recreated = false;
         self.set_mode(if worlds.is_empty() {
             self.new_world()
         } else {
@@ -1227,6 +1344,7 @@ impl Title {
     /// first, as the world list's Create button does (`preparing`), and its Cancel comes back to the main page.
     pub fn open_new_world(&mut self) {
         self.create_return_to_main = true;
+        self.create_recreated = false;
         self.preparing = true;
     }
     /// Direct Connection's Join for `address` (a native mod's `request_title`): None for an address it would not
@@ -1266,6 +1384,7 @@ impl Title {
         *self.recent.borrow_mut() = None;
         if worlds.is_empty() {
             self.create_return_to_main = true;
+            self.create_recreated = false;
             self.set_mode(self.new_world());
             return;
         }
@@ -1438,6 +1557,7 @@ impl Title {
     pub fn finish_preparing(&mut self) {
         self.preparing = false;
         if !matches!(self.mode, Mode::Create { .. }) {
+            self.create_recreated = false;
             self.set_mode(self.new_world());
         }
         if let Mode::Create { options, .. } = &mut self.mode {
@@ -1634,24 +1754,34 @@ impl Title {
         if self.wheel_missing_mods(delta, size) {
             return false;
         }
-        // CycleButton.mouseScrolled reads only the vertical wheel.
-        if let Mode::Create {
-            creative, options, ..
-        } = &mut self.mode
-            && delta != 0.0
-        {
+        // CycleButton.mouseScrolled reads only the vertical wheel. A control
+        // removed by a `screen_init_post` listener does not cycle, so the hit
+        // test reads the filtered set before the mutable cycle.
+        if delta != 0.0 {
             let (w, h) = size;
-            let buttons =
-                create_world::buttons(w, h, *creative, options, self.preset_data.is_some());
-            if let Some(b) = buttons.iter().find(|b| {
-                b.enabled
-                    && cursor.0 >= b.x
-                    && cursor.0 < b.x + b.w
-                    && cursor.1 >= b.y
-                    && cursor.1 < b.y + 20.0
-            }) {
+            let hit = match &self.mode {
+                Mode::Create {
+                    creative, options, ..
+                } => create_world::buttons(w, h, *creative, options, self.preset_data.is_some())
+                    .into_iter()
+                    .find(|b| {
+                        b.enabled
+                            && !self.is_child_removed(&self.child_id(b))
+                            && cursor.0 >= b.x
+                            && cursor.0 < b.x + b.w
+                            && cursor.1 >= b.y
+                            && cursor.1 < b.y + 20.0
+                    })
+                    .map(|b| b.id),
+                _ => None,
+            };
+            if let Some(id) = hit
+                && let Mode::Create {
+                    creative, options, ..
+                } = &mut self.mode
+            {
                 let step = if delta > 0.0 { -1 } else { 1 };
-                options.cycle(b.id, creative, step);
+                options.cycle(id, creative, step);
                 return true;
             }
         }
@@ -1788,10 +1918,29 @@ impl Title {
             self.return_to_list(Some(folder));
         }
     }
+    /// Why [`Self::open_recover`] refuses `folder` with an error instead of opening it or
+    /// offering RecoverWorldDataScreen: an unfinished chunk storage conversion, or native level
+    /// data that does not read.
+    pub fn open_refusal(&self, folder: &str) -> Option<String> {
+        let dir = self.saves.join(folder);
+        if let Err(error) = crate::save::require_no_conversion_journal(&dir) {
+            return Some(error.to_string());
+        }
+        let issue = crate::save::level_data_needs_recovery(&dir)?;
+        crate::save::is_native_world(&dir).then(|| native_recovery_message(folder, &issue))
+    }
     /// `WorldOpenFlows.openWorldLoadLevelData` for a world opened without the list (the control
     /// socket): level data that does not read shows RecoverWorldDataScreen. False when the world
     /// reads and opens as usual.
     pub fn open_recover(&mut self, folder: &str) -> bool {
+        if let Some(message) = self.open_refusal(folder) {
+            self.set_mode(Mode::Error {
+                message,
+                return_to: Box::new(Mode::Main),
+                alert: None,
+            });
+            return true;
+        }
         let dir = self.saves.join(folder);
         let Some(issue) = crate::save::level_data_needs_recovery(&dir) else {
             return false;
@@ -1848,6 +1997,16 @@ impl Title {
                 return Action::None;
             }
         }
+        if let Err(error) =
+            crate::save::require_no_conversion_journal(&self.saves.join(&world.folder))
+        {
+            self.set_mode(Mode::Error {
+                message: error.to_string(),
+                return_to: Box::new(return_to),
+                alert: None,
+            });
+            return Action::None;
+        }
         if crate::save::SessionLock::acquire(&self.saves.join(&world.folder)).is_err() {
             self.pending_toast = Some(WorldToast::AccessFailure(world.folder));
             return Action::None;
@@ -1857,6 +2016,14 @@ impl Title {
         let dir = self.saves.join(&world.folder);
         match crate::save::level_dat_version(&dir, false) {
             Err(issue) => {
+                if crate::save::is_native_world(&dir) {
+                    self.set_mode(Mode::Error {
+                        message: native_recovery_message(&world.folder, &issue),
+                        return_to: Box::new(return_to),
+                        alert: None,
+                    });
+                    return Action::None;
+                }
                 let issues = [Some(issue), crate::save::level_dat_issue(&dir, true)];
                 self.set_mode(Mode::Recover { world, issues });
                 return Action::None;
@@ -1958,12 +2125,42 @@ impl Title {
         *self.recent.borrow_mut() = None;
         self.set_mode(Mode::Recovered { world, success });
     }
+    /// Keep a converter out from the format check through the optional backup,
+    /// the upgrader's last write and the final level.dat update.
+    fn lock_for_optimize(&mut self, world: &WorldEntry) -> Option<Arc<SessionLock>> {
+        let lock = world_management::world_path(&self.saves, &world.folder).and_then(|dir| {
+            let lock = SessionLock::acquire(&dir)?;
+            horizon_world::world_storage::require_anvil(&dir, "optimize world")?;
+            Ok(Arc::new(lock))
+        });
+        match lock {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                self.set_mode(Mode::Error {
+                    message: error.to_string(),
+                    return_to: Box::new(Mode::Main),
+                    alert: None,
+                });
+                None
+            }
+        }
+    }
     /// `OptimizeWorldScreen.create`: a world that still needs its file fixes, whose level data
     /// does not read, or whose enabled data packs' stems do not load can't be optimized (vanilla
     /// logs `Failed to load datapacks, can't optimize world` and `setScreen(null)`, the main menu
     /// here). A world that loads is stamped at the current version here (`saveDataTags`), before
     /// the upgrader runs, so cancelling or stopping part way leaves it stamped.
     fn begin_optimize(&mut self, world: WorldEntry, erase_cache: bool) {
+        if let Some(lock) = self.lock_for_optimize(&world) {
+            self.start_locked_optimize(world, erase_cache, lock);
+        }
+    }
+    fn start_locked_optimize(
+        &mut self,
+        world: WorldEntry,
+        erase_cache: bool,
+        lock: Arc<SessionLock>,
+    ) {
         let dir = self.saves.join(&world.folder);
         // `getUnfixedDataTagWithFallback`: level.dat_old stands in for a level.dat that does not read.
         crate::save::fall_back_to_level_dat_old(&dir);
@@ -1986,7 +2183,7 @@ impl Title {
             return;
         }
         let levels = world_upgrader::world_dimensions(&dir);
-        self.optimize = Some(WorldUpgrader::new(&dir, levels, erase_cache, false));
+        self.optimize = Some((WorldUpgrader::new(&dir, levels, erase_cache, false), lock));
         self.set_mode(Mode::Optimize { world });
     }
     /// `OptimizeWorldScreen.tick`: a finished upgrader ends the screen with `true`.
@@ -1995,7 +2192,7 @@ impl Title {
             && self
                 .optimize
                 .as_ref()
-                .is_some_and(WorldUpgrader::is_finished)
+                .is_some_and(|(upgrader, _)| upgrader.is_finished())
         {
             self.end_optimize(true);
         }
@@ -2007,14 +2204,14 @@ impl Title {
             return;
         };
         let folder = world.folder.clone();
-        if let Some(mut upgrader) = self.optimize.take() {
+        if let Some((mut upgrader, _lock)) = self.optimize.take() {
             upgrader.cancel();
         }
         self.return_to_list(Some(&folder));
     }
     /// `OptimizeWorldScreen.extractRenderState`.
     fn draw_optimize(&self, atlas: &HudAtlas, batch: &mut HudBatch, w: f32, h: f32, name: &str) {
-        let Some(upgrader) = &self.optimize else {
+        let Some((upgrader, _)) = &self.optimize else {
             return;
         };
         let grey = rgba(160, 160, 160, 255);
@@ -2107,8 +2304,15 @@ impl Title {
         let (send, receive) = mpsc::channel();
         let saves = self.saves.clone();
         let folder = world.folder.clone();
+        // A dropped title screen must not unlock the world under the backup worker.
+        let lock = self
+            .optimize_after_backup
+            .as_ref()
+            .map(|(_, lock)| lock.clone());
         std::thread::spawn(move || {
-            let _ = send.send(world_management::backup(&saves, &folder).map_err(|e| e.to_string()));
+            let result = world_management::backup_with_session(&saves, &folder, lock)
+                .map_err(|e| e.to_string());
+            let _ = send.send(result);
         });
         self.backup_shown.set(false);
         self.backup = Some(receive);
@@ -2197,6 +2401,29 @@ impl Title {
             creative: *creative,
             options: options.clone(),
         }
+    }
+    /// `CreateWorldScreen.onCreate`'s `WorldOpenFlows.confirmWorldCreation`: the world's
+    /// lifecycle is experimental when its enabled flags are (`FeatureFlags.isExperimental`) or
+    /// its registries are not stable (the options' `registries_unstable`). An experimental
+    /// world asks before it is created when it was re-created or its registries are not stable
+    /// (`skipWarning` otherwise); anything else is created at once. Only data codecs make a
+    /// lifecycle deprecated, which Horizon's packs never report, so the deprecated warning has
+    /// no case.
+    fn confirm_creation(&mut self) -> Action {
+        let Mode::Create { options, .. } = &self.mode else {
+            return Action::None;
+        };
+        let registries_unstable = options.registries_unstable(&self.resources);
+        let experimental = registries_unstable
+            || (options.enabled_features(&self.resources).iter())
+                .any(|flag| experimental_flag(flag));
+        let skip_warning = !self.create_recreated && !registries_unstable;
+        if skip_warning || !experimental {
+            return self.create_or_upload();
+        }
+        let create = Box::new(self.mode.clone());
+        self.set_mode(Mode::ConfirmCreation { create });
+        Action::None
     }
     /// Create New World's Create: a local world normally; while the Realms screen's
     /// Generate New World tile asked for the screen, its settings go back to that screen
@@ -2370,6 +2597,20 @@ impl Title {
                 join(&[
                     &get("horizon.world_request.title", "Open a world for a mod?"),
                     &world_request_text(mods, world),
+                ]),
+            ),
+            // confirmWorldCreation's ConfirmScreen: its title, then the question.
+            Mode::ConfirmCreation { .. } => ScreenInfo::new(
+                "world_create_confirm",
+                join(&[
+                    &get(
+                        "selectWorld.warning.experimental.title",
+                        "Warning! These settings are using experimental features",
+                    ),
+                    &get(
+                        "selectWorld.warning.experimental.question",
+                        "These settings are experimental and could one day stop working. Do you wish to proceed?",
+                    ),
                 ]),
             ),
             // openWorldCheckDiskSpace's ConfirmScreen.
@@ -2726,7 +2967,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 return (Action::None, true);
             }
         }
-        if matches!(self.mode, Mode::Main) {
+        if matches!(self.mode, Mode::Main) && !self.is_child_removed(Self::NOTICE_CHILD_ID) {
             let [bx, by, bw, bh] = self.credits_button.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 return (Action::Credits, true);
@@ -2852,6 +3093,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         // upload into the Realm's slot instead of a local world.
                         self.realms_create = Some(request);
                         self.create_return_to_main = false;
+                        self.create_recreated = false;
                         self.mode = self.new_world();
                         Action::None
                     }
@@ -2982,7 +3224,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Some(43),
             ) => {
                 let (world, erase_cache) = (world.clone(), *erase_cache);
-                self.optimize_after_backup = Some(erase_cache);
+                // Optimize refuses a native world: no backup for an operation that won't run.
+                let Some(lock) = self.lock_for_optimize(&world) else {
+                    return Action::None;
+                };
+                self.optimize_after_backup = Some((erase_cache, lock));
                 self.start_backup(world);
                 Action::None
             }
@@ -3002,9 +3248,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Optimize { .. }, Some(46)) => {
                 // Cancel: `upgrader.cancel()`, then the callback with false.
-                if let Some(upgrader) = self.optimize.as_mut() {
-                    upgrader.cancel();
-                }
                 self.end_optimize(false);
                 Action::None
             }
@@ -3015,6 +3258,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Select { .. }, Some(11)) => {
                 self.create_return_to_main = false;
+                self.create_recreated = false;
                 // `CreateWorldScreen.openCreateWorldScreen`: the world
                 // generation data is read first, behind a loading screen;
                 // the game opens the create screen after (`preparing`).
@@ -3044,6 +3288,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                             return Action::None;
                         };
                         self.create_return_to_main = false;
+                        // `CreateWorldScreen.createFromExisting`.
+                        self.create_recreated = true;
                         let mut options = WorldOptions::of_world(
                             &level,
                             world.commands,
@@ -3256,7 +3502,19 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 *self.experiments.get_mut() = Some(experiments::ExperimentsScreen::new(flags));
                 Action::None
             }
-            (Mode::Create { .. }, Some(21)) => self.create_or_upload(),
+            (Mode::Create { .. }, Some(21)) => self.confirm_creation(),
+            // ConfirmScreen: Yes creates the world, No (or Escape) goes back to Create New World.
+            (Mode::ConfirmCreation { create }, Some(106)) => {
+                // Not `set_mode`: a gated title defers the switch, and creation reads `self.mode`
+                // now. The snapshot already went through `set_mode` when Create was shown.
+                self.mode = (**create).clone();
+                self.create_or_upload()
+            }
+            (Mode::ConfirmCreation { create }, Some(107)) => {
+                let create = (**create).clone();
+                self.set_mode(create);
+                Action::None
+            }
             (Mode::Create { options, .. }, Some(31)) => {
                 if options.pack_dir.is_none() {
                     match crate::datapack::temp_folder() {
@@ -3478,7 +3736,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         if matches!(self.mode, Mode::Create { .. }) {
             let upload = self.realms_create.is_some();
-            let action = self.create_or_upload();
+            let action = self.confirm_creation();
             // A press on Create is a button click: the local world, or the upload.
             let sound = upload || matches!(action, Action::Create { .. });
             return (action, sound);
@@ -3530,19 +3788,27 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     }
     /// Tab navigation through widgets and fields in either forward or reverse order.
     pub fn tab_dir(&mut self, reverse: bool, size: (f32, f32)) {
-        if let Mode::Realms(screen) = &mut self.mode {
+        if matches!(self.mode, Mode::Realms(_)) {
             // `RealmsScreen`'s buttons take the keyboard like every other screen's: Tab
             // steps through the enabled ones (`MenuTabBar`'s tabs included). A product
             // page's list is a stop too, after its last button, as `ObjectSelectionList`
-            // is the screen's contents widget.
+            // is the screen's contents widget. Candidates come from the filtered
+            // controls, as elsewhere: a removal hides the control from drawing and
+            // hit-testing, so it must not stay a Tab stop either. Realms buttons export
+            // as `button-{id}`, their fallback child id.
             let (w, h) = size;
-            let enabled: Vec<u8> = screen
-                .buttons(w, h)
-                .iter()
-                .filter(|b| b.4)
-                .map(|b| b.5)
-                .collect();
-            let list = screen.list_stop();
+            let (enabled, list) = match &self.mode {
+                Mode::Realms(screen) => (
+                    screen
+                        .buttons(w, h)
+                        .iter()
+                        .filter(|b| b.4 && !self.is_child_removed(&format!("button-{}", b.5)))
+                        .map(|b| b.5)
+                        .collect::<Vec<u8>>(),
+                    screen.list_stop(),
+                ),
+                _ => (Vec::new(), false),
+            };
             let focus = &mut self.focused_button;
             *focus = match (*focus, reverse) {
                 (Some(cur), false) => match enabled.iter().position(|&id| id == cur) {
@@ -4174,6 +4440,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::CreateBuffet { .. } => self.close_buffet(false),
             Mode::CreatePreset { .. } => self.close_preset_editor(false),
             Mode::Create { .. } => self.cancel_create(),
+            // ConfirmScreen.keyPressed: Escape answers no, back to Create New World.
+            Mode::ConfirmCreation { create } => self.set_mode((**create).clone()),
             // Screen.keyPressed: Escape closes the screen, which fades out.
             Mode::Onboarding(_) => self.onboarding_close(),
             // ConfirmScreen.keyPressed: Escape answers no, which runs `next`.
@@ -4367,6 +4635,85 @@ mod classic_tests {
         title.tab_dir(false, (854.0, 480.0));
         assert!(title.focused_button.is_some());
         assert_ne!(title.focused_button, first, "and the next moves on");
+    }
+
+    /// A control a `screen_init_post` listener removed is not a Tab stop on
+    /// the Realms screen either, even though that screen's buttons come from
+    /// its own list rather than `Title::buttons`.
+    #[test]
+    fn tab_skips_removed_realms_buttons() {
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        let mut screen = crate::realms::Screen::with_saves(None);
+        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        let removed_id = screen
+            .buttons(854.0, 480.0)
+            .into_iter()
+            .find(|b| b.4)
+            .map(|b| b.5)
+            .expect("Realms Main always supplies an enabled button");
+        title.mode = Mode::Realms(screen);
+        title.set_removed_children([format!("button-{removed_id}")].into_iter().collect());
+        title.focused_button = None;
+        title.tab_dir(false, (854.0, 480.0));
+        assert_ne!(
+            title.focused_button,
+            Some(removed_id),
+            "Tab must not focus the removed Realms control"
+        );
+        assert!(
+            title.focused_button.is_some(),
+            "the remaining Realms controls are still Tab stops"
+        );
+    }
+
+    /// The mouse wheel cycles a create-world button only while the control
+    /// is present: removing `game-mode` stops the wheel over its old bounds
+    /// from changing the game mode.
+    #[test]
+    fn wheel_does_not_cycle_a_removed_game_mode_button() {
+        let size = (854.0, 480.0);
+        let options = WorldOptions::default();
+        let game_mode = create_world::buttons(size.0, size.1, false, &options, false)
+            .into_iter()
+            .find(|b| b.agent_id == Some("game-mode"))
+            .expect("the game-mode cycle button");
+        let cursor = (game_mode.x + game_mode.w / 2.0, game_mode.y + 10.0);
+        let create = |title: &mut Title| {
+            title.mode = Mode::Create {
+                name: String::new(),
+                seed: String::new(),
+                creative: false,
+                focus: 0,
+                options: WorldOptions::default(),
+            };
+        };
+        let creative = |title: &Title| match &title.mode {
+            Mode::Create { creative, .. } => *creative,
+            _ => unreachable!(),
+        };
+        // Positive control: present, the wheel cycles it.
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        create(&mut title);
+        assert!(title.scroll_worlds(1.0, cursor, size));
+        assert!(creative(&title), "the wheel cycled the game mode");
+        // Removed: the same wheel stroke does nothing.
+        let mut title = Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        );
+        create(&mut title);
+        title.set_removed_children(["game-mode".to_owned()].into_iter().collect());
+        assert!(!title.scroll_worlds(1.0, cursor, size));
+        assert!(!creative(&title), "a removed control does not cycle");
     }
 
     /// Enter activates the Realms button the keyboard focus is on, the way it
@@ -4674,6 +5021,7 @@ mod classic_tests {
         let buttons = title.buttons(w, h);
         let realms = buttons.iter().find(|b| b.id == 8).unwrap();
         let added = buttons.iter().find(|b| b.id == ADDED_BUTTON_BASE).unwrap();
+        assert_eq!(title.child_id(added), "mods");
         let icon = buttons.iter().find(|b| b.id == 6).unwrap();
         let options = buttons.iter().find(|b| b.id == 3).unwrap();
         assert_eq!((added.x, added.w, added.enabled), (cx - 100.0, 200.0, true));

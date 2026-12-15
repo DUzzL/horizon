@@ -150,8 +150,7 @@ impl Game<'_> {
         let mut world_kept = false;
         if let Some(old) = &mut self.renderer {
             renderer.resize(old.config.width, old.config.height);
-            renderer.screenshot = old.screenshot.take();
-            renderer.screenshot_result = old.screenshot_result.take();
+            renderer.adopt_screenshot_work(old);
             world_kept = renderer.take_world(old);
         }
         self.adopt(renderer, world_kept);
@@ -217,6 +216,8 @@ impl Game<'_> {
             horizon_threads::release_everywhere();
         }
         self.audio.master = self.settings.master_volume;
+        self.audio
+            .set_directional_audio(self.settings.directional_audio());
         if self.settings.sound_device != self.audio.device() {
             let _ = self.audio.set_device(&self.settings.sound_device);
         }
@@ -300,6 +301,7 @@ impl Game<'_> {
         self.trim_slots.forget();
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         self.kept_block_entities.get_mut().clear();
         // Mods' dynamic textures keep their names: only their pixels go up again.
         self.dynamic_textures.forget_uploads();

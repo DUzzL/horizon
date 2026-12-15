@@ -287,6 +287,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let mut watch: Option<Watch> = None;
     let (mut program, mut resources) = (program, resources);
     loop {
+        let backup_gate = shared.backing_up.lock().unwrap();
         // Read again before every start: edits to server.toml apply on the next restart, and so does a
         // switch to another release.
         let mut config = Config::load(dir)?;
@@ -318,6 +319,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             ),
         );
         shared.set_phase(Phase::Starting);
+        drop(backup_gate);
         if force_stop.load(Ordering::SeqCst) {
             handle_force_stop(&shared);
             return Ok(());
@@ -755,14 +757,40 @@ fn wait_for_ready(shared: Arc<Shared>, pid: u32) {
     }
 }
 
+/// The game's output, line by line until it ends, each without its `\n` or `\r\n` like
+/// [`BufRead::lines`]. Bytes that aren't UTF-8 (a Windows code page, a native library) become
+/// `U+FFFD` instead of ending the reading: that would close the pipe while the game still writes,
+/// and it then panics with "Broken pipe" on its next `println!`.
+fn output_lines(from: impl Read) -> impl Iterator<Item = String> {
+    let mut from = BufReader::new(from);
+    let mut bytes = Vec::new();
+    std::iter::from_fn(move || {
+        bytes.clear();
+        loop {
+            match from.read_until(b'\n', &mut bytes) {
+                Ok(0) => return None,
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
 fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_stderr: bool) {
     let shared = shared.clone();
     let _ = thread::Builder::new()
         .name("engine-log".into())
         .spawn(move || {
             let mut readiness_started = false;
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
+            for line in output_lines(from) {
                 if to_stderr {
                     eprintln!("{line}");
                 } else {
@@ -1347,6 +1375,50 @@ mod tests {
     }
 
     #[test]
+    fn conversion_journal_blocks_prepare_world_before_rewriting_server_toml() {
+        for with_native_marker in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "horizon-server-convert-gate-{with_native_marker}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // server.toml asks for a prune: a prepare_world that ran it would rewrite the mode to off.
+            let toml_text = format!("{}\n[prune_chunks]\nmode = \"delete\"\n", config::TEMPLATE);
+            std::fs::write(dir.join("server.toml"), &toml_text).unwrap();
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(
+                config.prune_chunks.mode,
+                horizon_server_launch::prune::Mode::Delete
+            );
+            let world = dir.join(&config.world.name);
+            std::fs::create_dir_all(&world).unwrap();
+            if with_native_marker {
+                std::fs::write(
+                    world.join(horizon_platform::world::world_storage::NATIVE_LEVEL),
+                    b"native",
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
+                b"native\n",
+            )
+            .unwrap();
+            let shared = Shared::with_install(&dir, None);
+            let error = prepare_world(&shared, &dir, &config).unwrap_err();
+            assert!(error.contains("re-run the conversion"), "{error}");
+            assert!(error.contains("world was not opened"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("server.toml")).unwrap(),
+                toml_text,
+                "prepare_world must refuse before rewriting server.toml"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn backoff_doubles_up_to_five_minutes() {
         let waits: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
@@ -1704,6 +1776,33 @@ mod tests {
             "Done without a control endpoint is ready"
         );
         assert_eq!(state.phase, Phase::Running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_keeps_reading_after_a_line_that_is_not_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-pump-non-utf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        pump(
+            &shared,
+            std::process::id(),
+            std::io::Cursor::new(b"a\n\xff\xfe\nb\r\nc".to_vec()),
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            let (_, lines) = shared.log.lock().unwrap().since(0);
+            if lines.len() >= 4 || Instant::now() > deadline {
+                break lines;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(lines, ["a", "\u{FFFD}\u{FFFD}", "b", "c"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

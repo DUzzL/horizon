@@ -1,11 +1,12 @@
 //! World-list operations. Metadata edits preserve every other NBT field;
 //! backups use vanilla's ZIP layout and never include the session lock.
-use crate::save::{read_dat, write_dat};
+use crate::save::{SessionLock, read_current_level_dat, write_level_dat};
 use horizon_core::nbt::Tag;
 use std::{
     fs,
     io::{self, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// `saves/<folder>`, for a folder naming exactly one entry directly in `saves`.
@@ -21,7 +22,7 @@ fn world_folder_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     Ok(saves.join(folder))
 }
 
-fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
+pub(super) fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     let path = world_folder_path(saves, folder)?;
     if !fs::symlink_metadata(&path)?.is_dir() {
         return Err("World folder is not a directory".into());
@@ -100,8 +101,10 @@ fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {
 }
 
 pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
-    let path = world_path(saves, folder)?.join("level.dat");
-    let mut root = read_dat(&path).ok_or("Could not read level.dat")?;
+    let world = world_path(saves, folder)?;
+    let _lock = crate::save::SessionLock::acquire(&world)?;
+    crate::save::require_no_conversion_journal(&world)?;
+    let mut root = read_current_level_dat(&world).ok_or("Could not read level metadata")?;
     let Some(Tag::Compound(data)) = root.get_mut("Data") else {
         return Err("Missing level data".into());
     };
@@ -109,11 +112,14 @@ pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
         "LevelName".into(),
         Tag::String(horizon_core::java_character::trim(name).into()),
     );
-    write_dat(&path, root)
+    write_level_dat(&world, root)
 }
 
 pub(super) fn reset_icon(saves: &Path, folder: &str) -> crate::Result<()> {
-    fs::remove_file(world_path(saves, folder)?.join("icon.png"))?;
+    let world = world_path(saves, folder)?;
+    let _lock = crate::save::SessionLock::acquire(&world)?;
+    crate::save::require_no_conversion_journal(&world)?;
+    fs::remove_file(world.join("icon.png"))?;
     Ok(())
 }
 
@@ -178,7 +184,22 @@ pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
 
 /// A zip of the whole world folder in the backups folder: where it is, and its size.
 pub fn backup(saves: &Path, folder: &str) -> crate::Result<(PathBuf, u64)> {
+    backup_with_session(saves, folder, None)
+}
+
+/// Optimize already owns the session from its format check through the upgrade.
+/// Opening session.lock a second time would conflict with that same session.
+pub(super) fn backup_with_session(
+    saves: &Path,
+    folder: &str,
+    session: Option<Arc<SessionLock>>,
+) -> crate::Result<(PathBuf, u64)> {
     let world = world_path(saves, folder)?;
+    let _lock = match session {
+        Some(lock) => lock,
+        None => Arc::new(SessionLock::acquire(&world)?),
+    };
+    crate::save::require_no_conversion_journal(&world)?;
     let backups = backups_path(saves);
     fs::create_dir_all(&backups)?;
     let base = format!(

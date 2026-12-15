@@ -153,6 +153,9 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, c) in self.cushions.iter().enumerate() {
+            if self.same_camera_vehicle_chain(c.id) {
+                continue;
+            }
             let Some(d) = ray_box(eye, dir, reach, aabb(c.bounds())) else {
                 continue;
             };
@@ -411,6 +414,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cushion(i)
+    }
+
+    pub(super) fn strike_cushion(&mut self, i: usize) -> bool {
         // BlockAttachedEntity.skipAttackInteraction: where `mayInteract`
         // refuses (spawn protection, the world border) the attack goes no
         // further, not even to onAttack.

@@ -34,19 +34,19 @@ pub mod world {
     /// Structure placement on a mod's own terrain: register a provider whose
     /// terrain answers the biome and height questions structure starts ask.
     pub use horizon_world::worldgen::structure_terrain;
-    pub use horizon_world::{compression, region};
+    pub use horizon_world::{compression, region, session_lock, world_storage};
 }
 
 /// What a server list and a profile head need of the network protocol.
 #[cfg(feature = "protocol")]
 pub mod protocol {
     pub use horizon_protocol::crypto::offline_uuid;
-    pub use horizon_protocol::server_redirect;
     /// What a server that logs players in on behalf of another (`horizon-server`'s `[proxy]`) speaks: the
     /// codecs, packets, ids, connection framing, encryption and the account-service hash.
     pub use horizon_protocol::{
         Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, rsa,
     };
+    pub use horizon_protocol::{resolve_server_addresses, server_redirect};
 }
 
 /// The preparer: the game's files from the player's own Minecraft install.
@@ -99,6 +99,12 @@ pub mod actions {
 /// registries").
 pub mod lang {
     pub use horizon_hooks::lang::{Files, register};
+}
+
+/// How the game draws a few things a crate may change, per player (`horizon_hooks::look`):
+/// vanilla's until set.
+pub mod look {
+    pub use horizon_hooks::look::{Chat, Frame, Look, update};
 }
 
 /// Drawing on the HUD (docs/layers.md, "Platform registries").

@@ -264,7 +264,13 @@ impl Game<'_> {
                 .dragon
                 .as_ref()
                 .map(|d| [d.position.x, d.position.y, d.position.z]);
-            self.post_attack_bursts(&held, "minecraft:ender_dragon", origin);
+            self.post_attack_bursts(
+                &held,
+                "minecraft:ender_dragon",
+                origin,
+                Some("minecraft:player"),
+                "minecraft:player",
+            );
         }
     }
 
@@ -509,6 +515,7 @@ impl Game<'_> {
                         p.kind.id(),
                     );
                 }
+                self.settle_creaking_hurt(id);
                 if p.owner == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
                 }
@@ -1240,6 +1247,7 @@ mod tests {
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
         let tnt = crate::game::tnt::PrimedTnt {
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             id: 1,

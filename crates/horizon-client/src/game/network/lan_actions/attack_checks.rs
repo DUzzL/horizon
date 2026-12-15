@@ -68,8 +68,35 @@ impl Game<'_> {
         true
     }
 
+    /// `Entity.isAttackable` as `Player.cannotAttack` checks it: items, experience orbs, falling
+    /// blocks, firework rockets, eyes of ender, and arrows/tridents outside
+    /// `#minecraft:redirectable_projectile` are not attackable.
+    pub(in crate::game) fn entity_is_attackable(
+        &self,
+        target: crate::game::commands::Target,
+    ) -> bool {
+        use crate::game::commands::Target;
+        match target {
+            Target::Item(_) | Target::Orb(_) | Target::Falling(_) | Target::Rocket(_) => false,
+            Target::Projectile(_) | Target::Trident(_) | Target::Other(_) => {
+                let kind = self.target_type(target);
+                if kind == "minecraft:eye_of_ender" {
+                    return false;
+                }
+                if matches!(
+                    kind.as_str(),
+                    "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+                ) {
+                    return self.is_redirectable_type(&kind);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// The main-hand stack has `minecraft:piercing_weapon` (a spear's).
-    fn holds_piercing_weapon(&self) -> bool {
+    pub(in crate::game) fn holds_piercing_weapon(&self) -> bool {
         self.held().is_some_and(|stack| {
             self.pack
                 .item_renderer
@@ -134,7 +161,8 @@ mod tests {
     /// handleAttack disconnects a player who attacks a dropped item, an experience orb,
     /// themselves, an arrow or a thrown trident (`invalid_entity_attacked`); a pig is
     /// attacked as before, and an item out of reach, or attacked with a spear in hand,
-    /// ends the attack without a kick.
+    /// ends the attack without a kick — and with a spear in hand a raw Attack packet
+    /// on the pig lands nothing either.
     #[test]
     #[ignore = "daily"]
     fn attacking_an_item_an_orb_oneself_or_an_arrow_kicks_the_player() {
@@ -288,6 +316,7 @@ mod tests {
         attack(&mut game, 2, pig);
         assert_eq!(disconnects(&rx), vec![], "a pig is a target");
         assert!(hp(&game) < full, "the pig is not hurt: {full} health left");
+        let hurt = hp(&game);
         attack(&mut game, 2, far_item);
         assert_eq!(disconnects(&rx), vec![], "an item out of reach");
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
@@ -296,6 +325,19 @@ mod tests {
         });
         attack(&mut game, 2, item);
         assert_eq!(disconnects(&rx), vec![], "a spear in hand");
+        // handleAttack ends before Player.attack for a piercing main hand:
+        // a raw Attack packet on the pig lands nothing (a spear jabs only
+        // through the Stab player action). Recharge the swing the first
+        // hit spent first, so a blow that did land would hurt the pig —
+        // without the skip this assertion fails.
+        game.as_guest(2, |g| g.attack_ticks = 100).unwrap();
+        attack(&mut game, 2, pig);
+        assert_eq!(disconnects(&rx), vec![], "a spear against the pig");
+        assert_eq!(
+            hp(&game),
+            hurt,
+            "the pig is not hurt further through a piercing hand"
+        );
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
             guest.inventory[0] = None;
         });

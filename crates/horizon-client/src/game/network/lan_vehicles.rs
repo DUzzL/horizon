@@ -156,7 +156,7 @@ impl Game<'_> {
             let (lo, hi) = corners(i.bounds());
             return Some((lo, hi, at(i.position)));
         }
-        let id = u32::try_from(id).ok()?;
+        let id = crate::game::wire_entity_id_to_u32(id);
         // The level's own `minecraft:interaction`: on a server this game holds the
         // entity itself, with the width and height it was summoned with.
         if let Some(o) = self.others.iter().find(|o| o.id == id)
@@ -740,7 +740,10 @@ impl Game<'_> {
                     Some(self.items()),
                     Some(&self.pack.block_registries),
                     &self.damage_hooks,
-                );
+                )
+                .with_attributes(&self.motion.attributes)
+                .with_epoch(self.native_lifecycle.epoch())
+                .with_entity_attachments(&self.entity_attachments);
                 m.client_moved_fall(&w, &mut level, delta, p.on_ground, &mut events);
             }));
             lent.give_back(&mut self.world);
@@ -810,6 +813,7 @@ impl Game<'_> {
             b.velocity = Vec3::ZERO;
             b.position = target;
             b.previous_yaw = b.yaw;
+            b.previous_pitch = b.pitch;
             b.yaw = p.yaw;
             b.on_ground = p.on_ground;
         });

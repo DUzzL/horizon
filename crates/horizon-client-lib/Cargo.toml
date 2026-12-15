@@ -107,10 +107,6 @@ fs4 = { version = "1.1.0", default-features = false, features = ["sync"] }
 # The server thread's CPU time per tick (`HORIZON_SPIKES`, spans.rs).
 rustix = { version = "1.1.6", default-features = false, features = ["std", "time", "process", "fs"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# `session.lock`'s open file description lock, the kind vanilla's Java lock sees (save.rs `SessionLock`).
-nix = { version = "0.31", default-features = false, features = ["fs"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 # Use the registered URI handler without routing links through Explorer/cmd.
@@ -193,6 +189,10 @@ name = "gen_light_bench"
 path = "../horizon-client/examples/gen_light_bench.rs"
 
 [[example]]
+name = "streaming_churn_bench"
+path = "../horizon-client/examples/streaming_churn_bench.rs"
+
+[[example]]
 name = "gameplay_decode_profile"
 path = "../horizon-client/examples/gameplay_decode_profile.rs"
 
@@ -225,8 +225,16 @@ name = "random_tick_eligibility_bench"
 path = "../horizon-client/examples/random_tick_eligibility_bench.rs"
 
 [[example]]
+name = "random_tick_execution_bench"
+path = "../horizon-client/examples/random_tick_execution_bench.rs"
+
+[[example]]
 name = "resource_memory"
 path = "../horizon-client/examples/resource_memory.rs"
+
+[[example]]
+name = "autosave_bench"
+path = "../horizon-client/examples/autosave_bench.rs"
 
 [[example]]
 name = "save_batch_bench"
@@ -237,12 +245,24 @@ name = "save_codec_bench"
 path = "../horizon-client/examples/save_codec_bench.rs"
 
 [[example]]
+name = "section_pack_bench"
+path = "../horizon-client/examples/section_pack_bench.rs"
+
+[[example]]
 name = "shared_json_startup_profile"
 path = "../horizon-client/examples/shared_json_startup_profile.rs"
 
 [[example]]
+name = "startup_bench"
+path = "../horizon-client/examples/startup_bench.rs"
+
+[[example]]
 name = "sprite_cache_parity"
 path = "../horizon-client/examples/sprite_cache_parity.rs"
+
+[[example]]
+name = "spawning_bench"
+path = "../horizon-client/examples/spawning_bench.rs"
 
 [[example]]
 name = "client_probe"
@@ -251,6 +271,10 @@ path = "../horizon-client/examples/probe/main.rs"
 [[test]]
 name = "load_defaults"
 path = "../horizon-client/tests/load_defaults.rs"
+
+[[test]]
+name = "custom_bundle_wire"
+path = "../horizon-client/tests/custom_bundle_wire.rs"
 
 [[test]]
 name = "custom_component_api"
@@ -295,3 +319,15 @@ path = "../horizon-client/tests/wide_states.rs"
 [[example]]
 name = "chunk_encoding_bench"
 path = "../horizon-client/examples/chunk_encoding_bench.rs"
+
+[[example]]
+name = "lan_entity_bench"
+path = "../horizon-client/examples/lan_entity_bench.rs"
+
+[[example]]
+name = "chunk_send_bench"
+path = "../horizon-client/examples/chunk_send_bench.rs"
+
+[[example]]
+name = "path_ai_bench"
+path = "../horizon-client/examples/path_ai_bench.rs"

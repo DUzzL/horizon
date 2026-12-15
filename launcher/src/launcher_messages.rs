@@ -32,6 +32,7 @@ impl Launcher {
             changed = true;
             match msg {
                 Msg::Releases(r) => {
+                    horizon_launcher::launcher_log::outcome("Load releases", r.is_ok());
                     if let (Ok(_), Some(checked)) = (&r, self.checked) {
                         self.perf.record_since("launcher.release_list_ms", checked);
                     }
@@ -331,6 +332,7 @@ impl Launcher {
                     }
                 }
                 Msg::Updates(Ok(updates)) => {
+                    self.checking_updates = false;
                     self.update_error = None;
                     self.updates = *updates;
                     if self.settings.auto_install() {
@@ -340,7 +342,10 @@ impl Launcher {
                         self.update_launcher(release);
                     }
                 }
-                Msg::Updates(Err(e)) => self.update_error = Some(e),
+                Msg::Updates(Err(e)) => {
+                    self.checking_updates = false;
+                    self.update_error = Some(e);
+                }
                 Msg::NativeRegistryConsent(inventory, reply) => {
                     native_registry_consent::show(window, inventory, reply, cx)
                 }
@@ -402,10 +407,17 @@ impl Launcher {
                                 _ => None,
                             };
                             if let Some(refused) = refused {
-                                let named: Vec<String> = refused
+                                let manifest_names = native_status::enabled_names(home);
+                                let named: Vec<native_consent::NamedMod> = refused
                                     .iter()
                                     .filter(|id| !unreadable.contains(id))
-                                    .cloned()
+                                    .map(|id| {
+                                        let manifest_name = manifest_names
+                                            .iter()
+                                            .find(|(mid, _)| mid == id)
+                                            .map(|(_, name)| name.as_str());
+                                        self.native_mod_named(id, manifest_name)
+                                    })
                                     .collect();
                                 if !named.is_empty() {
                                     self.native_consent_build = None;
@@ -430,6 +442,12 @@ impl Launcher {
                     if let (Err(e), false) = (result, cancelled || no_consent) {
                         if let native_mods::Failed::Worlds(stake) = &e {
                             self.keep_stop(stake);
+                            // Build and play stopped on the worlds choice: keep the
+                            // launch intent for the backup-and-rebuild continuation,
+                            // which runs the same build again (#24311).
+                            if wanted.is_some() {
+                                self.play_after_build = wanted.clone();
+                            }
                         }
                         if let native_mods::Failed::Mods { left, .. } = &e {
                             self.native_failed_mods = left.iter().map(|l| l.id.clone()).collect();
@@ -458,6 +476,10 @@ impl Launcher {
                     }
                 }
                 Msg::LauncherUpdated(result) => {
+                    horizon_launcher::launcher_log::outcome(
+                        "Stage launcher update",
+                        result.is_ok(),
+                    );
                     let version = match &self.self_update {
                         SelfUpdate::Downloading(v, _) => v.clone(),
                         _ => String::new(),
@@ -512,6 +534,10 @@ impl Launcher {
                             let tag = self.prepare_tag.take();
                             let error =
                                 prepare_outcome(error, tag.as_deref(), backend::check_prepared);
+                            horizon_launcher::launcher_log::outcome(
+                                "Prepare game",
+                                error.is_none(),
+                            );
                             // A Play waiting for this preparation starts below once nothing
                             // else is starting; one it failed for cannot.
                             if error.is_some() {
@@ -553,6 +579,14 @@ impl Launcher {
                             // The exit thread reaped the game; its child keeps the status.
                             let client = self.client.take();
                             let stop_pressed = std::mem::take(&mut self.client_stop_pressed);
+                            if stop_pressed {
+                                horizon_launcher::launcher_log::info("Game stopped by player");
+                            } else {
+                                horizon_launcher::launcher_log::outcome(
+                                    "Game exit",
+                                    error.is_none(),
+                                );
+                            }
                             let leases_refused = client
                                 .as_ref()
                                 .is_some_and(|client| client.leases_refused.load(Ordering::SeqCst));
@@ -671,6 +705,9 @@ impl Launcher {
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
         changed |= self.console.tick_copy(Instant::now());
+        if self.page == Page::Play && self.home_tab == home_tabs::HomeTab::Console {
+            self.refresh_console(cx);
+        }
         changed |= home::getting_ready_live() && !motion::still();
         changed |= specimen::wanted() && !motion::still();
         if let Some(sign_in) = &self.sign_in {
@@ -693,11 +730,15 @@ impl Launcher {
                 changed = true;
             }
         }
-        if self
-            .checked
-            .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
+        if !self.checking_updates
+            && self
+                .checked
+                .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
         {
             self.check_updates();
+            // The tiles switch to "Checking…": redraw without waiting for
+            // the answer.
+            changed = true;
         }
         // A Play that waited for its version, or for another start (a pre-launch command's
         // Stop among it) to finish, starts as soon as nothing else is starting.

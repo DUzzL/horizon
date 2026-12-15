@@ -2161,7 +2161,9 @@ impl Accounts {
         crate::backend::data_dir().join("accounts.json")
     }
     pub fn load() -> Self {
-        Self::load_from(&Self::path())
+        let accounts = Self::load_from(&Self::path());
+        crate::launcher_log::learn(&accounts);
+        accounts
     }
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&Self::path())
@@ -2478,10 +2480,17 @@ pub fn launch_for_game(
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
     }
     let pass = launch(ep, client_id, store, accounts)?;
-    let owns = accounts
-        .selected()
-        .and_then(|a| secrets_in(store, &a.uuid))
-        .is_some_and(|s| s.owns);
+    // This pass's verdict first: a session means the services just said the
+    // selected account owns it (its save may have failed — the pass already
+    // carries that warning), and a DOES_NOT_OWN reason blocks even if the
+    // cached copy still says otherwise. Only with no answer from the services
+    // does the stored last answer decide, as before.
+    let owns = pass.session.is_some()
+        || (pass.offline.as_deref() != Some(DOES_NOT_OWN)
+            && accounts
+                .selected()
+                .and_then(|a| secrets_in(store, &a.uuid))
+                .is_some_and(|s| s.owns));
     if owns {
         Ok(pass)
     } else {

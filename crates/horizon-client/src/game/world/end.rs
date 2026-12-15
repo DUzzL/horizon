@@ -104,10 +104,10 @@ fn exit_target(exit: [i32; 3], exact: bool, find: impl FnOnce([i32; 3]) -> [i32;
 /// `findOrCreateValidTeleportPos`'s `findTallestBlock(level, pos, 16, true)`.
 const TALLEST_REACH: i32 = 16;
 /// `findExitPosition`'s `findTallestBlock(level, exitPortal.above(2), 5, false)`.
-const FIND_EXIT_REACH: i32 = 5;
+pub(super) const FIND_EXIT_REACH: i32 = 5;
 
 /// The chunks holding a block within `reach` of `around` in x and z.
-fn chunks_around(around: [i32; 3], reach: i32) -> impl Iterator<Item = (i32, i32)> {
+pub(super) fn chunks_around(around: [i32; 3], reach: i32) -> impl Iterator<Item = (i32, i32)> {
     let span = move |v: i32| ((v - reach) >> 4)..=((v + reach) >> 4);
     span(around[2]).flat_map(move |cz| span(around[0]).map(move |cx| (cx, cz)))
 }
@@ -436,23 +436,27 @@ impl Game<'_> {
     /// The environment attributes the frame draws: the packs' Polytone layers over the
     /// current dimension's, when a pack has some. Gameplay keeps `dim_environment`.
     pub(super) fn view_environment(&self) -> &Environment {
-        match (&self.pack.environments, self.dim) {
-            (Some(e), Dim::Overworld) => &e[0],
-            (Some(e), Dim::Nether) => &e[1],
-            (Some(e), Dim::End) => &e[2],
-            (None, _) | (_, Dim::Extra(_)) => self.dim_environment(),
-        }
-    }
-
-    /// The environment attributes of the current dimension.
-    pub(super) fn dim_environment(&self) -> &Environment {
-        // A client of a server draws a level of a mod or a pack with the type the server sent.
         if let Some(own) = self
             .remote
             .as_ref()
             .and_then(|r| r.level_environment.as_ref())
         {
-            return own;
+            return own.view();
+        }
+        self.pack
+            .environment_of(self.dim.id())
+            .unwrap_or_else(|| self.dim_environment())
+    }
+
+    /// The environment attributes of the current dimension.
+    pub(super) fn dim_environment(&self) -> &Environment {
+        // A client of a server draws the level with the type the server sent.
+        if let Some(own) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.level_environment.as_ref())
+        {
+            return &own.base;
         }
         self.res.environment_of(&self.dimension_type().id)
     }
@@ -1173,8 +1177,19 @@ impl Game<'_> {
     /// (`Level.getMaxY()` down to `Level.getMinY()`), which outside the End is
     /// not 255 to 1.
     fn tallest_block(&self, around: [i32; 3], dist: i32, allow_bedrock: bool) -> [i32; 3] {
-        let min_y = self.world.shape.min_y;
-        let max_y = min_y + self.world.shape.height - 1;
+        self.tallest_block_in(&self.world, around, dist, allow_bedrock)
+    }
+
+    /// [`Self::tallest_block`] on any open level's world (in place or parked).
+    pub(super) fn tallest_block_in(
+        &self,
+        world: &horizon_client::world::World,
+        around: [i32; 3],
+        dist: i32,
+        allow_bedrock: bool,
+    ) -> [i32; 3] {
+        let min_y = world.shape.min_y;
+        let max_y = min_y + world.shape.height - 1;
         let mut tallest: Option<[i32; 3]> = None;
         for xd in -dist..=dist {
             for zd in -dist..=dist {
@@ -1185,7 +1200,7 @@ impl Game<'_> {
                 let mut y = max_y;
                 while y > floor {
                     let p = [around[0] + xd, y, around[2] + zd];
-                    let f = self.res.facts().get(self.world.block(p[0], p[1], p[2]));
+                    let f = self.res.facts().get(world.block(p[0], p[1], p[2]));
                     if f.full_collision && (allow_bedrock || &*f.name != "minecraft:bedrock") {
                         tallest = Some(p);
                         break;
@@ -1650,6 +1665,20 @@ impl Game<'_> {
         if self.remote.is_some() {
             return;
         }
+        // No gateway block entity in this level: every placement path makes the gateway's
+        // block entity beside its block (the gateway feature, block edits, chunk saves), so
+        // no box the entities sweep through holds a gateway. Travellers already inside a
+        // gateway (removed under them) still advance.
+        if self
+            .world
+            .block_entities
+            .listed(horizon_client::block_entities::Listed::EndGateway)
+            .next()
+            .is_none()
+        {
+            self.handle_end_gateway_portals_phase(true);
+            return;
+        }
         let is_gateway = |game: &Self, p: BlockPos| {
             &*game.res.facts().get(game.world.block(p.x, p.y, p.z)).name == "minecraft:end_gateway"
         };
@@ -1934,7 +1963,14 @@ impl Game<'_> {
                     // passenger in the same operation. The gateway's transition has
                     // `Relative.DELTA`: the motion `/tp`'s rule in there stops is put back.
                     let motion = self.transition_motion(target);
-                    self.teleport_to_in_level(target, [at.x, at.y, at.z], None, [false; 3], false);
+                    self.teleport_to_in_level(
+                        target,
+                        [at.x, at.y, at.z],
+                        None,
+                        [false; 3],
+                        false,
+                        false,
+                    );
                     if let Some(motion) = motion {
                         self.restore_transition_motion(target, motion);
                     }

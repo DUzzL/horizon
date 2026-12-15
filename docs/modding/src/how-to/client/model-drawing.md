@@ -173,8 +173,9 @@ let options = FluidBoxOptions::new(false, 4.0 / 1024.0);
 draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options)?;
 ```
 
-- The stack is `minecraft:water` or `minecraft:lava` with no components. Any other fluid,
-  an unresolved one or a component patch is `FluidBoxError::UnsupportedFluid`.
+- The stack is `minecraft:water` or `minecraft:lava` with no components. Any other fluid
+  (the flowing forms included), an unresolved one or a component patch is
+  `FluidBoxError::UnsupportedFluid`.
 - Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines.
   Each tile keeps its place in the sprite. The box is not inset. `uv_shrink_ratio` is the
   sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and `render_bottom` adds the bottom face.
@@ -188,6 +189,59 @@ draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options
   bounds, bounds beyond 1,048,576 blocks, a box of more than 65,536 tiled quads and a ratio out of range are
   `FluidBoxError::InvalidBox`. Missing fluid sprites return
   `FluidBoxError::MissingSprite`. A refusal draws nothing.
+
+To reuse the engine's resolved still sprite, tint, and block light level in custom blocks-atlas
+fluid geometry (or to scale the fluid's tint alpha for `FluidBoxOptions::with_argb`), query
+`host.fluid_look(&stack) -> Option<FluidLook>` on `ClientRenderClientHost`:
+
+```rust,ignore
+if let Some(look) = host.fluid_look(&tank.stack) {
+    let argb = (look.tint & 0x00FF_FFFF) | (alpha << 24);
+    let options = FluidBoxOptions::new(false, 4.0 / 1024.0).with_argb(argb);
+    draw.fluid_box(&tank.stack, bounds, options)?;
+}
+```
+
+`look.sprite` is the stitched blocks-atlas key (`minecraft:` stripped, e.g. `block/water_still`,
+`block/lava_still`, `missingno`; mod namespaces kept), ready to pass directly to
+`host.texture_sprites(&[&look.sprite])`. Flowing fluid IDs resolve to their source fluid's still
+appearance, and stack components do not affect the answer. Cache the result per frame and
+invalidate when `host.block_sprites_version()` changes.
+
+For a mod fluid the answer is its declared look alone (`data/<mod>/horizon/fluid/<name>.json`
+sprite and tint, light 0): a registered fluid model does not override the sprite here as it does
+in the world and item fluid rendering, and a look naming no sprite — or one the atlas lacks —
+answers `missingno` at the look's tint. A fluid with no declared look answers `None`.
+
+## A block entity away from its block
+
+A block entity, mob or player submit hook (or `render_hand`) draws a mod's block entity that is not
+in the world with `draw.block_entity(state, &entity)`: a block that a player carries, a block in a
+mob's hands, a block that moves. `entity` is a `SceneBlockEntity`, its type and saved fields, as a
+scene takes it; `state` is the block's state.
+
+```rust,ignore
+let state = host.block_state_id("mymod:crate[facing=north]")?;
+// the type the mod declared for the block, as placing it makes it
+let kind = host.block_states().block_entity_type(state)?;
+let mut fields = ModBlockEntityFields::default();
+fields.nbt = saved; // the block entity's saved data, as the block was taken up with it
+let entity = SceneBlockEntity::new(Identifier::parse(&kind)?, fields);
+draw.translate([-0.5; 3]); // the block's corner at the origin: the block is centred
+if draw.block_entity(state, &entity) {
+    draw.block(state.block(), &[("facing", "north")]); // the block's own model, if it has one
+}
+```
+
+- The block's part draws a copy of the entity with `block_entity_submit`, as it draws it in the
+  world, from the block's lower north-west corner under the current pose. The copy gets this
+  frame's partial tick, clocks and light, and this frame's block position. It has no world
+  around it, as a scene's block has none.
+- `keep` does nothing in the copy, and its `spin` parts are turned to this frame.
+- Only the block entity is drawn. Draw the block's model with `draw.block`.
+- It answers false, with nothing drawn, for an unknown state, for a block entity that no part
+  drew (a vanilla block entity among them), and for a call from inside such a draw: a block
+  entity that draws itself stops there.
 
 ## Before and after a living entity draws
 
@@ -219,6 +273,69 @@ a renderer for the type instead; one that wants the name tag or the shadow then 
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
 to `render_worn_equipment`), and with none builds nothing for them.
+
+## Models the game keeps
+
+`draw.model_part(&tree, sprite, tint)` sends the whole tree with each call. A native mod pays
+little for it, but a wasm mod sends the tree as JSON each time: a humanoid's tree is about
+15 KB, and a mob drawn in three texture passes sends it three times a frame. Hand the tree to
+the game once instead, and draw it by its handle with the poses of this frame:
+
+```rust,ignore
+static BODY_TREE: OnceLock<ModelPart> = OnceLock::new();
+static BODY: OnceLock<KeptModel> = OnceLock::new();
+
+fn client_tick_post(&self, host: &mut dyn ClientHost) {
+    if BODY_TREE.get().is_none() {
+        let tree = build_body(); // a MeshDefinition baked, or host.bake_layer(..)
+        let id = Identifier::parse("mymod:guard_body").unwrap();
+        // Keep the source tree whatever keep_model answers, so a refusal (say a tree past
+        // the part limit) still leaves something to draw with model_part below.
+        let _ = BODY_TREE.set(tree.clone());
+        match host.keep_model(&id, &tree) {
+            Ok(model) => { let _ = BODY.set(model); }
+            Err(e) => log::warn!("keep_model refused: {e}"), // draw with model_part then
+        }
+    }
+}
+
+// In the mob's draw:
+if let (Some(model), Some(tree)) = (BODY.get(), BODY_TREE.get()) {
+    let parts = [
+        PartOverride::new(tree.part_index("head").unwrap(), head_pose, true),
+        PartOverride::new(tree.part_index("body/quiver").unwrap(), PartPose::ZERO, has_bow),
+    ];
+    draw.kept_model(*model, &parts, "entity/villager/villager", 0xFFFFFF);
+    draw.kept_model(*model, &parts, "mymod:entity/guard/clothing", 0xFFFFFF);
+} else if let Some(tree) = BODY_TREE.get() {
+    // keep_model refused the tree (or it has not been kept yet): draw the source tree.
+    draw.model_part(tree, "entity/villager/villager", 0xFFFFFF);
+}
+```
+
+- `host.keep_model(id, &tree)` keeps a copy of the tree under `id`, in a namespace of the mod
+  (not `minecraft`). It keeps each part's pose at that moment, `visible`, `skip_draw`, the faces
+  and the children. The same id again replaces the tree and answers the same handle;
+  `host.free_model(id)` frees it, and its handle draws nothing from then on. A handle is never
+  given to another tree. Keep from a hook with a client host, such as `client_tick_post`.
+- `draw.kept_model(model, parts, sprite, tint)` draws exactly what `model_part` draws for the
+  same tree: the same faces, sprite, tint, glint, light and pose. Each `PartOverride`
+  gives one part a pose (as `load_pose` sets it) and whether it shows, for this draw only; a part
+  that does not show hides the parts under it. Parts not listed draw as kept. A part's index is
+  `tree.part_index("body/arm")`: the root is 0, then each part depth first in the order of
+  `children()`, so read it from the same tree you kept.
+- Limits: `KEPT_MODEL_MAX_PARTS` (256) parts and `KEPT_MODEL_MAX_POLYGONS` (8192) faces a tree;
+  `KEPT_MODEL_MOD_MODELS` (256) trees and `KEPT_MODEL_MOD_POLYGONS` (65 536) faces a mod.
+  `keep_model` refuses with `KeptModelError` (`NotOwned`, `TooManyParts`, `TooManyPolygons`,
+  `NotFinite`, `OverBudget`) and keeps nothing; `free_model` with `NotOwned` or `Unknown`. A draw
+  answers false and draws nothing for an unknown handle or sprite, an index not below
+  `model.parts`, more than 256 overrides, or a pose that is not finite. Keeping the same id
+  again replaces the tree under the same handle, so an earlier `KeptModel` can carry a stale
+  part count: draw with the handle the latest `keep_model` answered.
+- Lifetime: until `free_model` or the game's end. A resource reload, a new renderer, and leaving
+  or joining a world keep the model: it holds no texture, and the sprite is looked up by name
+  at each draw.
+- An engine without these calls refuses a wasm mod that imports them, whole, when it loads.
 
 ## A player's or humanoid's parts
 
@@ -373,3 +490,21 @@ The game keeps the pixels compressed once the GPU has them, and each call uncomp
 the whole store once: ask for every sprite you need in one call, and again only when
 `block_sprites_version` changes. One call returns at most 256 MiB, the default texture
 budget, and returns `Err` without reading anything past that; ask in parts then.
+
+## Item sprites
+
+Ask `item_sprites(&items)` for the sprites each item's default GUI model draws (resource
+packs included), resolved for a default stack with no components at seed 0. It is a
+published asset read, available in Setup, Reloading and World alongside `block_sprites`.
+
+Each `ItemSprites` entry lists:
+
+- `layers`: every distinct sprite (its `texture` and `tint_index`) drawn by the resolved
+  layers' baked quads, in draw order. Generated items report `layer0`, `layer1`, and so on
+  with their layer number as `tint_index`; block items report their faces' textures and
+  `tintindex` (`-1` for untinted). Layers drawn by a special model renderer (such as a
+  shield) have no quads and add nothing.
+- `particle`: the first layer's particle sprite, if it has one.
+
+Unknown item keys return `None`. Ask again after a resource pack reload: the answer is
+resolved against the packs loaded at call time.
