@@ -68,6 +68,51 @@ focused): the grab is then asked for again when the window gets the focus back. 
 grab; Escape or `mod_screen_close` back to the world grabs the pointer for the world as before, and a screen
 that replaces the mod's gets a free pointer.
 
+## Grabbing and releasing the pointer in the world
+
+A mod that looks around without holding the pointer (free-look, freecam, a HUD editor over the
+world with no screen open) releases it with `ClientHost::set_mouse_grabbed(false)` and takes it
+back with `set_mouse_grabbed(true)`, as vanilla's `MouseHandler.releaseMouse` and `grabMouse` do
+when a screen opens or closes. `ClientHost::mouse_grabbed()` reads the grab state
+(`MouseHandler.mouseGrabbed`) from any client hook:
+
+```rust
+// client_tick_pre (a `&mut dyn ClientHost`), while playing with no screen open:
+if self.freecam_active {
+    host.set_mouse_grabbed(false);
+}
+let held = host.mouse_grabbed();
+```
+
+`set_mouse_grabbed(grabbed)` returns whether the pointer is grabbed after the call. A call that
+changes the grab state puts the game's cursor at the window's centre, hidden while grabbed and
+visible while free, as vanilla's grab and release do; a call that leaves the state as it was
+doesn't move the cursor. Releasing also ends a grabbing mod screen's grab and cancels the regrab
+owed when the window gets its focus back, so a mod that keeps the pointer free keeps it free
+across a focus loss. A new grab is refused while a screen is open or the title is up (a mod's own
+screen keeps `mod_screen_grab_pointer` for its grab), for a splitscreen player without the mouse,
+and with no player. A pointer already grabbed, such as a mod screen's, stays grabbed and the call
+returns `true`, so `true` doesn't mean no screen is open. A grab asked for while the window is unfocused returns `false` and is asked
+again when the focus returns, unless a release came first.
+
+A mod that wants the pointer to stay free whenever the game would take it cancels the grab at its
+source instead of releasing it after the fact:
+
+```rust
+fn mouse_grab_pre(&self, _: &dyn ClientHost, _: &mut MouseGrabPreEvent) -> Flow {
+    if self.freecam_active {
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+```
+
+`mouse_grab_pre` fires once per free to grabbed change (`MouseHandler.grabMouse`), for the world,
+for a grabbing mod screen and for `set_mouse_grabbed(true)`: not for a grab of an already grabbed
+pointer, not for a release, and not when the window cannot grab now. A cancelled grab does
+nothing: no grab, no warp to the centre and no held keys restored.
+
 ## Book and sign overlay hooks
 
 The active editor has a stable `event.screen.id` in the screen render and input hooks:
@@ -305,3 +350,31 @@ capture at its uncompressed size after the hook (4 bytes a pixel, 6 for an HDR c
 the PNGs, and at least 1 MiB: about 500 screenshots at 1920 by 1080, 120 at 3840 by 2160, and never more
 than 4096. A capture that would pass the budget once the hook has run is not written, and the chat line
 reports the failure. The budget is reset when the game restarts. F2 itself is never limited.
+
+## Files dropped onto the window
+
+`Hooks::screen_files_dropped` delivers files dropped onto the game window to the currently open
+screen (vanilla's `Screen.onFilesDrop`). Because the windowing layer emits one event per file, the
+game collects all paths dropped during a single event-loop pass in delivery order and fires
+`screen_files_dropped` once at the end of that pass (`about_to_wait`) with the full slice
+(`&[PathBuf]`).
+
+```rust,ignore
+fn screen_files_dropped(
+    &self,
+    _: &dyn ClientHost,
+    event: &mut ScreenFilesDroppedEvent<'_>,
+) {
+    if event.screen.id == "mod" {
+        for path in event.paths {
+            self.import(path);
+        }
+    }
+}
+```
+
+The hook is observe-only: it has no cancel or handled flag, so built-in pack-drop handling on the
+resource-pack and Create New World screens continues to run unchanged. Paths are passed through as
+OS `PathBuf`s without UTF-8 conversion; the engine reads no dropped file and sends no packet.
+Nothing is collected when no mod listens, and drops while no screen is open (or on connect,
+loading, or modal prompt screens) fire nothing.

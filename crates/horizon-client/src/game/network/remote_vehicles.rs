@@ -313,6 +313,20 @@ impl Game<'_> {
             return;
         };
         let vehicle_id = vehicle as u32;
+        // Who rode it before, from the riders-only map, so seating the new
+        // list looks up just them and the listed ids instead of scanning
+        // every tracked entity (thousands of falling blocks included).
+        let previous: Vec<i32> = self
+            .remote
+            .as_ref()
+            .map(|r| {
+                r.passenger_vehicles
+                    .iter()
+                    .filter(|(_, parent)| **parent == vehicle_id)
+                    .map(|(passenger, _)| *passenger as i32)
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(r) = self.remote.as_mut() {
             r.passenger_vehicles
                 .retain(|_, parent| *parent != vehicle_id);
@@ -320,7 +334,7 @@ impl Game<'_> {
                 r.passenger_vehicles.insert(passenger as u32, vehicle_id);
             }
         }
-        self.remote_seat_passengers(vehicle_id, passengers);
+        self.remote_seat_passengers(vehicle_id, passengers, &previous);
         // One set for the loops over every mob, display, armor stand and
         // interaction below: the server's list can hold many ids.
         let riders = super::remote::passenger_set(passengers);
@@ -561,10 +575,7 @@ impl Game<'_> {
             // positionRider: the seat turns with the boat; clampRotation,
             // which moves `yRotO` (the held lead's old look) with the view.
             self.yaw += b.delta_rotation;
-            let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
-            let clamped = delta.clamp(-105.0, 105.0) - delta;
-            self.yaw += clamped;
-            self.rope_rot_old.0 += clamped;
+            self.rope_rot_old.0 += super::boats::clamp_rider_yaw(&mut self.yaw, b.yaw);
             self.store_boat_back(i, b);
             // In front of a mob that shares the boat.
             Some(self.player_boat_seat(i))

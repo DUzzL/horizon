@@ -5,11 +5,13 @@
 //! vanilla resources (later packs win), so every loader sees one tree.
 mod cache;
 mod import;
+mod leaf_overrides;
 use crate::resource_source::stays_inside;
 use crate::text::Style;
 use crate::text::Text;
 pub use horizon_client_core::pattern;
 pub use import::{DropOutcome, import_dropped};
+pub use leaf_overrides::packs_override_leaves;
 use pattern::Pattern;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -754,6 +756,13 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 /// A pack whose compatibility is against `format`.
 pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
+    // `Pack.readPackMetadata`: even its fallback codec requires a pack
+    // section and description, so a pack without one is not a pack at all —
+    // neither listed here nor, through `folder`, offered or installed by
+    // the data-pack screen, matching the world-load gate in `datapack`.
+    if !crate::datapack::metadata_present(&meta) {
+        return None;
+    }
     let polytone_configs = polytone_configs(&source);
     let (raw_description, description_style) = component_root(&meta["pack"]["description"]);
     Some(Pack {
@@ -1064,6 +1073,7 @@ pub fn build_overlay(vanilla: &Path, packs: &[Pack], out: &Path) -> io::Result<(
 
 struct ResolvedPacks {
     files: BTreeMap<String, (usize, Provided)>,
+    shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>>,
     stacks: BTreeMap<String, Vec<(usize, Provided)>>,
     hidden: BTreeSet<String>,
 }
@@ -1075,11 +1085,14 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
         .collect::<io::Result<_>>()?;
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
+    // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
+    let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
     for (i, (p, source)) in packs.iter().zip(&sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+        shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         for (name, provided) in pack_files(p, source)? {
             if merge_kind(&name).is_some() {
@@ -1088,7 +1101,17 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
                     .or_default()
                     .push((i, provided.clone()));
             }
-            files.insert(name, (i, provided));
+            if let Some((_, (_, prev_source, prev_inner))) =
+                files.insert(name.clone(), (i, provided))
+            {
+                shadowed
+                    .entry(name)
+                    .or_default()
+                    .push(crate::resource_source::Resource::file(
+                        prev_source,
+                        prev_inner,
+                    ));
+            }
         }
     }
     // FallbackResourceManager: a file's `.mcmeta` counts only from the pack that
@@ -1125,9 +1148,11 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
     }
     for name in &hidden {
         files.remove(name);
+        shadowed.remove(name);
     }
     Ok(ResolvedPacks {
         files,
+        shadowed,
         stacks,
         hidden,
     })
@@ -1146,6 +1171,7 @@ pub fn resources(
     }
     let ResolvedPacks {
         mut files,
+        shadowed,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1171,7 +1197,7 @@ pub fn resources(
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
-    Ok(ResourceSource::layered(index, base))
+    Ok(ResourceSource::layered_stack(index, shadowed, base))
 }
 
 fn merged_resources(
@@ -1225,6 +1251,7 @@ fn build_overlay_uncached(
     fs::create_dir_all(out)?;
     let ResolvedPacks {
         mut files,
+        shadowed: _,
         stacks,
         mut hidden,
     } = resolve(packs)?;
@@ -1640,13 +1667,21 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
             }),
         ),
         // SpriteSourceList: the bottom file whole, each layer's sources
-        // appended to its own, from the bottom up. A layer whose sources
-        // are not a list is skipped, as vanilla logs and skips the file.
+        // appended to its own, from the bottom up. A layer the codec refuses
+        // (sources not a list, a malformed source or one of a type nobody
+        // registered) is skipped, as vanilla logs and skips that pack's file;
+        // the other packs' sources stay. When every pack's file is refused
+        // (an atlas only mods define, such as 1.21's mob_effects), the list is
+        // empty rather than the top file as it was, which would fail whole.
         Merge::Atlas => {
-            let mut layers = parsed
-                .into_iter()
-                .filter(|l| l.get("sources").is_none_or(Value::is_array));
-            let mut doc = layers.next()?;
+            let mut layers = parsed.into_iter().filter(|l| {
+                let error = crate::atlas_sources::decode_file(l).err();
+                if let Some(error) = &error {
+                    log::error!("a pack's atlas file skipped: {error}");
+                }
+                error.is_none()
+            });
+            let mut doc = layers.next().unwrap_or_default();
             let added = layers
                 .filter_map(|l| l.get("sources").and_then(Value::as_array).cloned())
                 .flatten()
@@ -1952,6 +1987,19 @@ impl SelectionModel {
         let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
         player_pack_ids(self.rebuild(&ids).into_iter().map(|p| p.id))
     }
+    /// `Options.updateResourcePacks`' second list: the committed selection's
+    /// non-fixed packs that are not compatible, in the same order `commit`
+    /// writes them. Vanilla keeps a selected incompatible pack only while it
+    /// is listed here, and drops it from `resourcePacks` at startup otherwise.
+    pub fn incompatible_committed(&self) -> Vec<String> {
+        let ids: Vec<String> = self.selected.iter().rev().map(|p| p.id.clone()).collect();
+        player_pack_ids(
+            self.rebuild(&ids)
+                .into_iter()
+                .filter(|p| !p.fixed && !p.compatible)
+                .map(|p| p.id),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2201,6 +2249,38 @@ mod tests {
         assert!(!is_downloaded_pack_id("file/Mine"));
     }
 
+    /// `updateResourcePacks`: an incompatible pack the player confirmed stays
+    /// in `resourcePacks` and is also listed in `incompatibleResourcePacks`;
+    /// a fixed downloaded one is in neither.
+    #[test]
+    fn an_incompatible_selection_is_committed_beside_the_compatible_ones() {
+        let server = "server/00000000000000000000000000000001/hash.zip";
+        let available = vec![
+            Selectable::optional("file/Old", false),
+            Selectable::optional("file/New", true),
+            Selectable::downloaded(server, false),
+            Selectable::vanilla(),
+        ];
+        let model = SelectionModel::new(available, &["file/Old".into(), "file/New".into()]);
+        assert_eq!(
+            model.commit(),
+            vec![
+                "vanilla".to_owned(),
+                "file/Old".to_owned(),
+                "file/New".to_owned()
+            ]
+        );
+        assert_eq!(model.incompatible_committed(), ["file/Old"]);
+        // The saved file carries the list (and keeps it across a round-trip).
+        let mut s = crate::settings::Settings::default();
+        s.file.set(
+            "incompatibleResourcePacks",
+            crate::options_file::V::List(model.incompatible_committed()),
+        );
+        let back = crate::settings::Settings::parse(&s.serialize());
+        assert_eq!(back.file.list("incompatibleResourcePacks"), ["file/Old"]);
+    }
+
     #[test]
     fn a_comment_after_the_metadata_does_not_hide_a_pack() {
         let meta = br#"{"pack":{"description":"d","pack_format":97}}
@@ -2446,6 +2526,28 @@ mod tests {
         );
         let _ = fs::remove_dir_all(base);
     }
+    /// An atlas no vanilla file defines (1.21's mob_effects) whose only pack
+    /// file has a source of an unknown type (a type only a mod's code registers)
+    /// is an empty list, as SpriteSourceList.load skips that file: not the
+    /// file as it was, which would lose the whole atlas.
+    #[test]
+    fn an_atlas_whose_every_file_is_refused_has_no_sources() {
+        let atlas = merge(
+            Merge::Atlas,
+            &[
+                br#"{"sources":[{"type":"directory","source":"mob_effect","prefix":""},
+                {"type":"example:dynamic_effect"}]}"#
+                    .to_vec(),
+            ],
+        )
+        .unwrap();
+        let atlas = String::from_utf8(atlas).unwrap();
+        assert_eq!(
+            crate::atlas_sources::decode(&atlas).unwrap().len(),
+            0,
+            "{atlas}"
+        );
+    }
     #[test]
     fn stacked_resources_merge_like_vanilla() {
         let json = |v: &str| v.as_bytes().to_vec();
@@ -2519,14 +2621,34 @@ mod tests {
         let atlas = merge(
             Merge::Atlas,
             &[
-                json(r#"{"sources":[1],"unseen":true}"#),
-                json(r#"{"sources":[2]}"#),
+                json(r#"{"sources":[{"type":"single","resource":"a:x"}],"unseen":true}"#),
+                json(r#"{"sources":[{"type":"single","resource":"b:y"}]}"#),
             ],
         );
         assert_eq!(
             parse(atlas.unwrap()),
-            serde_json::json!({"sources":[1,2],"unseen":true})
+            serde_json::json!({"sources":[
+                {"type":"single","resource":"a:x"},
+                {"type":"single","resource":"b:y"}
+            ],"unseen":true})
         );
+        // One pack's file with a source of an unknown type (a type only a
+        // mod's code registers, in blocks.json) loses only that file, as
+        // SpriteSourceList.load skips the file it can't parse.
+        let atlas = merge(
+            Merge::Atlas,
+            &[
+                json(r#"{"sources":[{"type":"directory","source":"block","prefix":"block/"}]}"#),
+                json(
+                    r#"{"sources":[{"type":"single","resource":"m:a"},{"type":"example:unknown_source"}]}"#,
+                ),
+                json(r#"{"sources":[{"type":"single","resource":"n:b"}]}"#),
+            ],
+        );
+        let atlas = String::from_utf8(atlas.unwrap()).unwrap();
+        let sources = crate::atlas_sources::decode(&atlas).unwrap();
+        assert_eq!(sources.len(), 2, "{atlas}");
+        assert!(!atlas.contains("m:a") && atlas.contains("n:b"), "{atlas}");
         // BlockStateModelLoader: every definition kept, bottom first, for the
         // catalog to bind one by one; one that does not parse is skipped.
         let gate = merge(

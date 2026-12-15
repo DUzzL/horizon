@@ -108,11 +108,26 @@ impl Game<'_> {
             return;
         }
         self.bosses.loaded = true;
-        if let Some(root) = save::read_dat(&self.bossbar_path())
+        if let Some(root) = save::read_saved_dat(&self.bossbar_path())
             && let Some(data) = root.get("data")
         {
             self.bosses.bars = BossBars::unpack(data);
         }
+        self.bosses.rebuild_listing();
+        self.ui.registries.bossbars = self.bosses.bars.ids();
+    }
+    /// The custom bars a region reads: the global tick's (global_scores.rs). Never read from disk afterwards.
+    pub(super) fn adopt_shared_bars(&mut self, bars: &BossBars) {
+        self.bosses.loaded = true;
+        if self.bosses.bars != *bars {
+            self.bosses.bars.clone_from(bars);
+            self.bosses.rebuild_listing();
+            self.ui.registries.bossbars = self.bosses.bars.ids();
+        }
+    }
+    /// The bars changed by another game's changes ([`BossBars::apply`]): the list reply and the names commands
+    /// complete follow.
+    pub(super) fn bars_changed_elsewhere(&mut self) {
         self.bosses.rebuild_listing();
         self.ui.registries.bossbars = self.bosses.bars.ids();
     }

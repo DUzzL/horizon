@@ -40,6 +40,42 @@ impl Game<'_> {
         reply
     }
 
+    /// `player-export` and `player-release` of a player a region holds: asked of that region as a task it runs at
+    /// its next tick, between two of its ticks as here, and answered from there. False when this game answers.
+    pub(super) fn forward_player_request(
+        &mut self,
+        verb: &str,
+        args: &str,
+        reply: &std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        if !matches!(verb, "player-export" | "player-release") {
+            return false;
+        }
+        let Some(uuid) = args
+            .split_whitespace()
+            .next()
+            .and_then(arrivals::parse_uuid)
+        else {
+            return false;
+        };
+        if !self.away_player(uuid) {
+            return false;
+        }
+        let (verb, args) = (verb.to_owned(), args.to_owned());
+        let (reply, gone) = (reply.clone(), reply.clone());
+        self.regions.tasks.entity(
+            uuid,
+            move |owner| {
+                let answer = owner.player_request(&verb, &args);
+                let _ = reply.send(answer.to_string());
+            },
+            Some(Box::new(move |_| {
+                let _ = gone.send(json!({ "error": "the player is not here" }).to_string());
+            })),
+        );
+        true
+    }
+
     /// Once a stop has begun (`/stop` from the console, a player or the control endpoint, or a stop
     /// signal), the transfers know it before the next request is answered: what would bring a player
     /// in is refused from then on, and the ways out stay open (`arrivals::Transfers::stopping`).
@@ -383,7 +419,8 @@ impl Game<'_> {
         if let Err(e) = self.enter_level(level) {
             return json!({ "error": format!("the player's level could not be opened: {e}") });
         }
-        // Nothing is sent to the client by this: it is for a player who is leaving.
+        // Nothing is sent to the client by this: it is for a player who is leaving. A dead
+        // player's stacks drop where it died instead of going with it (`lan_place_back`).
         self.guest_close_all(conn);
         // The inventory's own 2x2 grid too (`InventoryMenu.removed`): `guest_close_all` empties it
         // only with a real `ContainerClose(0)`, and a frozen client's is dropped. Its items are

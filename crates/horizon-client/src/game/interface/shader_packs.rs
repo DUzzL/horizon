@@ -9,7 +9,7 @@ use horizon_client::gfx::pack_uniforms::{PackInputs, PlayerStatus};
 use horizon_client::mod_list::ModList;
 use horizon_client::shader_options::ShaderOptions;
 use horizon_client::text::Text;
-use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named, load_post};
+use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named};
 
 use super::native_shaders::{fingerprint, outcome, refused, remember};
 use super::{Dim, Game};
@@ -481,7 +481,7 @@ impl Game<'_> {
         }
         let selected = picked_pack(&self.settings).to_owned();
         let path = self.native_shaders.resolve_path(
-            &Self::shader_packs_dir(),
+            Self::shader_packs_dir,
             &selected,
             dev_pack().is_some(),
         );
@@ -606,11 +606,12 @@ impl Game<'_> {
                         );
                         let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
                         // Without room in video memory for its block atlas it is not loaded.
-                        let inputs = renderer.pack_inputs().map_err(|refused| {
-                            no_room = refused.is_no_room();
-                            refused.reason
-                        })?;
-                        let mut post = load_post(&pack, &folder, &properties, &macros, &inputs);
+                        let mut post = renderer
+                            .translate_pack(&pack, &folder, &properties, &macros)
+                            .map_err(|refused| {
+                                no_room = refused.is_no_room();
+                                refused.reason
+                            })?;
                         // Textures that name one of the game's: from the resource packs over
                         // the game's own resources.
                         let resources = self.pack.source.clone();
@@ -754,6 +755,7 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
@@ -819,6 +821,10 @@ impl Game<'_> {
                 Dim::Extra(_) => 2,
             },
             mood: self.ambience.moodiness,
+            boss_battle: self.boss_overlay.boss_battle(),
+            lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
+                camera, &bolts,
+            ),
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
         }

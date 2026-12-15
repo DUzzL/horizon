@@ -25,12 +25,17 @@ impl Game<'_> {
         // Entity.commonTick belongs to each player, including spectators and
         // players whose client has not loaded yet, not to the server clock.
         if let Some(host) = self.lan.as_mut() {
-            for g in &host.hub.guests {
+            for i in 0..host.hub.guests.len() {
+                let g = &host.hub.guests[i];
                 if g.participates_in_player_simulation()
                     && host.hub.here(g)
                     && !self.server_trips.iter().any(|t| t.is(g.conn))
                 {
                     host.play.entry(g.conn).or_default().level_up_sound.tick();
+                    // ServerPlayer.tick: each player's own warden spawn tracker.
+                    if let Some(tracker) = host.hub.guests.warden_mut(i) {
+                        tracker.tick();
+                    }
                 }
             }
         }
@@ -203,14 +208,15 @@ impl Game<'_> {
                     }
                 });
                 self.land_player_stabs();
-                // ServerPlayerGameMode.handleBlockBreakAction: creative and
-                // instant survival STARTs finish without a STOP from the client.
-                // tick_mining clears mining on completion; forget the START too,
-                // so a flower or crop planted here later is not broken again.
+                // ServerPlayerGameMode.handleBlockBreakAction: an instant survival
+                // START finishes without a STOP from the client. tick_mining clears
+                // mining on completion; forget the START too, so a flower or crop
+                // planted here later is not broken again. A guest who switched to
+                // creative mid-dig keeps the started dig until STOP, ABORT, or air.
                 if digging.is_some()
                     && let Some(host) = self.lan.as_mut()
                     && let Some(play) = host.play.get_mut(&conn)
-                    && (host.hub.guests[gi].creative() || play.mining.is_none())
+                    && play.mining.is_none()
                 {
                     play.digging = None;
                 }

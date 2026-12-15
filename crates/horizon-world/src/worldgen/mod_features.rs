@@ -38,15 +38,23 @@ pub trait ModFeature: Send + Sync {
     ) -> Result<bool, String>;
 }
 
-/// The world a mod feature places in. Once a read or write fails, reads answer `None` and
-/// writes `false`; the failure is the feature's result. A query the world can't answer at all
-/// (`seed`, `min_y`, `max_y`) answers `None` without failing the feature.
+/// The world a mod feature places in. Once a read or write fails, reads (`seed`, `min_y` and
+/// `max_y` too) answer `None` and writes `false`; the failure is the feature's result. A query
+/// the world can't answer at all (`block_in_tag`, `seed`, `min_y`, `max_y`) answers `None`
+/// without failing the feature.
 pub trait ModFeatureWorld {
     /// The block registry the world's state ids belong to; `None` where the world has none.
     fn registry(&self) -> Option<&BlockRegistry>;
     fn block(&mut self, position: [i32; 3]) -> Option<BlockStateId>;
     /// Whether the block at `position` is in the block tag `tag` (`minecraft:logs`).
     fn block_in_tag(&mut self, position: [i32; 3], tag: &str) -> Option<bool>;
+    /// Compare an absolute quart cell in the generation palette with a biome id.
+    fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Option<bool> {
+        None
+    }
+    fn sea_level(&mut self) -> Option<i32> {
+        None
+    }
     /// `WorldGenRegion.ensureCanWrite`.
     fn ensure_can_write(&mut self, position: [i32; 3]) -> bool;
     /// `setBlock` with `flags`.
@@ -177,6 +185,26 @@ impl<W: FeatureWorld> Access<'_, W> {
             .map_err(|e| self.fail(FeatureExecutionError::Query(e)))
             .ok()
     }
+    /// A query this world may not answer at all: `Unavailable` answers `None` without ending
+    /// the feature; any other failure ends it, as a read's does.
+    fn optional<T>(&mut self, result: Result<T, PlacementQueryError>) -> Option<T> {
+        match result {
+            Err(PlacementQueryError::Unavailable) => None,
+            result => self.query(result),
+        }
+    }
+    fn read_optional<T>(
+        &mut self,
+        read: impl FnOnce(&mut W) -> Result<T, PlacementQueryError>,
+    ) -> Option<T> {
+        if self.failed.is_some() {
+            return None;
+        }
+        match read(self.world) {
+            Err(PlacementQueryError::Unavailable) => None,
+            result => self.query(result),
+        }
+    }
     fn fail(&mut self, error: FeatureExecutionError<W::Error>) {
         self.failed.get_or_insert(error);
     }
@@ -193,14 +221,13 @@ impl<W: FeatureWorld + PlacementContext> ModFeatureWorld for Access<'_, W> {
         self.world(result)
     }
     fn block_in_tag(&mut self, position: [i32; 3], tag: &str) -> Option<bool> {
-        if self.failed.is_some() {
-            return None;
-        }
-        match self.world.block_matches_tag(position, tag) {
-            // A world with no tags to ask answers nothing, without ending the feature.
-            Err(PlacementQueryError::Unavailable) => None,
-            result => self.query(result),
-        }
+        self.read_optional(|world| world.block_matches_tag(position, tag))
+    }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Option<bool> {
+        self.read_optional(|world| world.noise_biome_is(quart, id))
+    }
+    fn sea_level(&mut self) -> Option<i32> {
+        self.read_optional(PlacementContext::sea_level)
     }
     fn ensure_can_write(&mut self, position: [i32; 3]) -> bool {
         if self.failed.is_some() {
@@ -224,13 +251,25 @@ impl<W: FeatureWorld + PlacementContext> ModFeatureWorld for Access<'_, W> {
         self.query(result)
     }
     fn seed(&mut self) -> Option<i64> {
-        self.world.world_seed().ok()
+        if self.failed.is_some() {
+            return None;
+        }
+        let result = self.world.world_seed();
+        self.optional(result)
     }
     fn min_y(&mut self) -> Option<i32> {
-        PlacementContext::min_y(self.world).ok()
+        if self.failed.is_some() {
+            return None;
+        }
+        let result = PlacementContext::min_y(self.world);
+        self.optional(result)
     }
     fn max_y(&mut self) -> Option<i32> {
-        PlacementContext::max_y(self.world).ok()
+        if self.failed.is_some() {
+            return None;
+        }
+        let result = PlacementContext::max_y(self.world);
+        self.optional(result)
     }
 }
 
@@ -354,9 +393,38 @@ mod tests {
         fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
             Ok(-64)
         }
+        fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(63)
+        }
+        fn max_y(&mut self) -> Result<i32, PlacementQueryError> {
+            Ok(319)
+        }
+        fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+            Ok(42)
+        }
         fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
             Ok(64)
         }
+    }
+
+    #[test]
+    fn missing_palette_keeps_placement_live_but_a_refused_read_ends_it() {
+        let mut world = World {
+            registry: registry(),
+            writes: Vec::new(),
+            fails_at_y: 66,
+        };
+        let mut access = Access {
+            world: &mut world,
+            failed: None,
+        };
+        assert_eq!(access.noise_biome_is([-1, 16, 0], "minecraft:plains"), None);
+        assert_eq!(access.sea_level(), Some(63));
+        assert!(access.set_block([0, 64, 0], BlockStateId(3), 3));
+        assert_eq!(access.block([0, 66, 0]), None);
+        assert_eq!(access.sea_level(), None);
+        assert!(!access.set_block([0, 65, 0], BlockStateId(3), 3));
+        assert_eq!(world.writes, [([0, 64, 0], BlockStateId(3), 3)]);
     }
 
     fn types() -> ModFeatureTypes {
@@ -482,5 +550,54 @@ mod tests {
             "{result:?}"
         );
         assert!(world.writes.is_empty());
+    }
+
+    /// `seed`, `min_y`, `max_y` as a feature sees them, before and after a read fails.
+    type Answers = (Option<i64>, Option<i32>, Option<i32>);
+
+    /// Reads the world's seed and height bounds, then a block at y 80, then the seed and
+    /// bounds again, keeping what each answered.
+    struct ReadsAround(std::sync::Mutex<Vec<Answers>>);
+    impl ModFeature for ReadsAround {
+        fn place(
+            &self,
+            world: &mut dyn ModFeatureWorld,
+            _: &mut dyn ModFeatureRandom,
+            _: [i32; 3],
+        ) -> Result<bool, String> {
+            let mut answers = self.0.lock().unwrap();
+            answers.push((world.seed(), world.min_y(), world.max_y()));
+            world.block([0, 80, 0]);
+            answers.push((world.seed(), world.min_y(), world.max_y()));
+            Ok(true)
+        }
+    }
+
+    /// Once a read has failed, the seed and height bounds answer nothing, as every other read
+    /// does; before it, they answer the world's.
+    #[test]
+    fn the_seed_and_bounds_answer_nothing_after_a_failed_read() {
+        let reads = Arc::new(ReadsAround(std::sync::Mutex::new(Vec::new())));
+        let feature = ModFeatureDefinition {
+            id: "testmod:reads".into(),
+            feature: reads.clone(),
+        };
+        let mut world = World {
+            registry: registry(),
+            writes: Vec::new(),
+            fails_at_y: 66,
+        };
+        let result = feature.place(&mut world, &mut LegacyRandom::new(5), [0, 0, 0]);
+        assert!(
+            matches!(
+                result,
+                Err(FeatureExecutionError::Basic(FeatureError::World(_)))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            *reads.0.lock().unwrap(),
+            [(Some(42), Some(-64), Some(319)), (None, None, None)]
+        );
     }
 }

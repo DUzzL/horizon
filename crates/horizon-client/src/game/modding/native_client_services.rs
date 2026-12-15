@@ -8,7 +8,7 @@ use horizon_client::{
     text::Text,
 };
 use horizon_items::items::ItemStack as EngineStack;
-use mod_api::{TextFieldLayout, TextFieldView};
+use mod_api::{ButtonSprites, TextFieldLayout, TextFieldView};
 
 impl Game<'_> {
     /// Paint GUI extraction calls through this window's atlas, including player faces.
@@ -62,25 +62,30 @@ impl Game<'_> {
             rgba(r, g, b, a),
         );
     }
-    /// A mod's button, drawn as the game's screens draw theirs (`ui::button`).
+    /// A mod's button, drawn as the game's screens draw theirs (`ui::button_with_sprites`).
     pub(super) fn native_widget_button(
         &self,
         batch: &mut HudBatch,
-        [x, y, w, h]: [f32; 4],
+        rect: [f32; 4],
         label: &Text,
         active: bool,
         highlighted: bool,
+        sprites: Option<&ButtonSprites>,
     ) {
-        horizon_client::ui::button(
+        let custom = sprites.map(|s| horizon_client::ui::CustomButtonSprites {
+            normal: &s.normal,
+            highlighted: s.highlighted.as_deref(),
+            disabled: s.disabled.as_deref(),
+            label_offset: s.label_offset,
+        });
+        horizon_client::ui::button_with_sprites(
             batch,
             &self.gui.atlas,
-            x,
-            y,
-            w,
-            h,
+            rect,
             label,
             active,
             highlighted,
+            custom,
         );
     }
     /// A mod's text field, drawn as the game's screens draw theirs (`ui::EditBox`), from the
@@ -90,6 +95,7 @@ impl Game<'_> {
         batch: &mut HudBatch,
         field: &TextFieldView,
         [x, y, w, h]: [f32; 4],
+        inside_clip: bool,
     ) -> TextFieldLayout {
         let mut edit = horizon_client::ui::EditBox::new(x, y, w, h);
         edit.max_length = field.max_length;
@@ -107,7 +113,9 @@ impl Game<'_> {
         edit.text_color = rgba(r, g, b, a);
         edit.suggestion = field.suggestion.clone();
         edit.message = field.message.clone();
-        edit.draw_with_caret(batch, &self.gui.atlas, None, field.caret_shown);
+        // Vanilla's hovered also requires the point in the active scissor.
+        let hovered = inside_clip && edit.hovered_at(self.cursor);
+        edit.draw_with_caret_hovered(batch, &self.gui.atlas, None, field.caret_shown, hovered);
         let (scroll, edges) = edit.shown_edges(&self.gui.atlas);
         TextFieldLayout::new(scroll, edges)
     }
@@ -143,11 +151,26 @@ impl Game<'_> {
             self.paint_item_decorations(batch, stack, at[0], at[1], text.map(str::to_owned));
         }
     }
-    /// Whether a specific key is currently held down.
-    /// `key` is the vanilla physical key name (`key.keyboard.left.shift`, for example).
+    /// Whether a specific key or mouse button is currently held down.
+    /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
+    /// `key.mouse.left`, `key.mouse.4`, for example).
     /// Unknown names are not down. Modifier combinations use `ClientHost::modifiers`.
-    pub(super) fn is_key_down(&self, key: &str) -> bool {
-        horizon_client::keybinds::key_code(key).is_some_and(|key| self.physical_keys.contains(&key))
+    pub(in crate::game) fn is_key_down(&self, key: &str) -> bool {
+        if let Some(code) = horizon_client::keybinds::key_code(key) {
+            // A cancelled first press leaves `physical_keys` (gameplay must
+            // not hold it) and a loading-overlay preview moves held keys
+            // aside; both are still physically held until released.
+            self.physical_keys.contains(&code)
+                || self.rejected_keys.contains(&code)
+                || self.loading_overlay_preview_input.keys.contains(&code)
+        } else if let Some(button) = horizon_client::keybinds::mouse_button(key) {
+            // Raw (pre-emulation) buttons, as for keys: a cancelled press
+            // leaves `physical_buttons`, and the preview sets buttons aside.
+            self.raw_physical_buttons.contains(&button)
+                || self.loading_overlay_preview_input.buttons.contains(&button)
+        } else {
+            false
+        }
     }
 }
 
@@ -192,7 +215,14 @@ mod tests {
         super::super::native_entity_refs::tests::with_client_game(|game| {
             let label = Text::literal("Done");
             let mut ours = HudBatch::scratch([320, 240]);
-            game.native_widget_button(&mut ours, [10.0, 10.0, 100.0, 20.0], &label, true, true);
+            game.native_widget_button(
+                &mut ours,
+                [10.0, 10.0, 100.0, 20.0],
+                &label,
+                true,
+                true,
+                None,
+            );
             let mut games = HudBatch::scratch([320, 240]);
             horizon_client::ui::button(
                 &mut games,
@@ -217,7 +247,7 @@ mod tests {
                 fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
                     self.2.push(field.clone());
                     self.0
-                        .native_widget_text_field(&mut self.1, field, field.rect)
+                        .native_widget_text_field(&mut self.1, field, field.rect, true)
                 }
             }
             let mut widgets = Widgets::new();
@@ -229,8 +259,12 @@ mod tests {
             widgets.draw(&mut draws, &*game, [0.0, 0.0]).unwrap();
             let view = draws.2[0].clone();
             assert!(!draws.1.vertices.is_empty());
-            let layout =
-                game.native_widget_text_field(&mut HudBatch::scratch([320, 240]), &view, view.rect);
+            let layout = game.native_widget_text_field(
+                &mut HudBatch::scratch([320, 240]),
+                &view,
+                view.rect,
+                true,
+            );
             // The cursor is at the end, so the field scrolled on to show it.
             assert!(layout.scroll > 0);
             let shown = layout.edges.len() - 1;

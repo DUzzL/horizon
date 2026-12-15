@@ -236,6 +236,8 @@ pub struct BlockEntityDraw {
     records: Vec<PreparedRecord>,
     /// What is drawn shows the enchanted armour glint (`native_draw_set_glint`).
     glint: bool,
+    /// What is drawn is full bright with no directional shading (`native_draw_unlit`).
+    unlit: bool,
     /// In an entity layer's draw: the step from its first pose to vanilla's model frame of the
     /// entity (`native_draw_model_frame`). None in every other draw.
     model_frame: Option<Mat4>,
@@ -380,6 +382,7 @@ impl BlockEntityDraw {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            unlit: false,
             model_frame: None,
         }
     }
@@ -417,9 +420,9 @@ impl BlockEntityDraw {
     }
 
     /// Record a prepared copy at the current vertex, unless this draw is CPU-only, spinning or
-    /// glinting (the glint is the CPU vertices' own).
+    /// glinting or unlit (both are the CPU vertices' own).
     fn defer_model(&mut self, slot: u32, generation: u64, tint: u32) -> bool {
-        if !self.prepared || self.spinning() || self.glint {
+        if !self.prepared || self.spinning() || self.glint || self.unlit {
             return false;
         }
         self.records.push(PreparedRecord {
@@ -526,16 +529,15 @@ impl BlockEntityDraw {
     fn scale(&mut self, by: [f32; 3]) {
         self.apply(Mat4::from_scale(Vec3::from_array(by)));
     }
-    /// Keeps what this call drew: the block is drawn the same again, with
-    /// neither `native_block_entity_submit` nor
-    /// `native_block_entity_render_bounding_box` called, until its state,
-    /// its block entity (what the server sent), its light or the resource
-    /// packs change. Call it only when what you drew reads none of
-    /// `partial`, `game_time`, the blocks around it or anything else of
-    /// yours, and moves nothing by itself but through `spin`: an idle machine,
-    /// or a shaft turning at a steady speed, not one whose speed changes from
-    /// frame to frame. Kept geometry stands still: an enchanted item's glint, and an
-    /// item drawn with `native_draw_item` whose model reads the time (a clock,
+    /// Keeps what this call drew: the block is drawn the same again, with neither
+    /// `native_block_entity_submit` nor `native_block_entity_render_bounding_box` called, until its
+    /// dimension, state, block entity (what the server sent), light, font glyph cache, or resource
+    /// packs/renderer atlas change, the world is left, or it goes undrawn for `KEPT_FOR` (100) game
+    /// ticks (or game time jumps backwards) and is swept. Call it only when what you drew reads
+    /// none of `partial`, `game_time`, the blocks around it or anything else of yours, and moves
+    /// nothing by itself but through `spin`: an idle machine, or a shaft turning at a steady speed,
+    /// not one whose speed changes from frame to frame. Kept geometry stands still: an enchanted
+    /// item's glint, and an item drawn with `native_draw_item` whose model reads the time (a clock,
     /// a compass), stop where they were.
     fn keep(&mut self) {
         self.kept = true;
@@ -600,8 +602,27 @@ impl BlockEntityDraw {
             v.glint_uv = v.uv;
         }
     }
+    /// The vertices from `start` on are full bright with no directional shading when unlit is on
+    /// (`native_draw_unlit`), as vanilla's `eyes` render type draws (`EMISSIVE`,
+    /// `NO_CARDINAL_LIGHTING`): full light, and a normal the shader shades by is dropped, so the
+    /// colour is the tint alone. A face's back-culling mark stays: a baked one (a small `w`) as
+    /// it is, and a shaded culled face (`SHADED_CULL_W`: the decorated pot, the bat) becomes the
+    /// baked `CULL_BACK`, which culls without shading.
+    fn unlit_from(&mut self, start: usize) {
+        if !self.unlit {
+            return;
+        }
+        for v in self.vertices.iter_mut().skip(start) {
+            v.light = horizon_client::mobs::render::FULL_BRIGHT;
+            if v.normal[3] == horizon_client::mesher::SHADED_CULL_W {
+                v.normal = horizon_client::mesher::CULL_BACK;
+            } else if v.normal[3].unsigned_abs() >= 64 {
+                v.normal = [0; 4];
+            }
+        }
+    }
     /// A quad of `corners` (blocks, under the pose) with unit UVs, shaded as
-    /// vanilla's block entity models are (`Lighting`'s two lights).
+    /// vanilla's block entity models are (`Lighting`'s two lights), or by none when unlit.
     fn quad(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: Rect, tint: u32) {
         let pose = self.pose();
         let at = corners.map(|c| pose.transform_point3(Vec3::from_array(c)));
@@ -622,7 +643,14 @@ impl BlockEntityDraw {
         // A turning part is lit where it turns to (`place_turning` turns the
         // normal, the shader lights it, as `draw_block`'s faces are lit);
         // a part standing still keeps its light in its colour.
-        let (color, normal) = if self.spinning() {
+        let light = if self.unlit {
+            horizon_client::mobs::render::FULL_BRIGHT
+        } else {
+            self.light
+        };
+        let (color, normal) = if self.unlit {
+            (shaded(tint, 1.0), [0; 4])
+        } else if self.spinning() {
             let n = (normal * 127.0).round();
             (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
         } else {
@@ -637,7 +665,7 @@ impl BlockEntityDraw {
                 ],
                 layer: 0,
                 color,
-                light: self.light,
+                light,
                 normal,
                 glint_uv: [0.0, 0.0],
             });
@@ -746,6 +774,14 @@ impl KeptGeometry {
     fn forget(&mut self, pos: [i32; 3]) {
         self.entries.remove(&pos);
     }
+    /// Whether anything is kept at `pos`, whatever it was drawn with: enough to say the block
+    /// still draws (its kept entry is then matched on its key, as before).
+    fn contains(&self, pos: [i32; 3]) -> bool {
+        self.entries.contains_key(&pos)
+    }
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     /// Forgets everything: the atlas's sprites moved.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
@@ -769,11 +805,28 @@ impl Game<'_> {
         self.texture_ticks as f64 + self.clock.fraction()
     }
     pub(super) fn untemplated_mod_block_entities(&self, camera: DVec3) -> Vec<([i32; 3], u32)> {
+        // No part draws any mod block entity and nothing is kept: nothing to collect, and
+        // the view distances need not be asked for.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return Vec::new();
+        }
+        let kept = self.kept_block_entities.borrow();
         self.world
             .block_entities
             .mods_near(camera.x, camera.z, self.view_distances().furthest)
             .map(|p| ([p.0, p.1, p.2], self.world.block(p.0, p.1, p.2).0))
-            .filter(|&(_, state)| !self.res.facts().get(BlockStateId(state)).block_entity)
+            .filter(|&(pos, state)| {
+                let facts = self.res.facts().get(BlockStateId(state));
+                // A block no part draws for is not collected; kept geometry still is.
+                !facts.block_entity
+                    && (kept.contains(pos)
+                        || mod_api::__private::block_entity_listens(
+                            mod_api::HookId::BlockEntitySubmit,
+                            &facts.name,
+                        ))
+            })
             .collect()
     }
     /// The mod block entities' view distances: the parts are asked once for each mod block
@@ -798,7 +851,8 @@ impl Game<'_> {
     /// `BlockEntityRenderer.getViewDistance` to the camera (`shouldRender`)
     /// and with its bounds (`native_block_entity_render_bounding_box`) in the
     /// frustum. Entity occlusion culling is for ordinary entities; block
-    /// entities use these renderer-provided bounds instead.
+    /// entities use these renderer-provided bounds instead. A block no part draws for
+    /// (and with nothing kept) is skipped before any of that work.
     pub(super) fn mod_block_entity_geometry<'a>(
         &self,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
@@ -806,6 +860,13 @@ impl Game<'_> {
         partial: f32,
         out: &mut Vec<Vertex>,
     ) {
+        // No part draws any mod block entity and nothing is kept: the whole pass (its
+        // distance, cache, bounds and frustum work) has nothing to draw.
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntitySubmit)
+            && self.kept_block_entities.borrow().is_empty()
+        {
+            return;
+        }
         let mut draw = BlockEntityDraw {
             partial,
             game_time: self.world.game_time,
@@ -827,6 +888,7 @@ impl Game<'_> {
             ),
             records: Vec::new(),
             glint: false,
+            unlit: false,
             model_frame: None,
         };
         let now = self.world.game_time;
@@ -834,6 +896,17 @@ impl Game<'_> {
         kept.sweep(now);
         let distances = self.view_distances();
         for &(pos, state) in blocks {
+            // `block_entity_submit` is scoped by block: parts attached by type are expanded
+            // to the type's blocks and there is no wildcard listener, so a block no part
+            // draws for skips the distance, kept-cache, bounds and frustum work below.
+            // Kept geometry still draws, matched on its key below as before.
+            let id = BlockStateId(state);
+            let block = &*self.res.facts().get(id).name;
+            if !mod_api::__private::block_entity_listens(mod_api::HookId::BlockEntitySubmit, block)
+                && !kept.contains(pos)
+            {
+                continue;
+            }
             let corner = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
             // Vec3.closerThan: strictly closer.
             let distance = distances.of(state);
@@ -874,8 +947,6 @@ impl Game<'_> {
                 }
                 continue;
             }
-            let id = BlockStateId(state);
-            let block = &*self.res.facts().get(id).name;
             let mut bounds = DEFAULT_BOUNDS;
             self.api_block_entity_render_bounding_box(pos, block, id, entity, &mut bounds);
             if !in_frustum(self.view_frustum.as_ref(), origin, bounds) {
@@ -893,6 +964,7 @@ impl Game<'_> {
             draw.spins.clear();
             draw.records.clear();
             draw.glint = false;
+            draw.unlit = false;
             self.api_block_entity_submit(pos, block, id, entity, &mut draw);
             self.finish_prepared_draw(&mut draw, corner, camera);
             // The turning parts, from the start of this block's vertices.
@@ -1015,11 +1087,12 @@ impl Game<'_> {
         draw.still();
     }
     /// Keeps what this call drew, with neither `native_block_entity_submit` nor
-    /// `native_block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
-    /// animation clock; other geometry stays as submitted. Do not bake frame-dependent
-    /// values into kept vertices: item glint and time-dependent item models stop
-    /// where they were, and neighboring blocks do not invalidate the cache.
+    /// `native_block_entity_render_bounding_box` called until its dimension, state, block entity,
+    /// light, font glyph cache, or resource packs/renderer atlas change, the world is left, or it
+    /// goes undrawn for `KEPT_FOR` (100) game ticks (or game time jumps backwards) and is swept.
+    /// Parts marked with `spin` keep turning on the animation clock; other geometry stays as
+    /// submitted. Do not bake frame-dependent values into kept vertices: item glint and
+    /// time-dependent item models stop where they were; neighboring blocks do not invalidate it.
     pub(super) fn native_draw_keep(&self, draw: &mut BlockEntityDraw) {
         draw.keep();
     }
@@ -1053,6 +1126,15 @@ impl Game<'_> {
     pub(super) fn native_draw_set_glint(&self, draw: &mut BlockEntityDraw, glint: bool) {
         draw.glint = glint;
     }
+    /// What is drawn next is full bright with no directional shading while `on`, until
+    /// `native_draw_unlit(false)` or the end of the draw: vanilla's `RenderTypes.eyes`
+    /// (`EMISSIVE`, `NO_CARDINAL_LIGHTING`: every face the texture times the tint) and
+    /// NeoForge's unlit render types. Quads, boxes, blocks, models, model parts and items, lit
+    /// at full light (15 block, 15 sky) whatever `native_draw_light` says; text keeps its own
+    /// `glowing`, and terrain models and fluids are unchanged.
+    pub(super) fn native_draw_unlit(&self, draw: &mut BlockEntityDraw, on: bool) {
+        draw.unlit = on;
+    }
     /// In an entity layer's draw, multiplies the current pose by the step to vanilla's model
     /// frame of the entity (`LivingEntityRenderer`'s pose for the model and its layers): true.
     /// False, with the pose unchanged, in a draw that has no such step.
@@ -1085,6 +1167,7 @@ impl Game<'_> {
             tint,
         );
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1207,14 +1290,18 @@ impl Game<'_> {
             }
         }
         draw.glint_from(start);
+        draw.unlit_from(start);
         all
     }
 
     /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
     /// the state with `properties` (`[("axis", "x")]`, the rest default)
     /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
+    /// an entity's place: a block's baked model, with its default tints, plus
+    /// its default special-renderer geometry (chests, shulker boxes, banners,
+    /// heads, bells, conduits, decorated pots, enchanting table books, copper
+    /// golem statues, end portals, and end gateways) with no block entity
+    /// data. A moving part that is no block is a standalone model
     /// (`native_draw_model`). False for an unknown block or property.
     pub(super) fn native_draw_block(
         &self,
@@ -1242,7 +1329,20 @@ impl Game<'_> {
         let pose = draw.pose();
         let start = draw.vertices.len();
         self.block_model_vertices(id, 42, pose, draw.light, true, &mut draw.vertices);
+        if state
+            .name
+            .strip_prefix("minecraft:")
+            .is_some_and(super::text_displays::has_special_model)
+        {
+            self.special_block_model(
+                id,
+                pose,
+                super::minecarts::special_light(draw.light),
+                &mut draw.vertices,
+            );
+        }
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1289,6 +1389,7 @@ impl Game<'_> {
         );
         super::minecarts::scale_tint_alpha(&mut draw.vertices[start..], faces, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         Ok(())
     }
 
@@ -1317,6 +1418,7 @@ impl Game<'_> {
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1372,7 +1474,12 @@ impl Game<'_> {
             return false;
         }
         let pose = draw.pose();
-        self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        if draw.unlit {
+            let full = horizon_client::mobs::render::FULL_BRIGHT;
+            self.submit_item_unlit(&item, pose, full, &mut draw.vertices);
+        } else {
+            self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        }
         true
     }
 
@@ -1454,6 +1561,7 @@ mod tests {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            unlit: false,
             model_frame: None,
         }
     }
@@ -1570,6 +1678,93 @@ mod tests {
             !draw.defer_model(0, 1, u32::MAX),
             "a glinting one is drawn on the CPU"
         );
+    }
+
+    /// `unlit` draws a quad as vanilla's `eyes` render type does: in a dark spot (light 0) and
+    /// facing sideways, it is its tint at full light (15 block, 15 sky) with no normal for the
+    /// shader to shade by, where the same quad lit is shaded below its tint and keeps the dark
+    /// light; turned off again, the next quad is lit as before.
+    #[test]
+    fn an_unlit_quad_is_its_tint_at_full_light_whichever_way_it_faces() {
+        let mut draw = draw();
+        draw.light = 0;
+        // Facing +x: neither of the level's two lights reaches it at full strength.
+        let east = [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let tint = 0x40_80_C0;
+        // The tint as an opaque ABGR vertex colour at brightness 1.
+        let full = 0xFF_C0_80_40;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = true;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = false;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        let (lit, rest) = draw.vertices.split_at(4);
+        let (unlit, after) = rest.split_at(4);
+        for v in lit.iter().chain(after) {
+            assert_ne!(v.color, full, "a lit side face is shaded below its tint");
+            assert_eq!(v.light, 0);
+        }
+        for v in unlit {
+            assert_eq!(v.color, full);
+            assert_eq!(v.light, 0xF0F0, "15 block light, 15 sky light");
+            assert_eq!(v.normal, [0; 4], "nothing for the shader to shade by");
+        }
+    }
+
+    /// What `block`, `model` and special-renderer geometry draw carries a normal the shader
+    /// shades by (`w = 127`) over an unshaded colour; drawn unlit, that normal is dropped and
+    /// the light is full, while a face's back-culling mark (`w = 1`) stays and what was drawn
+    /// before is untouched. An unlit model is drawn on the CPU, as the prepared copies are lit.
+    #[test]
+    fn unlit_drops_shader_shading_from_models_and_keeps_them_on_the_cpu() {
+        let mut draw = draw();
+        let vertex = |normal: [i8; 4]| Vertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            layer: 0,
+            color: u32::MAX,
+            light: 0x0030_0050,
+            normal,
+            glint_uv: [0.0, 0.0],
+        };
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.unlit = true;
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.vertices.push(vertex([127, 0, 0, -127]));
+        draw.vertices.push(vertex([0, 0, 0, 1]));
+        draw.vertices.push(vertex([127, 0, 0, -126]));
+        draw.unlit_from(1);
+        let before = draw.vertices[0];
+        assert!(
+            before.normal == [0, 127, 0, 127] && before.light == 0x0030_0050,
+            "drawn before"
+        );
+        let unlit = |v: &Vertex, normal: [i8; 4]| {
+            v.normal == normal && v.light == 0xF0F0 && v.color == u32::MAX
+        };
+        assert!(unlit(&draw.vertices[1], [0; 4]));
+        assert!(unlit(&draw.vertices[2], [0; 4]));
+        assert!(
+            unlit(&draw.vertices[3], [0, 0, 0, 1]),
+            "the cull mark stays"
+        );
+        assert!(
+            unlit(&draw.vertices[4], [0, 0, 0, 1]),
+            "a shaded culled face keeps its culling, unshaded"
+        );
+
+        draw.prepared = true;
+        assert!(
+            !draw.defer_model(0, 1, u32::MAX),
+            "an unlit model is drawn on the CPU"
+        );
+        draw.unlit = false;
+        assert!(draw.defer_model(0, 1, u32::MAX), "a lit one is prepared");
     }
 
     #[test]
@@ -3178,5 +3373,324 @@ mod tests {
         kept.sweep(200);
         assert!(!kept.entries.contains_key(&gone));
         assert!(kept.get(seen, KEY, m, 200).is_some());
+    }
+
+    #[test]
+    fn special_light_inverts_vertex_light_for_every_packed_byte() {
+        for packed in 0..=u8::MAX {
+            let light = horizon_client::block_entity_render::vertex_light(packed);
+            assert_eq!(super::super::minecarts::special_light(light), packed);
+        }
+    }
+
+    #[test]
+    fn has_special_model_covers_special_blocks_and_excludes_plain_blocks() {
+        use super::super::text_displays::has_special_model;
+        for special in [
+            "chest",
+            "trapped_chest",
+            "ender_chest",
+            "copper_chest",
+            "oxidized_copper_chest",
+            "shulker_box",
+            "red_shulker_box",
+            "white_banner",
+            "white_wall_banner",
+            "skeleton_skull",
+            "zombie_head",
+            "bell",
+            "conduit",
+            "decorated_pot",
+            "enchanting_table",
+            "copper_golem_statue",
+            "end_portal",
+            "end_gateway",
+        ] {
+            assert!(has_special_model(special), "{special} should be special");
+        }
+        for plain in ["stone", "oak_planks", "piston_head", "air", "furnace"] {
+            assert!(!has_special_model(plain), "{plain} should not be special");
+        }
+    }
+
+    /// `item` drawn unlit is the item's own colours at full light: no face shaded by the level's
+    /// lights (a lit block item's side faces are), whatever light the draw has.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unlit_item_is_unshaded_at_full_light() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.gui.atlas = horizon_client::hud::HudAtlas::build(
+                &horizon_assets::resource_source::ResourceSource::directory(
+                    game.options.resources.to_path_buf(),
+                ),
+            )
+            .unwrap();
+            let stack = ItemStack::new("minecraft:white_concrete", 1);
+            let drawn = |unlit: bool| {
+                let mut surface = draw();
+                surface.light = 0;
+                game.native_draw_unlit(&mut surface, unlit);
+                assert!(game.native_draw_item(
+                    &mut surface,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    0
+                ));
+                surface.vertices
+            };
+            let lit = drawn(false);
+            assert!(!lit.is_empty());
+            assert!(lit.iter().all(|v| v.light == 0));
+            assert!(
+                lit.iter().any(|v| v.color != u32::MAX),
+                "a lit cube's side faces are shaded"
+            );
+            let unlit = drawn(true);
+            assert_eq!(unlit.len(), lit.len());
+            for v in &unlit {
+                assert_eq!(v.color, u32::MAX, "white, opaque, unshaded");
+                assert_eq!(v.light, 0xF0F0);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn draw_block_draws_special_renderer_blocks_with_default_data() {
+        use super::super::host::draw::GameBlockEntityDrawContext;
+        use mod_api::BlockEntityDrawContext;
+
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.gui.atlas = horizon_client::hud::HudAtlas::build(
+                &horizon_assets::resource_source::ResourceSource::directory(
+                    game.options.resources.to_path_buf(),
+                ),
+            )
+            .unwrap();
+            let key = |name: &str| {
+                use crate::game::api_values::TryIntoApi;
+                let id = game.pack.assets.registry.default_state(name).unwrap();
+                id.try_into_api().unwrap().block()
+            };
+            let plain_count = |name: &str, props: &[(&str, &str)]| {
+                let registry = &game.pack.assets.registry;
+                let mut state = registry
+                    .default_state(name)
+                    .and_then(|id| registry.state(id))
+                    .cloned()
+                    .unwrap();
+                for (k, v) in props {
+                    *state.properties.get_mut(*k).unwrap() = (*v).to_owned();
+                }
+                let id = registry.id(&state).unwrap();
+                let mut out = Vec::new();
+                game.block_model_vertices(id, 42, Mat4::IDENTITY, 0xF0F0, true, &mut out);
+                out.len()
+            };
+
+            // Chest (single and double half), banner, and head draw special-renderer geometry
+            // with no block entity in the world.
+            for (name, props) in [
+                ("minecraft:chest", &[][..]),
+                ("minecraft:chest", &[("type", "left")][..]),
+                ("minecraft:white_banner", &[][..]),
+                ("minecraft:zombie_head", &[][..]),
+            ] {
+                let mut surface = draw();
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut surface,
+                };
+                assert!(ctx.block(key(name), props), "{name} {props:?}");
+                assert!(
+                    surface.vertices.len() > plain_count(name, props),
+                    "{name} {props:?} should append special-renderer vertices"
+                );
+            }
+
+            // Enchanting table draws BOTH its plain blockstate faces and its special-renderer book.
+            let table_plain = plain_count("minecraft:enchanting_table", &[]);
+            assert!(table_plain > 0);
+            let mut table_surface = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut table_surface,
+                };
+                assert!(ctx.block(key("minecraft:enchanting_table"), &[]));
+            }
+            assert!(
+                table_surface.vertices.len() > table_plain,
+                "enchanting table should emit plain faces plus special book geometry"
+            );
+
+            // Plain block emits only its baked faces.
+            let stone_plain = plain_count("minecraft:stone", &[]);
+            let mut stone_surface = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut stone_surface,
+                };
+                assert!(ctx.block(key("minecraft:stone"), &[]));
+            }
+            assert_eq!(stone_surface.vertices.len(), stone_plain);
+
+            // Glint applies to the special-renderer geometry as well.
+            let mut glinted = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut glinted,
+                };
+                ctx.set_glint(true);
+                assert!(ctx.block(key("minecraft:chest"), &[]));
+            }
+            assert!(!glinted.vertices.is_empty());
+            assert!(
+                glinted
+                    .vertices
+                    .iter()
+                    .all(|v| v.layer & 0xFFFF == horizon_client::mobs::render::ARMOR_GLINT),
+                "glint must cover special-renderer vertices"
+            );
+
+            // Unknown property keeps the false contract and emits nothing.
+            let mut bad = draw();
+            {
+                let mut ctx = GameBlockEntityDrawContext {
+                    game,
+                    surface: &mut bad,
+                };
+                assert!(!ctx.block(key("minecraft:chest"), &[("not_a_prop", "true")]));
+            }
+            assert!(bad.vertices.is_empty());
+        });
+    }
+
+    /// A mod block entity whose block no part draws for is skipped before its bounds and
+    /// submit calls (and not collected at all), while the block a part draws for collects
+    /// and draws as before, kept geometry included.
+    #[test]
+    #[ignore = "daily"]
+    fn unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_client::chunk::Chunk;
+        use mod_api::{
+            BlockEntityPart, BlockEntityRenderBoundingBoxEvent, BlockEntitySubmitEvent, BlockPart,
+            BlocksEvent, ClientHost, Hooks, Registrar, RegistrationContext,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const BLOCK: &str = "draw_skip_machine:casing";
+        const KIND: &str = "draw_skip_machine:rotor";
+        static SUBMITS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+        static BOUNDS: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+
+        struct Rotor;
+        #[mod_api::horizon_part]
+        impl BlockPart for Rotor {}
+        #[mod_api::horizon_part]
+        impl BlockEntityPart for Rotor {
+            fn block_entity_submit(&self, _: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+                SUBMITS.lock().unwrap().push(event.pos);
+                let draw = &mut *event.draw;
+                assert!(draw.quad(
+                    "block/stone",
+                    [
+                        [0.0, 0.75, 0.0],
+                        [0.0, 0.25, 0.0],
+                        [0.125, 0.25, 0.0],
+                        [0.125, 0.75, 0.0],
+                    ],
+                    [0.0, 0.0, 16.0, 16.0],
+                    0xFF_0000,
+                ));
+                draw.keep();
+            }
+            fn block_entity_render_bounding_box(
+                &self,
+                _: &dyn ClientHost,
+                event: &mut BlockEntityRenderBoundingBoxEvent<'_>,
+            ) {
+                BOUNDS.lock().unwrap().push(event.pos);
+            }
+        }
+        struct Machine;
+        #[mod_api::__subscriptions]
+        impl Hooks for Machine {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let kind = r.block_entity_type("rotor").blocks(&[BLOCK]).build();
+                r.block_entity_part(&kind, Rotor).unwrap();
+            }
+            fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+                event
+                    .blocks
+                    .push(mod_api::Block::new(BLOCK, "minecraft:stone"));
+            }
+        }
+
+        if super::super::native_entity_refs::tests::run_fresh_cases(
+            "game::native_block_entity_draw::tests::unhandled_mod_block_entities_are_skipped_and_handled_ones_still_draw",
+            "HORIZON_BE_DRAW_SKIP_CHILD",
+            &["game"],
+        ) {
+            return;
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("draw_skip_machine", Box::new(Machine))].into();
+        mod_platform::__private::install(mods.clone());
+        crate::game::api_values::install_parts(&mods).unwrap();
+        let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let root = crate::game::mods::content_root(&base, &Default::default())
+            .unwrap()
+            .prepared()
+            .to_path_buf();
+        super::super::native_entity_refs::tests::with_game_role(
+            root,
+            ExecutionRole::Client,
+            |game| {
+                let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                game.world.set(0, 64, 0, state).unwrap();
+                game.world.set(2, 64, 0, stone).unwrap();
+                for pos in [[0, 64, 0], [2, 64, 0]] {
+                    game.world.block_entities.insert(
+                        (pos[0], pos[1], pos[2]),
+                        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                            KIND.into(),
+                            Default::default(),
+                        ))),
+                    );
+                }
+                let camera = DVec3::new(0.5, 64.5, 0.5);
+                // Both blocks' templates have no block entity, so both would be collected
+                // for drawing; only the handled one's block has a draw part.
+                assert_eq!(
+                    game.untemplated_mod_block_entities(camera),
+                    vec![([0, 64, 0], state.0)]
+                );
+                let blocks = [([0, 64, 0], state.0), ([2, 64, 0], stone.0)];
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4, "the handled block's quad");
+                assert_eq!(*SUBMITS.lock().unwrap(), [[0, 64, 0]]);
+                assert_eq!(*BOUNDS.lock().unwrap(), [[0, 64, 0]]);
+                // Kept: the next pass draws the kept quad with no new submit or bounds call.
+                let mut out = Vec::new();
+                game.mod_block_entity_geometry(blocks.iter(), camera, 0.0, &mut out);
+                assert_eq!(out.len(), 4);
+                assert_eq!(SUBMITS.lock().unwrap().len(), 1);
+                assert_eq!(BOUNDS.lock().unwrap().len(), 1);
+            },
+        );
     }
 }

@@ -159,6 +159,31 @@ pub(super) struct FnState {
     pack_changes_waiting: Vec<(String, Context)>,
 }
 impl FnState {
+    /// A region's game takes what the server's game loaded from the world's packs: the functions, their tags, the
+    /// predicates and item modifiers they name. A region never loads packs itself (a reload is the server
+    /// thread's); it is copied when the server's differs in size (a reload), not at every lend.
+    pub(super) fn share_from(&mut self, from: &FnState) {
+        let (a, b) = (&self.store, &from.store);
+        if self.loaded
+            && a.functions.len() == b.functions.len()
+            && a.function_tags.len() == b.function_tags.len()
+            && a.predicates.len() == b.predicates.len()
+            && a.item_modifiers.len() == b.item_modifiers.len()
+        {
+            return;
+        }
+        self.store.functions.clone_from(&from.store.functions);
+        self.store
+            .function_tags
+            .clone_from(&from.store.function_tags);
+        self.store.predicates.clone_from(&from.store.predicates);
+        self.store
+            .item_modifiers
+            .clone_from(&from.store.item_modifiers);
+        self.ticking = None;
+        self.permission = from.permission;
+        self.loaded = true;
+    }
     /// Installs a reloaded store; what was resolved from the old one is dropped.
     fn replace_store(&mut self, store: DataStore) {
         self.store = store;
@@ -576,6 +601,10 @@ impl Game<'_> {
         // `ServerFunctionLibrary` compiles its functions: an item or block
         // argument's `#tag` resolves against them.
         self.sync_pack_tag_ids();
+        // `RegistryDataLoader` loaded the world's damage types before the
+        // functions compile; on a world's first open they joined the catalog
+        // only after the commands' registries were built.
+        self.sync_damage_type_registry();
         // The same candidate the prepare step checked: on a world's first open its item tags
         // are not in the live tables yet.
         let mut registries = match self.candidate_slot_source_registries(&store) {
@@ -792,7 +821,7 @@ impl Game<'_> {
         self.world_root.join("data/minecraft/scheduled_events.dat")
     }
     fn load_schedule(&mut self) {
-        let Some(root) = save::read_dat(&self.schedule_path()) else {
+        let Some(root) = save::read_saved_dat(&self.schedule_path()) else {
             return;
         };
         let Some(Tag::List(events)) = root.get("data").and_then(|d| d.get("events")) else {
@@ -978,6 +1007,11 @@ impl Game<'_> {
         }
         self.exec.functions.push(f.id.clone());
         let outer = self.exec.returned.take();
+        // A pick made for the command that called the function is not the pick of its lines' selectors.
+        let pins = std::mem::take(&mut self.exec.pins);
+        // Its lines' own `store`s are called as they run, wherever its caller's results go.
+        let held = self.exec.held_stores.take();
+        let elsewhere = std::mem::take(&mut self.exec.stores_elsewhere);
         let level = std::mem::replace(&mut self.ui.registries.permission, self.fns.command_level());
         let inner = Source {
             silent: true,
@@ -1001,6 +1035,9 @@ impl Game<'_> {
         }
         self.ui.registries.permission = level;
         let returned = std::mem::replace(&mut self.exec.returned, outer);
+        self.exec.pins = pins;
+        self.exec.held_stores = held;
+        self.exec.stores_elsewhere = elsewhere;
         self.exec.functions.pop();
         Ok(match returned {
             None => Outcome::NoReturn,

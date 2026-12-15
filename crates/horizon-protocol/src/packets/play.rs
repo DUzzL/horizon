@@ -3,8 +3,8 @@ use crate::{
     Error, Result,
     buf::{
         Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        VarVec3i, Vec3d, Writer,
+        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid, VarInt,
+        VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -96,7 +96,7 @@ packet!(
     SelectAdvancementsTab { tab: Option<String> => Opt<Ident> }
 );
 packet!(BlockDestruction { id: i32 => VarInt, pos: [i32; 3] => Pos, progress: u8 => UByte });
-packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => Nbt });
+packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => TrustedNbt });
 packet!(BlockUpdate { pos: [i32; 3] => Pos, state: i32 => VarInt });
 // ClientboundAddTransientBlockPacket: a block the client shows for a moment
 // while its section mesh catches up (a falling block that landed).
@@ -154,7 +154,7 @@ pub enum DialogHolder {
 impl Codec<DialogHolder> for DialogHolder {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            0 => Self::Direct(r.nbt()?),
+            0 => Self::Direct(r.nbt_trusted()?),
             id => Self::Registry(id.wrapping_sub(1)),
         })
     }
@@ -184,7 +184,7 @@ impl Codec<ChatTypeDecoration> for ChatTypeDecoration {
         Ok(Self {
             translation_key: Str::read(r)?,
             parameters: List::<VarInt>::read(r)?,
-            style: Nbt::read(r)?,
+            style: r.nbt_trusted()?,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
@@ -288,9 +288,9 @@ impl Codec<ChatTypeHolder> for ChatTypeHolder {
 
 packet!(
     /// ChatType.Bound.
-    ChatTypeBound { chat_type: ChatTypeHolder => ChatTypeHolder, name: Tag => Nbt, target: Option<Tag> => Opt<Nbt> }
+    ChatTypeBound { chat_type: ChatTypeHolder => ChatTypeHolder, name: Tag => TrustedNbt, target: Option<Tag> => Opt<TrustedNbt> }
 );
-packet!(DisguisedChat { message: Tag => Nbt, chat_type: ChatTypeBound => ChatTypeBound });
+packet!(DisguisedChat { message: Tag => TrustedNbt, chat_type: ChatTypeBound => ChatTypeBound });
 packet!(EntityEvent { id: i32 => Int, event: i8 => Byte });
 /// PositionPath: Linear(end position) or Stepped(list of (position, tick offset)).
 #[derive(Clone, Debug, PartialEq)]
@@ -527,7 +527,7 @@ macro_rules! move_entity {
 move_entity!(MoveEntityPos, pos: true, rot: false);
 move_entity!(MoveEntityPosRot, pos: true, rot: true);
 move_entity!(MoveEntityRot, pos: false, rot: true);
-packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => Nbt });
+packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => TrustedNbt });
 // ClientboundMountScreenOpenPacket: a horse's or llama's inventory, with its
 // chest's columns (`getInventoryColumns`).
 packet!(MountScreenOpen { container: i32 => VarInt, columns: i32 => VarInt, entity: i32 => Int });
@@ -614,7 +614,7 @@ packet!(PlayerChat {
     timestamp: i64 => Long,
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
-    unsigned_content: Option<Tag> => Opt<Nbt>,
+    unsigned_content: Option<Tag> => Opt<TrustedNbt>,
     filter: (i32, Vec<i64>) => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
@@ -623,7 +623,7 @@ packet!(
     /// named by its packed signature.
     DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
 );
-packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
+packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => TrustedNbt });
 packet!(
     /// ClientboundPlayerCombatEndPacket: how long the fight it ends lasted,
     /// in ticks (`CombatTracker.getCombatDuration`), one VarInt.
@@ -668,7 +668,7 @@ packet!(
     /// Each change is `state << 12 | x << 8 | z << 4 | y` within the section.
     SectionBlocksUpdate { section: [i32; 3] => SectionPos, changes: Vec<i64> => List<VarLong> }
 );
-packet!(Text { text: Tag => Nbt });
+packet!(Text { text: Tag => TrustedNbt });
 packet!(SetChunkCacheCenter { x: i32 => VarInt, z: i32 => VarInt });
 packet!(
     /// ClientboundTickingStatePacket: the tick rate and whether the level is frozen.
@@ -790,7 +790,7 @@ packet!(Sound {
     pitch: f32 => Float,
     seed: i64 => Long,
 });
-packet!(SystemChat { content: Tag => Nbt, overlay: bool => Bool });
+packet!(SystemChat { content: Tag => TrustedNbt, overlay: bool => Bool });
 packet!(
     /// ClientboundTagQueryPacket: the answer to a debug NBT query (F3+I), with
     /// the transaction it answers; `Tag::End` when there was no block entity.
@@ -821,7 +821,7 @@ packet!(
         warning_time: i32 => VarInt,
     }
 );
-packet!(TabList { header: Tag => Nbt, footer: Tag => Nbt });
+packet!(TabList { header: Tag => TrustedNbt, footer: Tag => TrustedNbt });
 packet!(
     /// ClientboundSetBorderCenterPacket.
     SetBorderCenter { x: f64 => Double, z: f64 => Double }
@@ -953,7 +953,7 @@ impl Codec<Explode> for Explode {
         w.bool(v.play_sound);
     }
 }
-packet!(ServerData { motd: Tag => Nbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
+packet!(ServerData { motd: Tag => TrustedNbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
 packet!(
     /// ClientboundUpdateMobEffectPacket; flags: 1 ambient, 2 visible, 4 icon, 8 blend.
     UpdateMobEffect { id: i32 => VarInt, effect: i32 => VarInt, amplifier: i32 => VarInt, duration: i32 => VarInt, flags: i8 => Byte }
@@ -1034,9 +1034,41 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        r.collect(r.remaining(), |r| {
+        let raw: Vec<(i32, i32, i32)> = r.collect(r.remaining(), |r| {
             Ok((r.varint()?, r.varint()?, r.varint()?))
-        })
+        })?;
+        // While an older server's packet is decoded, its stat type and
+        // value ids are its own numbering: renumber them to the pinned
+        // version's, as the 26.2 down-conversion in `layout_26_2` does in
+        // the other direction. A stat with no pinned counterpart is
+        // dropped, as there. The value's registry follows the stat type:
+        // mined blocks are blocks, kills are entity types, custom stats
+        // are custom stats, and the rest are items.
+        if !matches!(
+            crate::adapter::ids::active(),
+            Some((_, crate::adapter::ids::Way::Up))
+        ) {
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (kind, value, count) in raw {
+            let kind = crate::adapter::ids::stat_type(kind);
+            if kind < 0 {
+                continue;
+            }
+            let value = match kind {
+                crate::adapter::ids::STAT_MINED => crate::adapter::ids::block(value),
+                crate::adapter::ids::STAT_KILLED | crate::adapter::ids::STAT_KILLED_BY => {
+                    crate::adapter::ids::entity_type(value)
+                }
+                crate::adapter::ids::STAT_CUSTOM => crate::adapter::ids::custom_stat(value),
+                _ => crate::adapter::ids::item(value),
+            };
+            if value >= 0 {
+                out.push((kind, value, count));
+            }
+        }
+        Ok(out)
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);

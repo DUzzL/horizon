@@ -82,11 +82,11 @@ impl Game<'_> {
         }
         let (path, outcome) = shader_packs::pick_key(picked, || {
             let path = self.native_shaders.resolve_path(
-                &Self::shader_packs_dir(),
+                Self::shader_packs_dir,
                 picked,
                 shader_packs::dev_pack().is_some(),
             );
-            let available = path.exists()
+            let available = self.native_shaders.resolved_exists()
                 && path.file_name().is_none_or(|f| {
                     !shader_packs::active_pack(&f.to_string_lossy(), &self.settings.mods).is_empty()
                 });
@@ -169,8 +169,14 @@ impl Game<'_> {
         self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
         let old_radius = self.streaming.radius;
         // The streaming sweep and LOD plan resize their views around resident terrain.
-        self.streaming.radius =
-            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance));
+        // An empty dedicated-server level keeps no circle around `(0, 0)` (vanilla has
+        // no spawn ticket): opening a parked portal dimension must not start generating
+        // `render_distance` around `(0, 0)`.
+        self.streaming.radius = if self.is_dedicated_server() {
+            self.dedicated_streaming_radius()
+        } else {
+            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance))
+        };
         // Measured on the effective radius, not on the setting: a server's view distance can cap
         // it, and then lowering the setting changes nothing that is resident (#19332).
         let render_distance_changed = old_radius != self.streaming.radius;
@@ -297,6 +303,7 @@ impl Game<'_> {
         self.kept_block_entities.get_mut().clear();
         // Mods' dynamic textures keep their names: only their pixels go up again.
         self.dynamic_textures.forget_uploads();
+        horizon_client::title_edition::reset_live_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
 

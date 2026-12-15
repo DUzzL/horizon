@@ -140,7 +140,7 @@ fn hurt_by(w: &MobWorld, who: Who) -> (Option<Who>, i64) {
             .player
             .as_ref()
             .and_then(|p| p.hurt_by)
-            .map_or((None, 0), |(by, at)| (Some(by), at)),
+            .map_or((None, 0), |(by, at)| (Some(by.who()), at)),
         Who::Mob(id) => w
             .seen(id)
             .and_then(|s| s.hurt_by)
@@ -1525,12 +1525,16 @@ impl EatBerries {
             if let Some(state) = with_prop(cx.w, p, "age", "1") {
                 cx.events.push(MobEvent::SetBlock { pos: p, state });
             }
-            cx.events.push(MobEvent::Sound(
-                "block.sweet_berry_bush.pick_berries",
-                at,
-                1.0,
-                1.0,
-            ));
+            // `Fox.this.playSound(SWEET_BERRY_BUSH_PICK_BERRIES, 1, 1)`: a
+            // silent fox picks quietly.
+            if !m.silent {
+                cx.events.push(MobEvent::Sound(
+                    "block.sweet_berry_bush.pick_berries",
+                    at,
+                    1.0,
+                    1.0,
+                ));
+            }
         } else {
             // CaveVines.use: one glow berry, the vine goes back to bare.
             cx.events.push(MobEvent::DropItem {
@@ -1590,7 +1594,7 @@ impl Goal for EatBerries {
             } else {
                 self.waited += 1;
             }
-        } else if m.random.next_float() < 0.05 {
+        } else if m.random.next_float() < 0.05 && !m.silent {
             let at = [m.position.x, m.position.y, m.position.z];
             cx.events
                 .push(MobEvent::Sound("entity.fox.sniff", at, 1.0, 1.0));
@@ -2497,7 +2501,7 @@ mod defend_tests {
                 let mut player = test_player(Vec3::new(0.5, 64.0, 1.5));
                 player.uuid = TRUSTED;
                 // `getLastHurtByMob` of the trusted player, and when.
-                player.hurt_by = Some((Who::Mob(ZOMBIE), world.game_time));
+                player.hurt_by = Some((crate::mobs::HurtWho::Mob(ZOMBIE), world.game_time));
                 world.player = Some(player);
                 let kind = Arc::new(types.types["minecraft:fox"].clone());
                 let mut fox = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);

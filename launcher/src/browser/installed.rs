@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 mod transaction;
-pub(super) use transaction::{checked, move_new, staging};
+pub(super) use transaction::{checked, move_new, staging, write_atomic};
 
 pub(crate) const MANIFEST: &str = "mod-browser.json";
 /// The folders the browser installs into: an entry's `file` is always inside one of them.
@@ -163,12 +163,8 @@ impl Installed {
         Self::load(home)?;
         let path = home.join(MANIFEST);
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let part = tempfile::NamedTempFile::new_in(home)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        fs::write(part.path(), bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        part.persist(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(())
+        write_atomic(home, &format!(".{MANIFEST}."), ".part", &path, &bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn find(&self, source: SourceId, project: &str) -> Option<&Entry> {
@@ -471,7 +467,10 @@ pub(super) fn put(
     for step in steps {
         let p = &step.project;
         let old = installed.find(p.source, &p.id).cloned();
-        if old.as_ref().is_some_and(|o| o.version == step.version.id) {
+        if old
+            .as_ref()
+            .is_some_and(|o| o.version == step.version.id && still_there(home, o))
+        {
             done.push(old.expect("checked"));
             continue;
         }
@@ -579,6 +578,13 @@ pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     Ok(entry)
 }
 
+/// Whether `entry`'s file is still where the list says: an entry whose file
+/// was deleted (or trashed) must be installed again, not reported as done. A
+/// turned-off Java mod keeps its file under `.disabled`.
+fn still_there(home: &Path, entry: &Entry) -> bool {
+    !super::java_instance::is_on(home, entry) || !file_missing(home, entry)
+}
+
 /// Whether `entry`'s file is not found. Any other error reading it is not this.
 pub fn file_missing(home: &Path, entry: &Entry) -> bool {
     entry.path(home).is_some_and(|path| {
@@ -653,14 +659,21 @@ pub fn install_datapack(
     if project.kind != Kind::DataPack && !project.loaders.iter().any(|l| l == "datapack") {
         return Err(format!("{} isn't a data pack.", project.title));
     }
-    let folder = std::env::temp_dir().join(format!(
-        "horizon-launcher-datapack-{}-{}",
-        std::process::id(),
-        project.id
-    ));
+    // A new private folder of its own, removed when dropped: a fixed name in the shared temp
+    // folder could be made beforehand by another user of the computer, who could then swap the
+    // checked file before it is copied into the world.
+    let mut staging = tempfile::Builder::new();
+    staging.prefix("horizon-launcher-datapack-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staged = staging.tempdir().map_err(|e| e.to_string())?;
+    let folder = staged.path();
     // The registry's are checked against its index (signature, `pack.mcmeta` and `data/`).
     let fetched = match project.source {
-        SourceId::Horizon => super::horizon::fetch_datapack(project, &folder, progress),
+        SourceId::Horizon => super::horizon::fetch_datapack(project, folder, progress),
         _ => {
             let versions = source.versions(project)?;
             let version = pick(Kind::DataPack, &versions, everything).ok_or_else(|| {
@@ -675,13 +688,22 @@ pub fn install_datapack(
                     }
                 )
             })?;
-            let file = version.file().expect("pick keeps versions with a file");
+            // A combined version may list the mod jar first (primary) with
+            // the data-pack zip beside it: only the zip installs as a data
+            // pack. A version with no zip keeps the old pick (and its error).
+            let file = version
+                .files
+                .iter()
+                .find(|f| f.primary && f.name.ends_with(".zip"))
+                .or_else(|| version.files.iter().find(|f| f.name.ends_with(".zip")))
+                .or_else(|| version.file())
+                .expect("pick keeps versions with a file");
             source
-                .fetch(file, &folder, progress)
+                .fetch(file, folder, progress)
                 .map(|zip| (zip, version.number.clone()))
         }
     };
-    let result = fetched.and_then(|(zip, number)| {
+    fetched.and_then(|(zip, number)| {
         let coverage = crate::datapacks::coverage(&zip)?;
         if coverage.read.is_empty() {
             return Err(crate::i18n::trf(
@@ -695,9 +717,7 @@ pub fn install_datapack(
             number,
             coverage,
         })
-    });
-    let _ = fs::remove_dir_all(&folder);
-    result
+    })
 }
 
 #[cfg(test)]

@@ -13,7 +13,6 @@ use horizon_core::{
     random::RandomSource,
     ticks::{ScheduledTick, TickTypeId},
 };
-use std::rc::Rc;
 use std::sync::Arc;
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
@@ -272,8 +271,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     /// `ServerLevel.tickBlock` once the block at `pos` is the tick's: the
-    /// level may handle the tick first, else `BlockState.tick`.
-    fn tick_due_block(&mut self, state: BlockStateId, pos: BlockPos) {
+    /// level may handle the tick first, else `BlockState.tick`. Returns `true`
+    /// when the tick was suppressed by an off mod and should be deferred.
+    fn tick_due_block(&mut self, state: BlockStateId, pos: BlockPos) -> bool {
         // The hooks read the mod's switch themselves: asked before them as well as after, a
         // switch in between can't hand the block to its template with no hook answering.
         let before = self.level.template_suppressed(state);
@@ -282,12 +282,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             .before_tick_block(self.ticks, pos, &mut current, &mut handled);
         // A block the level changed ticks as it is now, if it is still the
         // tick's block.
-        if !handled
-            && (current == state || self.block_of(current) == self.block_of(state))
-            && !self.suppressed_after_hooks(before, state, current)
-        {
+        if !handled && (current == state || self.block_of(current) == self.block_of(state)) {
+            if self.suppressed_after_hooks(before, state, current) {
+                return true;
+            }
             self.tick_block(current, pos);
         }
+        false
     }
 
     /// Whether `current`, the block a dispatch that began on `state` reaches its template with,
@@ -313,10 +314,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if u32::from(block.0) == tick.kind.0 {
             let cause = || self.tick_cause(state);
             let cause = super::change_cause::active().then(cause);
-            super::change_cause::scope(
+            let deferred = super::change_cause::scope(
                 || cause.unwrap_or(super::change_cause::ChangeCause::Natural),
                 || self.tick_due_block(state, tick.pos),
             );
+            if deferred {
+                self.ticks.blocks.defer(tick);
+            }
         }
     }
 
@@ -342,10 +346,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         horizon_threads::work::set_chunk(tick.pos.x >> 4, tick.pos.z >> 4);
         horizon_threads::work::set_block(self.b.block(state).0);
         if TickTypeId(self.b.fluid(state).kind().tick_id()) == tick.kind {
-            super::change_cause::scope(
+            let deferred = super::change_cause::scope(
                 || super::change_cause::ChangeCause::Fluid,
                 || self.fluid_tick(tick.pos),
             );
+            if deferred {
+                self.ticks.fluids.defer(tick);
+            }
         }
     }
 
@@ -637,8 +644,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     fn leaves_update_distance(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
         let mut distance = 7;
-        for direction in Direction::ALL {
-            distance = distance.min(self.leaf_distance_at(self.rel_state(pos, direction)) + 1);
+        for neighbour in self.level.cardinal_blocks(pos) {
+            distance = distance.min(self.leaf_distance_at(neighbour) + 1);
             if distance == 1 {
                 break;
             }
@@ -2158,7 +2165,7 @@ impl Behaviours {
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
-        sim.tick_due_block(state, pos);
+        let _ = sim.tick_due_block(state, pos);
     }
     /// Run one scheduled block tick at `pos` immediately (no queue check).
     pub fn scheduled_block_tick<L: LevelAccess + ?Sized>(
@@ -2178,17 +2185,19 @@ impl Behaviours {
         ticks: &mut Ticks,
         pos: BlockPos,
     ) {
-        self.sim(level, ticks).fluid_tick(pos);
+        let _ = self.sim(level, ticks).fluid_tick(pos);
     }
 }
 
 /// How [`Behaviours::tick_chunk_random_masked`] should update the current
 /// section mask. `Keep` reuses the mask already held by the tick loop, so a
-/// callback can answer repeated asks without cloning its `Rc`.
+/// callback can answer repeated asks without copying it again. The mask goes by
+/// value: a reference count on a mask out of cache (atomic, to move with its
+/// level to another thread) stalled the loop that draws from it.
 #[derive(Debug)]
 pub enum RandomTickMaskUpdate {
     Keep,
-    Replace(Option<Rc<RandomTickMask>>),
+    Replace(Option<RandomTickMask>),
 }
 
 /// Which of a section's 4,096 blocks a random tick can do anything for

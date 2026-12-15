@@ -64,13 +64,22 @@ pub fn startup_root(
     let mut enabled = packs::enabled(&all, selected);
     enabled.extend_from_slice(server);
     let base = super::mods::content_root(vanilla, mod_sources)?;
-    let source = packs::resources(base.source().clone(), &enabled)?;
+    compose_root(base, &enabled)
+}
+
+fn compose_root(
+    base: horizon_assets::resource_source::ResourceRoot,
+    enabled: &[Pack],
+) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
+    let overrides_leaves = packs::packs_override_leaves(enabled);
+    let source = packs::resources(base.source().clone(), enabled)?;
     Ok(horizon_assets::resource_source::ResourceRoot::new(
         base.prepared().to_path_buf(),
         cache_dir(),
         source,
     )
-    .with_data(base.data().clone(), base.data_changes().clone()))
+    .with_data(base.data().clone(), base.data_changes().clone())
+    .with_packs_override_leaves(overrides_leaves))
 }
 fn info(p: &Pack) -> PackInfo {
     if let Some(info) = &p.selection {
@@ -194,6 +203,9 @@ pub(super) fn save_pack_options(
 }
 impl Game<'_> {
     pub(super) fn drop_pack_file(&mut self, path: &Path) {
+        // `MouseHandler.onDrop` logs the input with the framerate tracker, so
+        // a drop resets the inactivity limit like any other input.
+        self.last_input = std::time::Instant::now();
         let size = self.gui_size();
         // `Screen.onFilesDrop` does nothing but on a pack screen.
         if self.screen == super::Screen::Options {
@@ -225,10 +237,7 @@ impl Game<'_> {
     pub(super) fn effective_leaf_culling(&self) -> horizon_client::graphics::LeafCullingMode {
         self.settings
             .horizon
-            .leaf_culling_effective_with_server_packs(
-                self.settings.resource_packs.iter().map(String::as_str),
-                self.server_packs.active.iter().map(|pack| pack.id.as_str()),
-            )
+            .leaf_culling_effective(self.pack.packs_override_leaves)
     }
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
@@ -312,7 +321,9 @@ impl Game<'_> {
         if packs::able_to_clear_any_pack(&all, &self.settings.resource_packs) {
             // clearResourcePacksOnError.
             log::info!("Caught error loading resourcepacks, removing all selected resourcepacks");
-            self.settings.resource_packs.clear();
+            // The High Contrast option follows the list (render::Settings::
+            // set_resource_packs): a cleared selection turns it off too.
+            self.settings.set_resource_packs(Vec::new());
             self.settings.save(&Self::options_path());
             if self.spawn_pack_reload(ReloadKind::Selection).is_ok() {
                 // addResourcePackLoadFailToast(null), SystemToast.addOrUpdate.
@@ -415,6 +426,10 @@ impl Game<'_> {
         let stage = mod_api::testing::inherit_mods(stage);
         self.pack_reload = Some(PackReload::spawn(kind, stage)?);
         Ok(())
+    }
+    /// Whether the resource reload overlay (`LoadingOverlay`) is currently showing.
+    pub(in crate::game) fn reload_overlay_visible(&self) -> bool {
+        self.pack_reload.is_some()
     }
     /// `LoadingOverlay.tick` once the reload is done: the staged pack is
     /// applied on the render thread, and its outcome goes to whoever asked
@@ -532,6 +547,7 @@ impl Game<'_> {
         self.mods.root_feature_flags = root_feature_flags;
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
+        self.settings.packs_override_leaves = Some(self.pack.packs_override_leaves);
         let skip = self
             .settings
             .extras
@@ -1101,6 +1117,69 @@ mod tests {
     }
 
     #[test]
+    fn compose_root_tracks_leaf_overrides_for_server_packs() {
+        use std::{fs, io::Write};
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-compose-root-leaves-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vanilla = dir.join("vanilla");
+        fs::create_dir_all(&vanilla).unwrap();
+        let mcmeta = br#"{"pack":{"description":"test","pack_format":97}}"#;
+        let make_zip = |name: &str, asset: &str, data: &[u8]| -> Pack {
+            let path = dir.join(name);
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("pack.mcmeta", opts).unwrap();
+            zip.write_all(mcmeta).unwrap();
+            zip.start_file(asset, opts).unwrap();
+            zip.write_all(data).unwrap();
+            zip.finish().unwrap();
+            packs::server_pack(1, &path).unwrap()
+        };
+        let grass = make_zip(
+            "grass.zip",
+            "assets/minecraft/textures/block/grass_block_top.png",
+            b"g",
+        );
+        let leaves = make_zip(
+            "leaves.zip",
+            "assets/minecraft/blockstates/oak_leaves.json",
+            b"{}",
+        );
+        let base = horizon_assets::resource_source::ResourceRoot::directory(vanilla);
+        let g = horizon_client::graphics::Graphics {
+            leaf_culling: horizon_client::graphics::LeafCullingMode::Hollow,
+            ..Default::default()
+        };
+
+        let with_grass = compose_root(base.clone(), std::slice::from_ref(&grass)).unwrap();
+        assert!(!with_grass.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_grass.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
+        let with_leaves = compose_root(base.clone(), &[grass.clone(), leaves]).unwrap();
+        assert!(with_leaves.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_leaves.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Off
+        );
+
+        let removed = compose_root(base, &[grass]).unwrap();
+        assert!(!removed.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(removed.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_reload_stages_on_a_worker_while_the_caller_goes_on() {
         // The stage blocks until the caller lets it go: `spawn` returning at
         // all means the window thread is free to draw the overlay.
@@ -1173,5 +1252,63 @@ mod tests {
         assert!(reload_waits(true, false));
         assert!(reload_waits(false, true));
         assert!(reload_waits(true, true));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_reads_whether_the_reload_overlay_is_up() {
+        use mod_api::prelude::ScreensClientHost;
+
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            assert!(!ScreensClientHost::reload_overlay_visible(game));
+
+            let (release, blocked) = mpsc::channel::<()>();
+            let hold = Duration::from_secs(3600);
+            game.pack_reload = Some(
+                PackReload::spawn_holding(ReloadKind::Selection, hold, move |_| {
+                    blocked.recv().unwrap();
+                    Err("staged".into())
+                })
+                .unwrap(),
+            );
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while a reload stages"
+            );
+
+            // Release the worker and wait for it to finish; the overlay hold still keeps it up.
+            release.send(()).unwrap();
+            for _ in 0..500 {
+                if game
+                    .pack_reload
+                    .as_ref()
+                    .and_then(|r| r.handle.as_ref())
+                    .is_some_and(|h| h.is_finished())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                game.pack_reload
+                    .as_ref()
+                    .and_then(|r| r.handle.as_ref())
+                    .is_some_and(|h| h.is_finished()),
+                "staging finished within the poll loop"
+            );
+            game.drive_pack_reload();
+            assert!(
+                ScreensClientHost::reload_overlay_visible(game),
+                "true while the overlay hold is still up after staging"
+            );
+
+            // Once the hold has passed and drive_pack_reload clears the overlay, it is gone.
+            game.pack_reload.as_mut().unwrap().hold = Duration::ZERO;
+            game.drive_pack_reload();
+            assert!(
+                !ScreensClientHost::reload_overlay_visible(game),
+                "false once the overlay is gone"
+            );
+        });
     }
 }

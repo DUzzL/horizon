@@ -76,6 +76,22 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn mod_screen_open(&mut self, mod_id: &str) -> bool;
     /// Side: client.
+    /// Opens a screen of mod `mod_id`'s own over an open server menu's
+    /// container screen without closing the menu: no container-close packet is
+    /// sent, and the menu's window id, generation, slots and carried stack
+    /// stay. Escape, `close_screen` or `mod_screen_close` returns to the
+    /// covered container screen with nothing sent. A server close or another
+    /// screen replacing it ends the sub-screen (and any other screen replacing
+    /// it ends the menu as it ends a container screen it replaces). One level:
+    /// a second call replaces the sub-screen and Escape still returns to the
+    /// container screen; calling again for the same `mod_id` returns true with
+    /// nothing fired. Refused (false, nothing changed) with no window, on a
+    /// guest's behalf, with no player, while a world loads, with no server
+    /// menu shown (the world, the player's own inventory, creative), or under
+    /// an overlay (book, sign editor, dialog or prompt).
+    #[access(WorldOnly)]
+    fn mod_screen_open_over_menu(&mut self, mod_id: &str) -> bool;
+    /// Side: client.
     /// Closes mod `mod_id`'s own screen, if it is open.
     #[access(WorldOnly)]
     fn mod_screen_close(&mut self, mod_id: &str);
@@ -85,9 +101,10 @@ pub trait ScreensClientHost {
     /// with `mod_screen_mouse_motion` instead of turning the player (a mod
     /// screen that looks around a map or a model with the mouse). True when the
     /// pointer is grabbed after the call: false when releasing, when `mod_id`'s
-    /// screen is not open, or when the window cannot grab it now (it is not
-    /// focused); that wish is kept, and the pointer is grabbed when the focus
-    /// returns. Any change of screen ends the grab, and Escape or
+    /// screen is not open, when the window cannot grab it now (it is not
+    /// focused), or when the `mouse_grab_pre` hook keeps it free; that wish
+    /// is kept, and the pointer is grabbed when the focus returns. Any
+    /// change of screen ends the grab, and Escape or
     /// `mod_screen_close` back to the world grabs it for the world as before.
     #[access(WorldOnly)]
     fn mod_screen_grab_pointer(&mut self, mod_id: &str, grab: bool) -> bool;
@@ -172,6 +189,16 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn window_focused(&self) -> bool;
     /// Side: client.
+    /// Whether the resource reload overlay is currently showing: true from a
+    /// resource pack reload's start (the player's own selection or a server's
+    /// packs) until the overlay is gone (`Minecraft.getOverlay() != null` for a
+    /// `LoadingOverlay`). While the overlay covers the window, the world is not
+    /// rendered behind it. Other overlays (the preview overlay and the startup
+    /// overlay) are not a resource reload, so this returns `false` while they
+    /// show.
+    #[access(ClientSetup)]
+    fn reload_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// The visible screen's identifier, as used by its render and input hooks.
     #[access(ClientSetup)]
     fn observed_screen_id(&self) -> Option<ScreenId>;
@@ -185,8 +212,9 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn current_screen(&self) -> Option<ScreenIdentity>;
     /// Side: client.
-    /// Whether a specific key is currently held down.
-    /// `key` is the vanilla physical key name (`key.keyboard.left.shift`, for example).
+    /// Whether a specific key or mouse button is currently held down.
+    /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
+    /// `key.mouse.left`, `key.mouse.4`, for example).
     /// Unknown names are not down. Modifier combinations use `ClientHost::modifiers`.
     #[access(ClientSetup)]
     fn is_key_down(&self, key: &str) -> bool;
@@ -218,4 +246,15 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     #[default_on_unavailable]
     fn title_splash(&self) -> Option<String>;
+    /// Side: client.
+    /// Holds (`true`) or releases (`false`) new toasts for the calling mod.
+    /// While any enabled mod holds toasts, newly queued toasts wait in their
+    /// queues without taking a slot, while toasts already on screen finish as
+    /// usual. Once the last holding mod releases (or is disabled or unloaded),
+    /// queued toasts take free slots in order. Each mod owns its own hold
+    /// independently. Returns `false` outside a mod call, for an unknown or
+    /// disabled mod, or on a logical server without changing state.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn set_toasts_held(&self, held: bool) -> bool;
 }

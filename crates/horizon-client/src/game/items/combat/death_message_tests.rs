@@ -13,7 +13,8 @@ use horizon_core::geometry::Vec3;
 #[test]
 #[ignore = "daily"]
 fn a_trident_kills_with_the_trident_message() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.options.dedicated = None;
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
@@ -35,7 +36,7 @@ fn a_trident_kills_with_the_trident_message() {
     game.mobs.push(pet);
     game.chat_capture = Some(Vec::new());
     let trident = Projectile::new(
-        ProjectileKind::Trident,
+        ProjectileKind::Trident { critical: false },
         Vec3::new(0.5, 64.0, 0.5),
         Some(Who::Mob(90)),
     );
@@ -66,6 +67,52 @@ fn a_trident_kills_with_the_trident_message() {
     );
 }
 
+/// `DamageSources.fireball(fireball, owner)`: a fireball nobody shot hurts
+/// with `unattributed_fireball` (message id `onFire`), an owned one's type
+/// is `fireball` — on the player as on a mob.
+#[test]
+#[ignore = "daily"]
+fn a_fireball_without_an_owner_hits_the_player_as_unattributed() {
+    for (owner, expected) in [
+        (None, "death.attack.onFire"),
+        (Some(Who::Mob(90)), "death.attack.fireball"),
+    ] {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        if owner.is_some() {
+            let blaze = game.res.mob_types().get("minecraft:blaze").unwrap().clone();
+            game.mobs
+                .push(Mob::new(90, blaze, Vec3::new(5.5, 64.0, 0.5), 0.0));
+        }
+        let ball = Projectile::new(
+            ProjectileKind::SmallFireball,
+            Vec3::new(0.5, 64.0, 0.5),
+            owner,
+        );
+        game.projectile_hit(
+            &ball,
+            Hit::Entity {
+                who: Who::Player,
+                at: ball.position,
+            },
+        )
+        .unwrap();
+        let player = game.player.as_ref().unwrap();
+        assert!(player.health.health() < 20.0, "the fireball's 5 must land");
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+        let text = game.combat_death_message_for(Text::literal("Victim"));
+        assert_eq!(
+            text.translation_key(),
+            Some(expected),
+            "{}",
+            text.plain()
+        );
+    }
+}
+
 /// `CombatTracker.getFallMessage` compares display names: two unnamed zombies
 /// are the same attacker, so the last blow finishes the fall. The killing blow
 /// is a `fall` an entity caused, as `/damage <target> minecraft:fall from
@@ -73,7 +120,8 @@ fn a_trident_kills_with_the_trident_message() {
 #[test]
 #[ignore = "daily"]
 fn two_unnamed_zombies_are_the_same_attacker() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     let knock_off = game
@@ -120,7 +168,8 @@ fn two_unnamed_zombies_are_the_same_attacker() {
 #[test]
 #[ignore = "daily"]
 fn the_bad_respawn_point_link_carries_its_click_and_hover() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.build_registries();
     let source = game
         .health_resources
@@ -140,6 +189,13 @@ fn the_bad_respawn_point_link_carries_its_click_and_hover() {
     );
     let component = text.component();
     let link = &component["with"][1];
+    // `ComponentUtils.wrapInSquareBrackets`: the brackets are the translatable
+    // `chat.square_brackets` around the link text, not literal characters.
+    assert_eq!(link["translate"], "chat.square_brackets");
+    assert_eq!(
+        link["with"][0]["translate"],
+        "death.attack.badRespawnPoint.link"
+    );
     assert_eq!(link["click_event"]["action"], "open_url");
     assert_eq!(
         link["click_event"]["url"],
@@ -168,7 +224,8 @@ fn the_bad_respawn_point_link_carries_its_click_and_hover() {
 #[ignore = "daily"]
 fn combat_enter_and_leave_queue_their_packets_for_the_acting_guest() {
     use horizon_protocol::packets::play::Clientbound as C;
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.build_registries();
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     let zombie = game
@@ -221,4 +278,41 @@ fn combat_enter_and_leave_queue_their_packets_for_the_acting_guest() {
     game.note_attacker("minecraft:mob_attack", 41);
     game.record_combat(&hit(attack, 1.0));
     assert!(game.guest_packets.is_empty());
+}
+
+/// `FallLocation.getCurrentFallLocation`: with no climbable underfoot the fall is a
+/// water fall exactly when `Entity.isInWater` — the `wasTouchingWater` flag — says so,
+/// not when the feet block holds water.
+#[test]
+#[ignore = "daily"]
+fn a_fall_into_water_reads_the_touching_water_flag() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.options.dedicated = Some(Vec::new());
+    game.world.chunks.insert(
+        (0, 0),
+        std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+    );
+    let level = game.level("minecraft:overworld").unwrap();
+    let water = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:water")
+        .unwrap();
+    assert_eq!(
+        game.level_set_block(
+            level,
+            [0, 64, 0],
+            water,
+            mod_api::BlockUpdateFlags::NEIGHBORS
+        ),
+        Ok(true)
+    );
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+    game.player.as_mut().unwrap().fall_distance = 8.0;
+    // Water at the feet but the flag clear: not a water fall.
+    assert_eq!(game.fall_location(), (None, 8.0));
+    game.player.as_mut().unwrap().fluids.was_touching_water = true;
+    assert_eq!(game.fall_location(), (Some("water"), 8.0));
 }

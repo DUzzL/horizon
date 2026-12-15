@@ -547,15 +547,19 @@ impl Game<'_> {
             if gone.is_empty() {
                 continue;
             }
-            let Some(observer) = self.lan.as_ref().and_then(|lan| lan.hub.provenance_host()) else {
-                return;
+            // The host's lock is dropped with the snapshot, before the departure is recorded.
+            let before = {
+                let Some(observer) = self.lan.as_ref().and_then(|lan| lan.hub.provenance_host())
+                else {
+                    return;
+                };
+                let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+                let mut view = observer.snapshot(&max);
+                for (uuid, mut stack) in gone {
+                    view.stack(Location::Entity { uuid, slot: 0 }, &mut stack);
+                }
+                view.finish()
             };
-            let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
-            let mut view = observer.snapshot(&max);
-            for (uuid, mut stack) in gone {
-                view.stack(Location::Entity { uuid, slot: 0 }, &mut stack);
-            }
-            let before = view.finish();
             self.record_provenance_departure(
                 first_entity,
                 &before,
@@ -637,7 +641,7 @@ impl Game<'_> {
     }
     /// Puts back what a merge hook may have written to the orb `join`: a refused merge
     /// leaves both orbs as they were.
-    fn restore_orb(&mut self, join: crate::join_seq::JoinSeq, value: i32, count: u32, age: u32) {
+    fn restore_orb(&mut self, join: crate::join_seq::JoinSeq, value: i32, count: u32, age: i32) {
         if let Some(i) = self.orbs.locate(join) {
             let orb = &mut self.orbs[i];
             (orb.value, orb.count, orb.age) = (value, count, age);
@@ -826,56 +830,28 @@ impl Game<'_> {
         // inflated by (1, 0.5, 1); riding, the union with the vehicle's box
         // inflated by (1, 0, 1).
         let bounds = player.map(|p| self.pickup_area(p));
-        let mut orbs = self.orbs.lift();
+        let orbs = self.orbs.lift();
         #[cfg(test)]
         crate::game::entity::taken_pass_tests::after_take(self);
-        let mut taken = None;
-        if let Some(area) = bounds
-            && let Some(player) = self.player.as_mut()
-        {
-            let touching = touching_orbs(&orbs, area);
+        let mut picked_id = None;
+        if let Some(area) = bounds {
+            let touching: Vec<usize> = touching_orbs(&orbs, area)
+                .into_iter()
+                .filter(|&i| !self.target_removed(&super::commands::Target::Orb(orbs[i].id)))
+                .collect();
             // Player.aiStep draws before ExperienceOrb.playerTouch checks the cooldown.
             if !touching.is_empty()
+                && let Some(player) = self.player.as_mut()
                 && let Ok(pick) = player.random.next_int_bound(touching.len() as i32)
                 && self.xp_delay == 0
             {
-                let index = touching[pick as usize];
-                self.xp_delay = 2;
-                // The particle uses a detached snapshot so a removed orb's attachments retire now.
-                taken = Some(orbs[index].clone());
-                // A merged orb gives its value once per count.
-                if orbs[index].count <= 1 {
-                    drop(orbs.remove(index));
-                } else {
-                    orbs.update(index, |orb| orb.count -= 1);
-                }
+                picked_id = Some(orbs[touching[pick as usize]].id);
             }
         }
         self.orbs
             .restore(orbs, horizon_client::join_seq::RestoreOrder::SurvivorsFirst);
-        if let Some(o) = taken {
-            let mut gained = o.points();
-            if gained > 0 {
-                gained = self.mending(gained);
-            }
-            // ClientPacketListener.handleTakeItemEntity: every orb taken sounds
-            // at the orb, whether mending took its points or not.
-            let mut r = random_source::create();
-            let pitch = (r.next_float() - r.next_float()) * 0.35 + 0.9;
-            let at = [o.position.x, o.position.y, o.position.z];
-            self.audio.play(
-                "minecraft:entity.experience_orb.pickup",
-                Some(at),
-                0.1,
-                pitch,
-            );
-            self.add_pickup(
-                crate::game::pickups::Taken::Orb(Box::new(o)),
-                crate::game::pickups::Collector::Player,
-            );
-            if gained > 0 {
-                self.give_experience_points(gained as i32);
-            }
+        if let Some(id) = picked_id {
+            self.host_take_orb(id);
         }
     }
 
@@ -893,14 +869,17 @@ impl Game<'_> {
         {
             // Quarantine keeps a held stack with its holder through the death, as it refuses
             // the drop key: on the ground it would be anyone's to take, or nobody's.
-            let standing = (self.lan.as_ref()).and_then(|host| host.hub.provenance_host());
-            let mut drop = |slot: &mut Option<ItemStack>| {
-                slot.take_if(|stack| !standing.is_some_and(|standing| standing.holds(stack)))
-            };
-            stacks.extend(self.inventory.iter_mut().filter_map(&mut drop));
-            stacks.extend(self.armor.iter_mut().rev().filter_map(&mut drop));
-            stacks.extend(drop(&mut self.offhand));
-            stacks.extend(self.equipment.iter_mut().filter_map(&mut drop));
+            {
+                let standing = (self.lan.as_ref()).and_then(|host| host.hub.provenance_host());
+                let standing = standing.as_deref();
+                let mut drop = |slot: &mut Option<ItemStack>| {
+                    slot.take_if(|stack| !standing.is_some_and(|standing| standing.holds(stack)))
+                };
+                stacks.extend(self.inventory.iter_mut().filter_map(&mut drop));
+                stacks.extend(self.armor.iter_mut().rev().filter_map(&mut drop));
+                stacks.extend(drop(&mut self.offhand));
+                stacks.extend(self.equipment.iter_mut().filter_map(&mut drop));
+            }
             let enchantments = &world_stations!(self).enchantments;
             stacks.retain(|s| !enchantments.has_component(s, "minecraft:prevent_equipment_drop"));
             self.apply_equipment();

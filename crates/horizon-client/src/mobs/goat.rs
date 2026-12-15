@@ -65,10 +65,23 @@ fn sees(m: &mut Mob, w: &MobWorld, target: Target) -> bool {
         }),
     }
 }
-/// `GoatAi.RAM_TARGET_CONDITIONS` for an armor stand: `mobGriefing` on, and
-/// `canBeSeenAsEnemy` (not `Invulnerable`).
+/// `GoatAi.RAM_TARGET_CONDITIONS`' selector, its world-border part
+/// (`WorldBorder.isWithinBounds(AABB)`: both the near corner and the far
+/// corner, shrunk by `1e-5`, inside): no ram target outside the border is
+/// picked or hit. A world with no border in this snapshot has none to be
+/// outside of.
+fn within_border(w: &MobWorld, bounds: horizon_core::geometry::Aabb) -> bool {
+    w.border.is_none_or(|b| {
+        let lo = bounds.min_position();
+        let hi = bounds.max_position();
+        let shrink = f64::from(1e-5_f32);
+        b.is_within_bounds(lo.x, lo.z, 0.0) && b.is_within_bounds(hi.x - shrink, hi.z - shrink, 0.0)
+    })
+}
+/// `GoatAi.RAM_TARGET_CONDITIONS` for an armor stand: `mobGriefing` on,
+/// `canBeSeenAsEnemy` (not `Invulnerable`), and inside the world border.
 fn rams_stand(w: &MobWorld, t: &TargetInfo) -> bool {
-    w.mob_griefing && t.can_be_seen_as_enemy
+    w.mob_griefing && t.can_be_seen_as_enemy && within_border(w, t.bounds)
 }
 
 /// The lowered head and the ram behaviours' state. `RAM_COOLDOWN_TICKS` is a
@@ -94,6 +107,108 @@ pub fn register(m: &mut Mob) {
     // ram activity and before the idle one.
     m.ai.goals.add(2, super::frog::LongJump::default());
 }
+/// `SetWalkTargetFromLookTarget.create(1.0, 3)` of `GoatAi`'s idle
+/// movement behaviours: walk toward the player being looked at
+/// (`SetEntityLookTargetSometimes(PLAYER, 6.0, 30..60)`) while farther than
+/// 3 blocks from it, at speed 1.0.
+#[derive(Clone, Debug)]
+pub(super) struct WalkToLookTarget {
+    /// The block the current walk targets (the player's, refreshed in
+    /// `tick` as in the behaviour, which re-reads the look target).
+    pub(super) target_block: Option<[i32; 3]>,
+}
+impl WalkToLookTarget {
+    /// Whether the current look target is the selected player's eye (some
+    /// look goal aimed there recently): the behaviour walks only to what is
+    /// being looked at.
+    fn looking_at_player(m: &Mob, cx: &Cx) -> bool {
+        // `cooldown` is the look control's recently-aimed timer (`set_look_at`
+        // refreshes it): an expired look leaves stale coordinates behind, and
+        // only a live one counts.
+        m.ai.look.cooldown > 0
+            && cx.w.selected_player().is_some_and(|p| {
+                let wanted = Vec3::new(
+                    m.ai.look.wanted[0],
+                    m.ai.look.wanted[1],
+                    m.ai.look.wanted[2],
+                );
+                wanted.distance_squared(Vec3::new(p.eye[0], p.eye[1], p.eye[2])) <= 0.25
+            })
+    }
+    fn block_of(at: Vec3) -> [i32; 3] {
+        [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ]
+    }
+}
+impl Goal for WalkToLookTarget {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !Self::looking_at_player(m, cx) || !m.can_see_player(cx.w, 6.0) {
+            return false;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return false;
+        };
+        if m.distance_sqr(at) <= 3.0 * 3.0 {
+            return false;
+        }
+        let block = Self::block_of(at);
+        // Within the path's arrival tolerance (block-Manhattan, as the
+        // pathfinder measures it) the path would be just the current node:
+        // starting it would spin in place instead of approaching.
+        let from = Self::block_of(m.position);
+        let manhattan =
+            (block[0] - from[0]).abs() + (block[1] - from[1]).abs() + (block[2] - from[2]).abs();
+        if manhattan <= 3 {
+            return false;
+        }
+        m.ai.pending_path = m.create_path_to(cx.w, block, 3);
+        if m.ai.pending_path.is_some() {
+            self.target_block = Some(block);
+        }
+        m.ai.pending_path.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        !m.ai.nav.is_done()
+            && Self::looking_at_player(m, cx)
+            && cx.w.selected_player().is_some_and(|p| {
+                let distance = m.distance_sqr(p.position);
+                distance > 3.0 * 3.0 && distance <= 6.0 * 6.0
+            })
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        let path = m.ai.pending_path.take();
+        m.nav_move_to_path(cx.w, path, 1.0);
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        // The behaviour re-reads the look target every tick: follow the
+        // player to its current block instead of the one at goal start.
+        if !Self::looking_at_player(m, cx) {
+            return;
+        }
+        let Some(at) = cx.w.selected_player().map(|p| p.position) else {
+            return;
+        };
+        let block = Self::block_of(at);
+        if self.target_block != Some(block)
+            && let Some(path) = m.create_path_to(cx.w, block, 3)
+        {
+            m.nav_move_to_path(cx.w, Some(path), 1.0);
+            self.target_block = Some(block);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        self.target_block = None;
+        m.nav_stop();
+    }
+}
+
 /// The goat's long jump activity is the one in use: `GoatAi` tries the ram
 /// activity first, so the ram cooldown runs, and the long jump activity wants
 /// no tempting player, no breed target and no walk target (the navigation is
@@ -292,6 +407,7 @@ fn nearest_target(m: &mut Mob, w: &MobWorld) -> Option<Target> {
         && !p.creative
         && !p.spectator
         && !p.allies.contains(&m.id)
+        && within_border(w, p.bounds)
         && m.distance_sqr(p.position) <= SENSE_RANGE * SENSE_RANGE
         && m.sees(w, Who::Player)
     {
@@ -300,7 +416,10 @@ fn nearest_target(m: &mut Mob, w: &MobWorld) -> Option<Target> {
     let id = m.id;
     let mobs: Vec<(u32, f64)> = w
         .nearby(m.position, SENSE_RANGE, |s| {
-            s.id != id && s.species != super::Species::Goat && !s.playing_dead
+            s.id != id
+                && s.species != super::Species::Goat
+                && !s.playing_dead
+                && within_border(w, s.bounds)
         })
         .map(|s| (s.id, m.distance_sqr(s.position)))
         .collect();
@@ -552,34 +671,39 @@ fn ram_tick(m: &mut Mob, cx: &mut Cx) {
     }
 }
 /// The first living thing in the goat's box that `RAM_TARGET_CONDITIONS`
-/// allow: a player, a mob, then an armor stand while `mobGriefing` is on.
+/// allow. Vanilla takes `getNearbyEntities(...).get(0)`: the level's entity
+/// list order, filtered by the conditions (not a goat, inside the world
+/// border, an armor stand only while `mobGriefing` is on). This side keeps
+/// its mobs in snapshot order and the player and armor stands in separate
+/// lists, so the charge scans the mobs in snapshot order first, then the
+/// player, then the stands: a player does not jump the queue, and a
+/// candidate outside the border is passed over for the next inside it.
 fn rammed(m: &Mob, w: &MobWorld) -> Option<Target> {
     let bounds = m.bounds();
+    if let Some(s) = w.others_near(bounds).find(|s| {
+        s.id != m.id
+            && s.alive
+            && s.species != super::Species::Goat
+            && !s.playing_dead
+            && within_border(w, s.bounds)
+            && s.bounds.intersects(bounds)
+    }) {
+        return Some(Target::Living(Who::Mob(s.id)));
+    }
     if let Some(p) = w.selected_player()
         && p.alive
         && !p.creative
         && !p.spectator
         && !p.allies.contains(&m.id)
+        && within_border(w, p.bounds)
         && p.bounds.intersects(bounds)
     {
         return Some(Target::Living(Who::Player));
     }
-    let mob = w
-        .others_near(bounds)
-        .find(|s| {
-            s.id != m.id
-                && s.alive
-                && s.species != super::Species::Goat
-                && !s.playing_dead
-                && s.bounds.intersects(bounds)
-        })
-        .map(|s| Target::Living(Who::Mob(s.id)));
-    mob.or_else(|| {
-        w.armor_stands
-            .iter()
-            .find(|(_, t)| rams_stand(w, t) && t.bounds.intersects(bounds))
-            .map(|&(stand, _)| Target::Stand(stand))
-    })
+    w.armor_stands
+        .iter()
+        .find(|(_, t)| rams_stand(w, t) && t.bounds.intersects(bounds))
+        .map(|&(stand, _)| Target::Stand(stand))
 }
 /// `RamTarget.hasRammedHornBreakingBlock`: the block one step ahead, or the
 /// one above it, snaps a horn.
@@ -718,6 +842,16 @@ mod long_jump_save_tests {
         k.id = "minecraft:goat".into();
         k.species = crate::mobs::Species::Goat;
         Mob::new(7, kind, Vec3::new(0.5, 0.0, 0.5), 0.0)
+    }
+
+    /// `GoatAi`'s activities register no `RandomLookAround`: the goat's only
+    /// look behaviour is the sometimes-look at a player.
+    #[test]
+    fn a_goat_registers_no_random_look_around() {
+        let mut m = goat();
+        crate::mobs::ai::register(&mut m);
+        assert!(m.ai.goals.has("LookAtPlayer"));
+        assert!(!m.ai.goals.has("RandomLookAround"));
     }
 
     /// `GoatAi`'s `LONG_JUMP_COOLDOWN_TICKS` is a brain memory, and
@@ -970,6 +1104,92 @@ mod ram_tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// `RamTarget.tick` takes the first of `getNearbyEntities` in list
+    /// order: a mob inside the goat's box is rammed ahead of a player also
+    /// inside it, not passed over for the player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_ram_hits_the_first_living_thing_in_the_box_not_the_player_first() {
+        let kind = fake_goat();
+        let mut pig_kind = fake_goat();
+        std::sync::Arc::make_mut(&mut pig_kind).species = super::super::Species::Pig;
+        let victim = Mob::new(9, pig_kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let others = [victim.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&others, |w, _| {
+            let mut scene = w.clone();
+            scene.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            let goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            assert_eq!(
+                rammed(&goat, &scene),
+                Some(Target::Living(Who::Mob(9))),
+                "the mob ahead of the player in the box takes the ram"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `GoatAi.RAM_TARGET_CONDITIONS`' selector refuses a target outside
+    /// the world border (its box not within bounds): the charge passes
+    /// over such a mob for the player inside, hits nothing when it is the
+    /// only thing in the box, and the prepare phase picks neither it nor
+    /// an armor stand outside.
+    #[test]
+    #[ignore = "daily"]
+    fn a_ram_target_outside_the_world_border_is_passed_over() {
+        use horizon_core::geometry::Aabb;
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.5, 0.5], 1.0, 29_999_984)
+                .unwrap();
+        let kind = fake_goat();
+        let mut pig_kind = fake_goat();
+        std::sync::Arc::make_mut(&mut pig_kind).species = super::super::Species::Pig;
+        // Touching the goat at (0.5, 64, 0.5) but reaching past x = 1, the
+        // border's east wall.
+        let victim = Mob::new(9, pig_kind, Vec3::new(0.95, 64.0, 0.5), 0.0);
+        let others = [victim.seen(None, &crate::items::Items::empty())];
+        let ran = with_test_world(&others, |w, _| {
+            let goat = Mob::new(7, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+            let mut scene = w.clone();
+            scene.border = Some(&border);
+            scene.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            assert_eq!(
+                rammed(&goat, &scene),
+                Some(Target::Living(Who::Player)),
+                "the mob outside the border is passed over"
+            );
+            scene.player = None;
+            assert_eq!(rammed(&goat, &scene), None, "nothing inside takes the ram");
+            // An armor stand outside the border is no prepare target either,
+            // even with mobGriefing on.
+            let bounds = Aabb::new(Vec3::new(0.25, 64.0, 6.25), Vec3::new(0.75, 65.975, 6.75));
+            let stand = [(
+                12,
+                TargetInfo {
+                    position: Vec3::new(0.5, 64.0, 6.5),
+                    eye_y: 64.0 + 1.7775,
+                    bounds,
+                    hitbox: bounds,
+                    alive: true,
+                    can_be_seen_as_enemy: true,
+                    is_player: false,
+                    creative: false,
+                    passenger: false,
+                },
+            )];
+            let mut scene = w.clone();
+            scene.border = Some(&border);
+            scene.armor_stands = &stand;
+            scene.mob_griefing = true;
+            let mut goat = goat.clone();
+            assert_eq!(
+                nearest_target(&mut goat, &scene),
+                None,
+                "the stand outside the border is not picked"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `GoatAi.RAM_TARGET_CONDITIONS` takes an armor stand while `mobGriefing`
     /// is on: the goat picks a stand it sees, and a charge that reaches it
     /// pushes it (`RamTarget.tick`'s `knockback`) with no hurt, which
@@ -1071,3 +1291,116 @@ mod ram_tests {
 #[cfg(test)]
 #[path = "goat_ram_tests.rs"]
 mod goat_ram_tests;
+
+#[cfg(test)]
+mod walk_look_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn goat() -> Mob {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:goat".into();
+        k.species = crate::mobs::Species::Goat;
+        let mut m = Mob::new(7, kind, Vec3::new(0.5, 0.0, 0.5), 0.0);
+        m.on_ground = true;
+        m
+    }
+
+    /// `SetWalkTargetFromLookTarget.create(1.0, 3)`: a goat walks toward
+    /// the player it looks at (within 6) while farther than 3 away, and
+    /// stops the approach once within 3.
+    #[test]
+    #[ignore = "daily"]
+    fn a_goat_walks_toward_the_player_it_looks_at() {
+        fn build(
+            world: &mut crate::world::World,
+            registry: &horizon_world::registry::BlockRegistry,
+        ) {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -4..4 {
+                for cz in -4..4 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -16..16 {
+                for z in -16..16 {
+                    world.set(x, -1, z, stone).unwrap();
+                }
+            }
+        }
+        let ran = crate::mobs::world::with_built_test_world(&[], build, |w, _| {
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let scenario = |player_x: f64| {
+                let mut w = w.clone();
+                w.player = Some(crate::mobs::world::test_player(Vec3::new(
+                    player_x, 0.0, 0.5,
+                )));
+                w
+            };
+            let w = scenario(5.5);
+            let mut m = goat();
+            let mut cx = Cx {
+                w: &w,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            m.ai.look.wanted = [5.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(goal.can_use(&mut m, &mut cx), "a player 5 blocks away");
+            goal.start(&mut m, &mut cx);
+            assert_eq!(m.ai.nav.speed_modifier, 1.0, "walks at 1.0");
+            m.position = Vec3::new(4.5, 0.0, 0.5);
+            assert!(!goal.can_continue(&mut m, &mut cx), "within 3: stop");
+            m.position = Vec3::new(0.5, 0.0, 0.5);
+            assert!(
+                goal.can_continue(&mut m, &mut cx),
+                "still approaching from 5"
+            );
+            // The player sidesteps: the walk re-targets to its new block.
+            let mut w2 = w.clone();
+            w2.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 0.0, 5.5)));
+            m.ai.look.wanted = [0.5, 1.62, 5.5];
+            m.ai.look.cooldown = 2;
+            let mut cx = Cx {
+                w: &w2,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            goal.tick(&mut m, &mut cx);
+            assert_eq!(
+                m.ai.nav.path.as_ref().map(|path| path.target),
+                Some([0, 0, 5]),
+                "the walk follows the player to its new block"
+            );
+            // Looking elsewhere: no walk starts, though the player is
+            // visible 5 blocks away.
+            let mut m = goat();
+            m.ai.look.wanted = [1.5, 1.62, 0.5];
+            m.ai.look.cooldown = 2;
+            let mut goal = WalkToLookTarget { target_block: None };
+            assert!(
+                !goal.can_use(&mut m, &mut cx),
+                "the look target is not the player"
+            );
+            for player_x in [2.5, 3.6, 20.5] {
+                let w = scenario(player_x);
+                let mut m = goat();
+                m.ai.look.wanted = [player_x, 1.62, 0.5];
+                m.ai.look.cooldown = 2;
+                let mut cx = Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                let mut goal = WalkToLookTarget { target_block: None };
+                assert!(!goal.can_use(&mut m, &mut cx), "player at {player_x}");
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+}

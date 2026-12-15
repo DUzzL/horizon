@@ -271,7 +271,7 @@ impl Game<'_> {
             position.y.floor() as i32,
             position.z.floor() as i32,
         ];
-        self.cushions.push(Cushion {
+        let mut cushion = Cushion {
             attachment_lifetime: Default::default(),
             join: Default::default(),
             id,
@@ -283,7 +283,41 @@ impl Game<'_> {
             // `EntityType.createDefaultStackConfig`: `Entity.applyImplicitComponents`
             // copies the stack's `CUSTOM_NAME` onto the placed cushion.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
-        });
+        };
+        // `createDefaultStackConfig`'s other half: the stack's `custom_data`
+        // and its `entity_data` merged over the cushion (`TypedEntityData.loadInto`),
+        // so a command/datapack cushion's `minecraft:entity_data` (a `CustomName`,
+        // a `color`, `Tags`...) is kept on the placed cushion, as for frames.
+        let own = horizon_client::entity_nbt::cushion_to_nbt(&cushion, [0; 4], None);
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+            stack,
+            "minecraft:cushion",
+            &own,
+        );
+        if let Some(loaded) = horizon_client::entity_nbt::cushion_from_nbt(&raw, id) {
+            cushion = loaded;
+        }
+        // `CushionItem.useOn` snaps the configured cushion to the clicked
+        // placement (`snapTo(pos, Direction.fromYRot(rotation).toYRot(), 0)`)
+        // after `createDefaultStackConfig`: a `Pos`/`Rotation`/`block_pos` in
+        // the entity_data does not move it, its other fields still apply.
+        cushion.position = position;
+        cushion.pos = attached;
+        cushion.yaw = snap_yaw(self.yaw);
+        if let horizon_core::nbt::Tag::Compound(map) = &mut raw {
+            map.remove(&"UUID".into());
+            map.insert(
+                "Rotation".into(),
+                horizon_core::nbt::Tag::List(vec![
+                    horizon_core::nbt::Tag::Float(cushion.yaw.to_bits()),
+                    horizon_core::nbt::Tag::Float(0.0f32.to_bits()),
+                ]),
+            );
+        }
+        // The item's `entity_data` is a compound `Entity.load` reads, `Tags` included.
+        Self::normalize_loaded_tags(&mut raw);
+        self.persist.raw.insert(id, raw);
+        self.cushions.push(cushion);
         self.world
             .modified
             .insert((attached[0] >> 4, attached[2] >> 4));
@@ -427,7 +461,7 @@ impl Game<'_> {
     ) {
         let c = self.cushions.remove(index);
         let p = c.position;
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(p.y);
         }
@@ -442,8 +476,7 @@ impl Game<'_> {
             1.0,
         );
         self.cushion_break_particles(&c);
-        // `Cushion.dropItem`: the item unless drops are off or the cause is a
-        // player with infinite materials (the TNT's owner for a blast).
+        // `Cushion.dropItem` suppresses drops for a player with infinite materials.
         if !self
             .ui
             .rules
@@ -455,6 +488,7 @@ impl Game<'_> {
         let stack = c.item_stack_with_data();
         self.spawn_item(stack, [p.x, p.y, p.z], [0.0; 3], 10);
     }
+
     /// `Player.hasInfiniteMaterials` of a hurt's cause: the mode of the body in
     /// place, or of the guest the blast names.
     fn infinite_materials(&self, source: Option<&super::commands::Target>) -> bool {
@@ -475,7 +509,7 @@ impl Game<'_> {
             return;
         };
         let c = self.cushions.remove(i);
-        self.world.modified.insert((c.pos[0] >> 4, c.pos[2] >> 4));
+        self.world.mark_dirty((c.pos[0] >> 4, c.pos[2] >> 4));
         if self.riding == Some(c.id) {
             self.dismount_removed_vehicle(c.position.y);
         }

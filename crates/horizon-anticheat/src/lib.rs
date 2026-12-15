@@ -106,10 +106,11 @@ macro_rules! checks {
             /// The players' kicks by check ([`Strikes`]), relative to the server's folder; empty: kept
             /// only while the server runs.
             pub strikes: String,
-            /// Spare more players vanilla's floating kick, as the Season 3 server did: one standing on a
-            /// happy ghast, a shulker, a boat or a raft, one riding a flying or levitating mount, and one
-            /// whose vehicle rests on a happy ghast or a shulker. The reach it allows is wider than
-            /// vanilla's collision, so it is off by default: the floating kick is then vanilla's.
+            /// Spare more players than vanilla's floating kick, as the Season 3 server did: one standing
+            /// within wider reach of a happy ghast, a shulker, a boat or a raft, one riding a flying or
+            /// levitating mount, and one whose vehicle rests on a happy ghast or a shulker. Standing
+            /// exactly on a vanilla-collidable entity is vanilla's own support and is always spared;
+            /// the wider reach allowed here is off by default.
             pub lenient_floating: bool,
             $(pub $field: $Config,)*
             /// `[anticheat.recorder]`: windows of play around each flag, written to files.
@@ -340,6 +341,10 @@ pub struct Player {
     /// When each check last alerted, in the same milliseconds.
     alerted: [Option<f64>; CHECKS],
     pub timer: timer::Balance,
+    /// When `timer` was last given the time that passed: the player's own clock, not its hub's, as a
+    /// player of a resident region is ticked by the region's hub and, when the region lands, by the
+    /// server's.
+    pub timer_at: Option<std::time::Instant>,
     /// The server tick and height where the ground last held the player.
     pub ground: Option<(u64, f64)>,
     /// Where `ground` last dropped a claim of the ground.

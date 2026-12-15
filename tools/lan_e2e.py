@@ -398,7 +398,7 @@ CHECKS = ['tab', 'self', 'armour', 'nametags', 'walls', 'placement', 'chest', 'm
           'piston-push', 'piston-entities', 'piston-slime', 'piston-slide', 'eat', 'eat-on-block', 'cauldron', 'eating', 'xp', 'objects', 'projectiles', 'thrown', 'sparks', 'hud', 'sidebar', 'border', 'particles',
           'worn', 'blast', 'blast-projectiles', 'barter', 'piglin_offspring', 'deflect', 'fireball', 'light', 'time', 'swings', 'cracks', 'plates', 'plate-projectiles', 'effects',
           'portals', 'distance', 'growth', 'doors', 'flight', 'ladder', 'boats', 'boat_ice_reboard', 'boat_shoved', 'minecarts', 'frames', 'hands',
-          'lightning', 'riding', 'occupied_horse', 'mounts', 'worldspawn', 'beds', 'shield', 'deathmining', 'contacts', 'absorption',
+          'lightning', 'riding', 'occupied_horse', 'mounts', 'mount-chest-replace', 'worldspawn', 'beds', 'shield', 'deathmining', 'contacts', 'absorption',
           'breath', 'lava', 'levels', 'drops', 'underwater', 'fireworks', 'rocket-walls', 'rocket-ceilings', 'tag-query', 'server-profile']
 
 
@@ -6834,6 +6834,53 @@ def check_mounts(host, guest, out):
     return result
 
 
+def check_mount_chest_replace(host, guest, out):
+    """Equipping a chest closes a guest's open donkey window; reopening shows the new slots."""
+    x, y, z = pos_of(host)
+    host('command', command=f'tp {GUEST_NAME} {x + 1.5} {y} {z}')
+    host('command', command='item replace entity @s weapon.mainhand with minecraft:chest')
+    guest('command', command='clear @s')
+    guest('command', command='give @s minecraft:diamond')
+    host('command', command=f'summon minecraft:donkey {x} {y} {z + 2.5} {{Tame:1b,NoAI:1b,Tags:["mount_chest_replace"]}}')
+    try:
+        host.wait(5)
+        mob = min((m for m in host.raw('mobs', 10).get('near', [])
+                   if m['kind'].endswith('donkey') and m['health'] > 0),
+                  key=lambda m: sum((a - b) ** 2 for a, b in zip(m['pos'], (x, y, z + 2.5))),
+                  default=None)
+        assert mob, 'found no donkey to equip'
+        aim = (mob['pos'][0], mob['pos'][1] + HEIGHTS['donkey'] / 2, mob['pos'][2])
+
+        def open_donkey():
+            guest.raw('look-at', *aim)
+            guest.script(['key shift down', 'wait 3', 'mouse right click', 'wait 5', 'key shift up'])
+            slots = mount_screen(guest)
+            assert slots is not None, 'guest opened no donkey inventory'
+            return slots
+
+        before = open_donkey()
+        assert 710 not in before, f'expected no chest slots before equipping: {before}'
+        host.raw('look-at', *aim)
+        host.raw('mouse', 'right', 'click')
+        guest.until(lambda: guest('state').get('screen'), lambda screen: screen == 'playing', ticks=40)
+        after = open_donkey()
+        assert 710 in after, f'new window is missing its chest slots: {after}'
+        guest.raw('click-slot', hotbar_slot(guest, 'minecraft:diamond'), 'shift')
+        guest.wait(5)
+        stored = mount_screen(guest)
+        assert stored and stored.get(710) == 'minecraft:diamond', 'fresh window could not store cargo'
+        host('command', command='data merge entity @e[tag=mount_chest_replace,limit=1] {Silent:1b}')
+        guest.until(lambda: guest('state').get('screen'), lambda screen: screen == 'playing', ticks=40)
+        reloaded = open_donkey()
+        assert reloaded.get(710) == 'minecraft:diamond', f'reloaded inventory lost its cargo: {reloaded}'
+        return {'old_window_closed': True, 'same_size_reload_closed_window': True,
+                'reloaded_first_chest_slot': 'minecraft:diamond'}
+    finally:
+        back_to_game(guest)
+        host('command', command='kill @e[type=minecraft:donkey,tag=mount_chest_replace]')
+        guest('command', command='clear @s')
+
+
 def check_lightning(host, guest, out):
     """A bolt summoned beside each player: both sides get the bolt entity and flash the sky (the
     host's window too on its server thread, FEATURES 4z(f))."""
@@ -7332,6 +7379,7 @@ CHECK_FNS = {'tab': check_tab, 'self': check_self, 'armour': check_armour,
              'arrows': check_arrows, 'projectile-vehicles': check_projectile_vehicles, 'flame-arrows': check_flame_arrows, 'predict': check_predict, 'ladder': check_ladder,
              'boats': check_boats, 'boat_ice_reboard': check_boat_ice_reboard, 'boat_shoved': check_boat_shoved, 'minecarts': check_minecarts, 'frames': check_frames, 'hands': check_hands,
              'lightning': check_lightning, 'riding': check_riding, 'occupied_horse': check_occupied_horse, 'mounts': check_mounts,
+             'mount-chest-replace': check_mount_chest_replace,
              'worldspawn': check_world_spawn, 'beds': check_beds, 'shield': check_shield, 'deathmining': check_death_mining,
              'contacts': check_contacts, 'absorption': check_absorption, 'breath': check_breath,
              'lava': check_lava, 'levels': check_levels, 'drops': check_drops,
@@ -7471,10 +7519,23 @@ def check_raid_captain_fields(host, guest, out):
             game('command', command='gamemode survival')
 
 
+def restore_arena(host):
+    """Rebuild the 17x17 Overworld landing arena around the host's join spot."""
+    hx, hy, hz = (math.floor(v) for v in host.joined_at)
+    dim = getattr(host, 'joined_dimension', None) or 'minecraft:overworld'
+    host('command', command=(
+        f'execute in {dim} run fill {hx - 8} {hy - 1} {hz - 8} {hx + 8} {hy - 1} {hz + 8} minecraft:stone'
+    ))
+    host('command', command=(
+        f'execute in {dim} run fill {hx - 8} {hy} {hz - 8} {hx + 8} {hy + 6} {hz + 8} minecraft:air'
+    ))
+
+
 def reset_for_case(host, guest, name):
     """Restore both players to a clean, live state at their join spots facing each other."""
     # Cases assert their own deaths, menus and held actions before returning.
-    # Do not let those states, dimension changes or position drift turn later independent cases into false failures.
+    # Do not let those states, dimension changes, leftover blocks or position drift turn later cases into false failures.
+    states = {}
     for game in (host, guest):
         game.raw('release')
         back_to_game(game)
@@ -7485,6 +7546,10 @@ def reset_for_case(host, guest, name):
             state = game.until(lambda: game('state'),
                                lambda s: s.get('screen') == 'playing' and s['player']['health'] > 0,
                                ticks=40)
+        states[game] = state
+    restore_arena(host)
+    for game in (host, guest):
+        state = states[game]
         x, y, z = game.joined_at
         dim = getattr(game, 'joined_dimension', None) or 'minecraft:overworld'
         if state.get('dimension') and state.get('dimension') != dim:

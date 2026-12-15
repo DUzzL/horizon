@@ -12,6 +12,7 @@ use horizon_client::{
     advancements::{self as adv, EntityView, Frame, ItemView, Progress, Tree},
     hud::{HudBatch, rgba},
     items::ItemStack,
+    mobs::Who,
     text::{self, Style, Text},
     toasts::Slide,
 };
@@ -31,7 +32,10 @@ mod location_memo;
 mod progress_tests;
 
 /// Capture the owning progress without changing its dates or requirement semantics.
-fn progress_snapshot(a: &adv::Advancement, progress: &Progress) -> mod_api::AdvancementProgress {
+pub(super) fn progress_snapshot(
+    a: &adv::Advancement,
+    progress: &Progress,
+) -> mod_api::AdvancementProgress {
     let obtained = progress.criteria.get(&a.id);
     mod_api::AdvancementProgress::new(
         a.criteria
@@ -259,6 +263,26 @@ struct View<'a, 'g>(&'a Game<'g>);
 impl adv::World for View<'_, '_> {
     fn predicate(&self, id: &str) -> Option<&Value> {
         self.0.fns.store.predicates.get(id)
+    }
+    /// The entity a relation names (`TargetedEntityPredicate`): the local
+    /// player with every fact a player predicate may read, or a live mob by
+    /// id. The view names its own target rather than expanding it, so a
+    /// target pair that points at each other cannot recurse.
+    fn entity_view(&self, who: Who) -> Option<EntityView> {
+        use super::commands::Target;
+        match who {
+            Who::Player => self
+                .0
+                .player
+                .as_ref()
+                .map(|_| self.0.entity_view_asking(Target::Player, adv::FactsAsked::ALL)),
+            Who::Mob(id) => self
+                .0
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| self.0.mob_entity(m)),
+        }
     }
     fn dimension(&self) -> &str {
         self.0.dim.id()
@@ -540,10 +564,72 @@ pub(super) fn item_view(s: &ItemStack) -> ItemView {
             .iter()
             .map(|(id, l)| (id.to_string(), *l))
             .collect(),
+        stored_enchantments: s
+            .stored_enchantments()
+            .iter()
+            .map(|(id, l)| (id.to_string(), *l))
+            .collect(),
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
-        custom_data: None,
+        custom_data: Some(horizon_core::nbt::Tag::Compound(
+            s.custom_data().cloned().unwrap_or_default(),
+        )),
+        components: horizon_client::item_data::components_tag(s.damage, s.data()),
     }
+}
+/// An item in a numbered slot, with the stack's custom data so
+/// `ItemPredicate`'s `custom_data` tests as it does on mob equipment.
+pub(super) fn slot_item_view(s: &ItemStack) -> ItemView {
+    let mut view = item_view(s);
+    view.custom_data = Some(horizon_core::nbt::Tag::Compound(
+        s.custom_data().cloned().unwrap_or_default(),
+    ));
+    view
+}
+/// `ItemStack.EMPTY` as predicates see it: item `minecraft:air`, count 0.
+pub(super) fn empty_item_view() -> ItemView {
+    ItemView {
+        id: "minecraft:air".into(),
+        ..Default::default()
+    }
+}
+/// `Player.getSlot` for the slots this view can supply: the main inventory
+/// (0..36), the equipment slots (98, 99, 100..103, 105, 106), the carried
+/// stack (499) and the inventory menu's 2x2 crafting grid (500..504). The
+/// ender chest (200..227) and an open table's 3x3 grid are not projected.
+pub(super) fn player_slot_map(
+    inventory: &[Option<ItemStack>],
+    selected: usize,
+    armor: &[Option<ItemStack>; 4],
+    offhand: &Option<ItemStack>,
+    carried: &Option<ItemStack>,
+    craft_grid: &[Option<ItemStack>],
+    craft_size: usize,
+) -> BTreeMap<i32, ItemView> {
+    let mut slots = BTreeMap::new();
+    let empty = empty_item_view;
+    for (i, stack) in inventory.iter().take(36).enumerate() {
+        slots.insert(i as i32, stack.as_ref().map_or_else(empty, slot_item_view));
+    }
+    let held = inventory.get(selected).and_then(Option::as_ref);
+    let mut put = |id: i32, stack: Option<&ItemStack>| {
+        slots.insert(id, stack.map_or_else(empty, slot_item_view));
+    };
+    put(98, held);
+    put(99, offhand.as_ref());
+    put(100, armor[3].as_ref());
+    put(101, armor[2].as_ref());
+    put(102, armor[1].as_ref());
+    put(103, armor[0].as_ref());
+    put(105, None);
+    put(106, None);
+    put(499, carried.as_ref());
+    if craft_size == 2 {
+        for i in 0..4 {
+            put(500 + i, craft_grid.get(i as usize).and_then(Option::as_ref));
+        }
+    }
+    slots
 }
 impl Game<'_> {
     fn adv_path(&self) -> Option<std::path::PathBuf> {
@@ -640,8 +726,7 @@ impl Game<'_> {
         self.advancement_tree();
         let progress = self
             .adv_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|p| super::stats::read_advancements_json(&p))
             .map(|v| Progress::from_json(&v))
             .unwrap_or_default();
         // The known recipes are the player's own (`recipeBook`), not the
@@ -672,7 +757,7 @@ impl Game<'_> {
     /// The predicate view of a command target.
     pub(super) fn entity_view_of(&self, t: super::commands::Target) -> EntityView {
         use super::commands::Target;
-        match t {
+        let mut view = match t {
             Target::Player => self.player_entity(),
             Target::Mob(id) => self
                 .mobs
@@ -689,6 +774,8 @@ impl Game<'_> {
                     position: g.position,
                     sneaking: g.sneaking,
                     input_sneak: g.input & 32 != 0,
+                    fall_flying: g.fall_flying,
+                    tick_count: Some(g.ticks as i32),
                     team: self
                         .score
                         .board
@@ -711,7 +798,10 @@ impl Game<'_> {
                 position: self.target_position(other).unwrap_or_default(),
                 ..EntityView::default()
             },
-        }
+        };
+        view.entity_tags = Some(self.tags_of(t).into_iter().collect());
+        view.custom_data = self.custom_data_of(t);
+        view
     }
     /// A `ContextAwarePredicate` for `this` at `origin`.
     pub(super) fn conditions_hold(
@@ -756,7 +846,7 @@ impl Game<'_> {
     }
     /// The player as a command's predicates see it: with what it looks at.
     pub(super) fn player_entity(&self) -> EntityView {
-        self.player_entity_looking(true)
+        self.player_entity_looking(true, true)
     }
     /// [`Self::entity_view_of`] for testing `predicate` (a predicate, a list
     /// of conditions or an item modifier): the player with the level,
@@ -826,7 +916,10 @@ impl Game<'_> {
     /// without the player's compound (building it needs `&mut self`).
     pub(super) fn player_entity_for_any(&self, triggers: &[&str]) -> EntityView {
         let tree = &self.adv.tree;
-        let mut me = self.player_entity_looking(triggers.iter().any(|t| tree.may_look(t)));
+        let mut me = self.player_entity_looking(
+            triggers.iter().any(|t| tree.may_look(t)),
+            triggers.iter().any(|t| tree.may_test_slots(t)),
+        );
         let asked = (triggers.iter()).fold(adv::FactsAsked::default(), |all, t| {
             all.or(tree.player_facts_asked(t))
         });
@@ -853,8 +946,9 @@ impl Game<'_> {
                 .then(|| self.level.recipe_book.recipes.clone()),
         }
     }
-    /// The player as predicates see it, with what it looks at when `looking`.
-    pub(super) fn player_entity_looking(&self, looking: bool) -> EntityView {
+    /// The player as predicates see it, with what it looks at when `looking`
+    /// and its numbered slots when a criterion may ask.
+    pub(super) fn player_entity_looking(&self, looking: bool, slots_asked: bool) -> EntityView {
         let Some(p) = self.player.as_ref() else {
             return EntityView::default();
         };
@@ -876,6 +970,17 @@ impl Game<'_> {
                         .map(|b| Box::new(self.boat_entity(b)))
                 })
         });
+        let slots = slots_asked.then(|| {
+            player_slot_map(
+                &self.inventory,
+                self.selected,
+                &self.armor,
+                &self.offhand,
+                &self.carried,
+                &self.craft_grid,
+                self.craft_size,
+            )
+        });
         EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
@@ -888,20 +993,34 @@ impl Game<'_> {
             swimming: p.pose == horizon_client::pose::Pose::Swimming,
             flying: p.flying,
             on_ground: p.ground.on_ground,
+            supporting_block: p.ground.supporting_block.map(|b| [b.x, b.y, b.z]),
+            in_water: p.fluids.was_touching_water,
+            fall_flying: p.fall_flying,
+            tick_count: Some(p.health.tick_count),
             equipment: eq,
+            slots: slots.unwrap_or_default(),
             vehicle,
             effects: self
                 .potions
                 .effects
                 .list
                 .iter()
-                .map(|e| {
-                    let id = horizon_client::brewing::namespaced(e.id);
-                    (id.to_owned(), e.amplifier, e.duration)
+                .map(|e| adv::EffectView {
+                    id: horizon_client::brewing::namespaced(e.id).to_owned(),
+                    amplifier: e.amplifier,
+                    duration: e.duration,
+                    ambient: e.ambient,
+                    visible: e.visible,
                 })
                 .collect(),
             gamemode: Some(self.mode.name().to_owned()),
             team: self.player_team().map(|t| t.name.clone()),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Player)
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Player),
             // Vanilla looks for it inside PlayerPredicate.matches whatever the
             // trigger; skipped for a trigger whose criteria can't ask.
             looking_at: looking
@@ -916,7 +1035,14 @@ impl Game<'_> {
         Some(EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
+            supporting_block: p.ground.supporting_block.map(|b| [b.x, b.y, b.z]),
             gamemode: Some(self.mode.name().to_owned()),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Player)
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Player),
             ..Default::default()
         })
     }
@@ -934,6 +1060,12 @@ impl Game<'_> {
                 .map(|m| self.mob_entity(m))
                 .chain(self.rider_entity(b.id))
                 .collect(),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Boat(b.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Boat(b.id)),
             ..Default::default()
         }
     }
@@ -944,6 +1076,14 @@ impl Game<'_> {
             position: [e.position.x, e.position.y, e.position.z],
             on_ground: e.on_ground,
             on_fire: e.fire_ticks > 0,
+            in_water: e.was_touching_water,
+            tick_count: Some(e.ticks as i32),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Item(e.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Item(e.id)),
             ..Default::default()
         }
     }
@@ -978,6 +1118,24 @@ impl Game<'_> {
                 view.custom_data = Some(horizon_core::nbt::Tag::Compound(data));
             }
         }
+        // `LivingEntity.getSlot`: the hands, armour, body and saddle. The
+        // view has all of them, so an empty one still counts as a real slot.
+        let mut slots = BTreeMap::new();
+        for (id, view) in [
+            (98, &equipment[0]),
+            (99, &equipment[1]),
+            (100, &equipment[5]),
+            (101, &equipment[4]),
+            (102, &equipment[3]),
+            (103, &equipment[2]),
+            (105, &equipment[6]),
+        ] {
+            slots.insert(id, view.clone().unwrap_or_else(empty_item_view));
+        }
+        slots.insert(
+            106,
+            slot(m.extra.slot_id(horizon_items::equipment::SADDLE)).unwrap_or_else(empty_item_view),
+        );
 
         let passengers: Vec<EntityView> = self
             .mobs
@@ -1018,24 +1176,69 @@ impl Game<'_> {
             on_fire: m.fire_ticks > 0,
             baby: m.is_baby(),
             on_ground: m.on_ground,
+            supporting_block: m.supporting,
+            in_water: m.fluids.in_water,
+            fall_flying: m.extra.fall_flying,
+            tick_count: Some(m.age as i32),
             equipment,
+            slots,
             // LivingEntity.getActiveEffectsMap supplies the active predicate instances.
             effects: m
                 .extra
                 .effects
                 .iter()
-                .map(|effect| {
-                    let (id, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
-                    let id = horizon_client::brewing::namespaced(id);
-                    (id.to_owned(), amplifier, duration)
+                .map(|effect| adv::EffectView {
+                    id: horizon_client::brewing::namespaced(effect.id).to_owned(),
+                    amplifier: effect.amplifier,
+                    duration: effect.duration,
+                    ambient: m.extra.ambient_effects.contains(&effect.id),
+                    visible: !m.extra.hidden_effects.contains(&effect.id),
                 })
                 .collect(),
+            sheep_sheared: (m.species() == horizon_client::mobs::Species::Sheep)
+                .then_some(m.extra.sheared),
+            // `AbstractCubeMob.getSize`; 0 is this codebase's "not sized"
+            // sentinel, so an unknown size fails instead of inventing one.
+            cube_size: (m.extra.size > 0
+                && matches!(
+                    m.species(),
+                    horizon_client::mobs::Species::Slime
+                        | horizon_client::mobs::Species::MagmaCube
+                        | horizon_client::mobs::Species::SulfurCube
+                ))
+            .then_some(m.extra.size),
+            raider: horizon_client::mobs::raider::is_raider(m.species()).then(|| adv::RaiderView {
+                has_raid: horizon_client::mobs::raider::in_raid(m)
+                    || horizon_client::mobs::raider::state(m).is_some_and(|s| s.raided),
+                is_captain: horizon_client::mobs::raider::is_captain(m),
+            }),
+            // `Villager.getVillagerData().type()` (also ZombieVillager's
+            // implicit `minecraft:villager/variant` component).
+            variant: matches!(
+                m.species(),
+                horizon_client::mobs::Species::Villager
+                    | horizon_client::mobs::Species::ZombieVillager
+            )
+            .then(|| {
+                let table = horizon_client::mobs::render::VILLAGER_TYPES;
+                format!(
+                    "minecraft:{}",
+                    table[m.extra.variant as usize % table.len()]
+                )
+            }),
             components: horizon_client::mobs::finalize::variant_component(m)
                 .map(|(id, value)| (id.to_owned(), value))
                 .into_iter()
                 .collect(),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Mob(m.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Mob(m.id)),
             custom_name: m.custom_name_text.as_ref().map(Text::component),
             passengers,
+            targeted_entity: m.ai.target,
             nbt,
             team: self.mob_team_of(m).map(|t| t.name.clone()),
             ..Default::default()
@@ -1473,8 +1676,7 @@ impl Game<'_> {
                     // restrict it to the rewarded player.
                     let target = self.acting_player_uuid();
                     if let Some(id) = self.drop_stack_from_eyes(rest, false)
-                        && let Some(item) =
-                            self.dropped.iter_mut().rev().find(|d| d.id == id)
+                        && let Some(item) = self.dropped.iter_mut().rev().find(|d| d.id == id)
                     {
                         item.pickup_delay = 0;
                         item.target = Some(target);
@@ -2074,6 +2276,8 @@ impl Game<'_> {
         let mut offer = |t: Option<Target>, b: Aabb| {
             if let Some(t) = t
                 && let Some(d) = super::ray_box(eye, dir, 100.0, b)
+                && (d > 0.0
+                    || !matches!(t, Target::Mob(id) if self.mobs.iter().any(|m| m.id == id && !super::pick_entity::mob_can_be_picked_from_inside(m))))
                 && best.is_none_or(|(_, bd)| d < bd)
             {
                 best = Some((t, d));
@@ -2084,11 +2288,8 @@ impl Game<'_> {
                 offer(e.selector_target(), e.bounds());
             }
         });
-        let aabb = |(lo, hi): ([f64; 3], [f64; 3])| {
-            Aabb::new(
-                Vec3::new(lo[0], lo[1], lo[2]),
-                Vec3::new(hi[0], hi[1], hi[2]),
-            )
+        let aabb = |(l, h): ([f64; 3], [f64; 3])| {
+            Aabb::new(Vec3::new(l[0], l[1], l[2]), Vec3::new(h[0], h[1], h[2]))
         };
         for f in self.item_frames.iter() {
             offer(Some(Target::Frame(f.id)), aabb(f.bounds()));
@@ -2726,20 +2927,8 @@ impl Game<'_> {
         }
         // The queued toasts take the free slots in order; a challenge's own sound
         // plays once as it leaves the queue.
-        let mut used = self.toast_slots_used();
-        let mut challenge_sound = false;
-        for t in &mut self.adv.toasts {
-            if t.slot.is_some() {
-                continue;
-            }
-            let Some(slot) = (0..Self::TOAST_SLOTS).find(|s| used & (1 << s) == 0) else {
-                break;
-            };
-            used |= 1 << slot;
-            t.slot = Some(slot);
-            challenge_sound |= !t.is_recipe() && t.frame == Frame::Challenge;
-        }
-        if challenge_sound {
+        let used = self.toast_slots_used();
+        if admit_queued_toasts(&mut self.adv.toasts, used) {
             self.audio
                 .play("minecraft:ui.toast.challenge_complete", None, 1.0, 1.0);
         }
@@ -2753,17 +2942,20 @@ impl Game<'_> {
         }
     }
     /// The slots held by shown advancement, recipe, pack, narrator and insecure-chat toasts,
-    /// as bits.
+    /// as bits. While any enabled mod holds toasts, all slots report occupied so newly
+    /// queued toasts wait until the last holder releases.
     pub(super) fn toast_slots_used(&self) -> u32 {
         let packs = self.server_packs.toast_slots();
-        self.adv
+        let occupied = self
+            .adv
             .toasts
             .iter()
             .filter_map(|t| t.slot)
             .chain(packs)
             .chain(self.narrator_toast.as_ref().and_then(|t| t.slot))
             .chain(self.insecure_chat.toast.as_ref().and_then(|t| t.slot))
-            .fold(self.tutorial_toast_slots(), |used, slot| used | 1 << slot)
+            .fold(self.tutorial_toast_slots(), |used, slot| used | 1 << slot);
+        self.toast_holds.blocked_slots(occupied, Self::TOAST_SLOTS)
     }
     pub(super) fn add_advancement_toast(&mut self, mut toast: Toast) {
         let kind = if toast.is_recipe() {
@@ -2839,6 +3031,24 @@ impl Game<'_> {
         self.draw_item(batch, icon, x + 8.0, y + 8.0);
     }
 }
+/// Assign free slots in `0..Game::TOAST_SLOTS` to queued toasts in FIFO order.
+/// Returns whether any newly admitted toast is a challenge advancement (for its sound).
+fn admit_queued_toasts(toasts: &mut VecDeque<Toast>, mut used: u32) -> bool {
+    let mut challenge_sound = false;
+    for t in toasts {
+        if t.slot.is_some() {
+            continue;
+        }
+        let Some(slot) = (0..Game::TOAST_SLOTS).find(|s| used & (1 << s) == 0) else {
+            break;
+        };
+        used |= 1 << slot;
+        t.slot = Some(slot);
+        challenge_sound |= !t.is_recipe() && t.frame == Frame::Challenge;
+    }
+    challenge_sound
+}
+
 /// The toast's frame label and its colour (`AdvancementToast`: -30465, pink,
 /// for a challenge, else -256, yellow), packed as `hud::rgba` for the batch.
 fn toast_label(frame: Frame) -> (&'static str, u32) {
@@ -2977,8 +3187,48 @@ impl Game<'_> {
             self.adv.progress.criteria.remove(id);
             self.adv.progress.memo = None;
         }
-        for a in p.added {
-            list.retain(|o| o.id != a.id);
+        // `AdvancementTree.addAll`: repeated `tryInsert` passes over the
+        // added advancements. One inserts only once its parent is in the
+        // tree -- kept, or inserted earlier in this batch in any packet
+        // order -- so an advancement whose parent chain never reaches a
+        // root (absent, or below another uninserted advancement) stays
+        // out, logged, and its progress is unknown below.
+        let mut inserted: BTreeSet<String> = list.iter().map(|a| a.id.clone()).collect();
+        let mut accepted = vec![false; p.added.len()];
+        let mut pending: Vec<usize> = (0..p.added.len()).collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|&i| {
+                let ready = p.added[i]
+                    .parent
+                    .as_ref()
+                    .is_none_or(|parent| inserted.contains(parent));
+                if ready {
+                    inserted.insert(p.added[i].id.clone());
+                    accepted[i] = true;
+                }
+                !ready
+            });
+            if pending.len() == before {
+                break;
+            }
+        }
+        for &i in &pending {
+            let a = &p.added[i];
+            log::warn!(
+                "Couldn't add advancement {} as it's missing parent {}",
+                a.id,
+                a.parent.as_deref().unwrap_or_default()
+            );
+        }
+        for (a, insert) in p.added.into_iter().zip(accepted) {
+            if !insert {
+                continue;
+            }
+            if let Some(old) = list.iter().position(|o| o.id == a.id) {
+                list.remove(old);
+                positions.remove(old);
+            }
             let display = a.display.map(|d| adv::Display {
                 icon: self.remote_advancement_icon(d.icon),
                 title: tag_to_json(&d.title),
@@ -3024,6 +3274,7 @@ impl Game<'_> {
         let tree = self.adv.tree.clone();
         for (id, criteria) in p.progress {
             let Some(&i) = tree.by_id.get(&id) else {
+                log::warn!("Unknown advancement {id}");
                 continue;
             };
             // The client only shows whether a criterion is obtained, not when.
@@ -3116,8 +3367,7 @@ mod tests {
     fn reward_loot_remainder_drops_targeted_at_the_eyes_with_view_motion() {
         super::super::native_entity_refs::tests::with_game(|game| {
             let at = Vec3::new(8.5, 64.0, 8.5);
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap());
+            game.player = Some(horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap());
             game.yaw = 90.0;
             game.pitch = 0.0;
             for slot in &mut game.inventory {
@@ -3127,12 +3377,8 @@ mod tests {
             let uuid = game.acting_player_uuid();
             let eye = game.eye_position().unwrap();
             let mut random = game.player.as_ref().unwrap().random.clone();
-            let velocity = horizon_client::entities::drop_motion(
-                &mut random,
-                game.yaw,
-                game.pitch,
-                false,
-            );
+            let velocity =
+                horizon_client::entities::drop_motion(&mut random, game.yaw, game.pitch, false);
             let before = game.dropped.len();
             let advancement = adv::Advancement {
                 id: "test:reward_loot".to_owned(),
@@ -3397,16 +3643,18 @@ mod tests {
         let speed_two = serde_json::json!({"minecraft:speed": {"amplifier": 2}});
         assert!(!matches(&game, 32300, speed_two.clone()));
         game.mobs[0].add_effect_with("minecraft:speed", -1, 2, false, false);
-        assert_eq!(
-            game.mobs[0].extra.effects,
-            vec![horizon_client::mobs::StoredEffect {
-                show_icon: false,
-                ..horizon_client::mobs::StoredEffect::new("minecraft:speed", -1, 2)
-            }]
-        );
+        let mut expected = horizon_client::mobs::StoredEffect::new("minecraft:speed", -1, 2);
+        expected.show_icon = false;
+        assert_eq!(game.mobs[0].extra.effects, vec![expected]);
         assert_eq!(
             game.entity_view_of(Target::Mob(32300)).effects,
-            vec![("minecraft:speed".to_owned(), 2, -1)]
+            vec![adv::EffectView {
+                id: "minecraft:speed".into(),
+                amplifier: 2,
+                duration: -1,
+                ambient: false,
+                visible: false,
+            }]
         );
         assert!(matches(&game, 32300, speed_two));
         assert!(!matches(
@@ -3646,6 +3894,144 @@ mod tests {
                 "extra": ["\n", {"translate": "advancements.story.root.description"}],
             })
         );
+    }
+
+    #[test]
+    fn held_toasts_wait_in_the_queue_until_last_holder_releases_or_unloads() {
+        use crate::game::native_hooks::ToastHolds;
+        use mod_api::content::crash::{ModCall, enter_native_mod};
+        use mod_api::{Hooks, ModEntry};
+
+        struct DummyMod;
+        #[mod_api::__subscriptions]
+        impl Hooks for DummyMod {}
+
+        let call = |id: &'static str| ModCall {
+            id,
+            hook: "toast_hold_test",
+            part: None,
+        };
+        let challenge = |name: &str| Toast {
+            icon: ItemStack::new("minecraft:stone", 1),
+            frame: Frame::Challenge,
+            title: Text::translate("advancements.toast.challenge", &[]),
+            description: Some(Text::literal(name)),
+            slide: Slide::default(),
+            slot: None,
+            recipes: vec![],
+            changed: false,
+            last_changed: 0,
+        };
+        let occupied = |toasts: &VecDeque<Toast>| {
+            toasts
+                .iter()
+                .filter_map(|t| t.slot)
+                .fold(0u32, |used, slot| used | (1 << slot))
+        };
+
+        let holds = ToastHolds::default();
+        let admit = |toasts: &mut VecDeque<Toast>| {
+            let used = holds.blocked_slots(occupied(toasts), Game::TOAST_SLOTS);
+            admit_queued_toasts(toasts, used)
+        };
+        let mut toasts = VecDeque::new();
+        toasts.push_back(challenge("already_shown"));
+
+        let mods: mod_api::Mods = vec![
+            ModEntry::new("alpha", Box::new(DummyMod)),
+            ModEntry::new("beta", Box::new(DummyMod)),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            // Outside a mod call: refused and holds nothing.
+            assert!(!holds.set_for_current_mod(true));
+            assert!(!holds.is_held());
+
+            // Unknown mod: refused and holds nothing.
+            {
+                let _unknown = enter_native_mod(call("unknown"));
+                assert!(!holds.set_for_current_mod(true));
+            }
+            assert!(!holds.is_held());
+
+            // Admit one toast before holding: it takes slot 0.
+            assert!(admit(&mut toasts));
+            assert_eq!(toasts[0].slot, Some(0));
+
+            // Both mods hold independently.
+            {
+                let _alpha = enter_native_mod(call("alpha"));
+                assert!(holds.set_for_current_mod(true));
+            }
+            {
+                let _beta = enter_native_mod(call("beta"));
+                assert!(holds.set_for_current_mod(true));
+            }
+            assert!(holds.is_held());
+
+            // Newly queued toasts wait without taking slots while slot 0 stays shown.
+            toasts.push_back(challenge("first"));
+            toasts.push_back(challenge("second"));
+            assert!(!admit(&mut toasts));
+            assert_eq!(toasts[0].slot, Some(0));
+            assert_eq!(toasts[1].slot, None);
+            assert_eq!(toasts[2].slot, None);
+
+            // Releasing alpha keeps the hold because beta is still holding.
+            {
+                let _alpha = enter_native_mod(call("alpha"));
+                assert!(holds.set_for_current_mod(false));
+            }
+            assert!(holds.is_held());
+            assert!(!admit(&mut toasts));
+            assert_eq!(toasts[1].slot, None);
+            assert_eq!(toasts[2].slot, None);
+
+            // Releasing beta lets queued toasts enter free slots in FIFO order.
+            {
+                let _beta = enter_native_mod(call("beta"));
+                assert!(holds.set_for_current_mod(false));
+            }
+            assert!(!holds.is_held());
+            assert!(admit(&mut toasts));
+            assert_eq!(toasts[0].slot, Some(0));
+            assert_eq!(toasts[1].slot, Some(1));
+            assert_eq!(toasts[2].slot, Some(2));
+            assert_eq!(toasts[1].description.as_ref().unwrap().plain(), "first");
+            assert_eq!(toasts[2].description.as_ref().unwrap().plain(), "second");
+
+            // Disabling a holding mod releases its hold and does not resurrect it on re-enable.
+            {
+                let _alpha = enter_native_mod(call("alpha"));
+                assert!(holds.set_for_current_mod(true));
+            }
+            toasts.push_back(challenge("after_disable"));
+            assert!(!admit(&mut toasts));
+            assert_eq!(toasts[3].slot, None);
+
+            assert!(mod_api::__private::set_mod_enabled("alpha", false));
+            assert!(!holds.is_held());
+            assert!(admit(&mut toasts));
+            assert_eq!(toasts[3].slot, Some(3));
+            assert!(mod_api::__private::set_mod_enabled("alpha", true));
+            assert!(!holds.is_held());
+
+            // Hold with beta so we can verify unloading beta drops its hold.
+            {
+                let _beta = enter_native_mod(call("beta"));
+                assert!(holds.set_for_current_mod(true));
+            }
+            assert!(holds.is_held());
+        });
+
+        // After beta is unloaded (no longer in installed mods), its hold is released.
+        let without_beta: mod_api::Mods = vec![ModEntry::new("alpha", Box::new(DummyMod))].into();
+        mod_platform::testing::with_mods(without_beta, || {
+            toasts.push_back(challenge("after_unload"));
+            assert!(!holds.is_held());
+            assert!(admit(&mut toasts));
+            assert_eq!(toasts[4].slot, Some(4));
+        });
     }
 
     #[test]
@@ -4211,4 +4597,144 @@ pub(super) fn inventory_slots(
     slots.extend(armor.iter().rev().cloned());
     slots.push(offhand.clone());
     slots
+}
+
+#[cfg(test)]
+mod slots_tests {
+    use super::*;
+
+    /// `Player.getSlot`'s slots this view supplies: the inventory in its
+    /// vanilla ids, the hands and armour, the cursor and the 2x2 grid.
+    #[test]
+    fn player_slots_project_inventory_equipment_and_menu_slots() {
+        let mut inventory = vec![None; 36];
+        inventory[0] = Some(ItemStack::new("minecraft:bread", 2));
+        inventory[9] = Some(ItemStack::new("minecraft:diamond", 1));
+        let mut armor = [None, None, None, None];
+        armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+        armor[3] = Some(ItemStack::new("minecraft:iron_boots", 1));
+        let offhand = Some(ItemStack::new("minecraft:torch", 3));
+        let carried = Some(ItemStack::new("minecraft:stick", 1));
+        let mut craft = vec![None; 9];
+        craft[0] = Some(ItemStack::new("minecraft:oak_planks", 4));
+
+        let slots = player_slot_map(&inventory, 0, &armor, &offhand, &carried, &craft, 2);
+
+        assert_eq!(slots[&0].id, "minecraft:bread");
+        assert_eq!(slots[&9].id, "minecraft:diamond");
+        assert_eq!(slots[&98].id, "minecraft:bread");
+        assert_eq!(slots[&99].id, "minecraft:torch");
+        assert_eq!(slots[&100].id, "minecraft:iron_boots");
+        assert_eq!(slots[&101].id, "minecraft:air");
+        assert_eq!(slots[&103].id, "minecraft:iron_helmet");
+        assert_eq!(slots[&105].id, "minecraft:air");
+        assert_eq!(slots[&106].id, "minecraft:air");
+        assert_eq!(slots[&499].id, "minecraft:stick");
+        assert_eq!(slots[&500].id, "minecraft:oak_planks");
+        assert!(
+            !slots.contains_key(&200),
+            "the ender chest is not projected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod item_predicate_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct Nowhere;
+    impl adv::World for Nowhere {
+        fn dimension(&self) -> &str {
+            "minecraft:overworld"
+        }
+        fn weather(&self) -> (bool, bool) {
+            (false, false)
+        }
+        fn biome(&self, _: [i32; 3]) -> String {
+            String::new()
+        }
+        fn structures(&self, _: [i32; 3]) -> Vec<String> {
+            Vec::new()
+        }
+        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
+            ("minecraft:air".into(), BTreeMap::new())
+        }
+        fn fluid(&self, _: [i32; 3]) -> Option<String> {
+            None
+        }
+        fn can_see_sky(&self, _: [i32; 3]) -> bool {
+            true
+        }
+        fn light(&self, _: [i32; 3]) -> i32 {
+            15
+        }
+        fn smokey(&self, _: [i32; 3]) -> bool {
+            false
+        }
+        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+    fn stack(id: &str, components: &[(&str, serde_json::Value)]) -> ItemStack {
+        let mut s = ItemStack::new(id, 1);
+        for (k, v) in components {
+            s.data_mut()
+                .set_loot_component(k, &Some(horizon_client::scoreboard::json_to_tag(v)));
+        }
+        s
+    }
+    fn matches(predicate: &serde_json::Value, s: &ItemStack) -> bool {
+        adv::item(predicate, &item_view(s), &Nowhere)
+    }
+
+    /// `ItemPredicate.test` checks every part it reads: exact `components`
+    /// (`DataComponentExactPredicate`), `custom_data` given as an object
+    /// (`NbtPredicate` reads SNBT text or a structured tag) and
+    /// `stored_enchantments`. Skipping one let a plain stick pass the
+    /// Dungeons and Taverns chart and enchanted-book checks.
+    #[test]
+    fn item_predicates_read_components_custom_data_and_stored_enchantments() {
+        let chart = json!({
+            "components": {"minecraft:custom_model_data": {"strings": ["dnt:chart"]}},
+            "predicates": {"minecraft:custom_data": {"dnt_chart_bundle": false}}
+        });
+        let model = (
+            "minecraft:custom_model_data",
+            json!({"strings": ["dnt:chart"]}),
+        );
+        let map = |bundle: bool| {
+            stack(
+                "minecraft:filled_map",
+                &[
+                    model.clone(),
+                    ("minecraft:custom_data", json!({"dnt_chart_bundle": bundle})),
+                ],
+            )
+        };
+        assert!(matches(&chart, &map(false)));
+        assert!(!matches(&chart, &map(true)));
+        assert!(!matches(
+            &chart,
+            &stack("minecraft:filled_map", std::slice::from_ref(&model))
+        ));
+        assert!(!matches(&chart, &stack("minecraft:stick", &[])));
+
+        let stored = json!({"predicates": {"minecraft:stored_enchantments": [
+            {"enchantments": "minecraft:sharpness", "levels": {"min": 1, "max": 5}}
+        ]}});
+        let levels = json!({"minecraft:sharpness": 2});
+        let book = stack(
+            "minecraft:enchanted_book",
+            &[("minecraft:stored_enchantments", levels.clone())],
+        );
+        let sword = stack(
+            "minecraft:iron_sword",
+            &[("minecraft:enchantments", levels)],
+        );
+        assert!(matches(&stored, &book));
+        assert!(!matches(&stored, &sword));
+        assert!(!matches(&stored, &stack("minecraft:stick", &[])));
+    }
 }

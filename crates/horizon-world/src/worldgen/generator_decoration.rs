@@ -94,6 +94,11 @@ fn possible_biomes(source: &ResolvedBiomeSource) -> Vec<String> {
             .map(|(_, name)| name.clone())
             .collect(),
         ResolvedBiomeSource::Regions(source) => source.biomes().map(str::to_owned).collect(),
+        // Preserve the parent's feature order, including when the mapper is an identity.
+        ResolvedBiomeSource::Mapped(base, mapper) => possible_biomes(base)
+            .into_iter()
+            .chain(mapper.additions().iter().cloned())
+            .collect(),
         ResolvedBiomeSource::End(source) => [
             &source.center,
             &source.highlands,
@@ -1701,6 +1706,15 @@ impl PlacementContext for World<'_> {
     ) -> Result<(), PlacementQueryError> {
         self.region.schedule_block_tick(position, block, delay)
     }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Result<bool, PlacementQueryError> {
+        // Read the stored quart directly. biome_identity applies the block-position zoom.
+        let biome = self.region.noise_biome(&self.biomes, quart)?;
+        let name = self
+            .biome_names
+            .get(biome.0 as usize)
+            .ok_or_else(|| query("unknown biome in the generation palette"))?;
+        Ok(name.as_ref() == id)
+    }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
@@ -1839,10 +1853,11 @@ fn set_feature_bit(bits: &mut Vec<u64>, feature: FeatureIdentity) {
     bits[word] |= 1 << (feature.0 % 64);
 }
 /// Vanilla 26.3 `Biome.shouldFreeze` / `warmEnoughToRain` /
-/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and
-/// `y <= sea_level + 17`, height cooling is not applied, so temperature is
-/// identically `base_temperature` (`>= 0.15_f32` is `false` for `< 0.15_f32`
-/// or `NaN`). Note `shouldFreeze` intentionally ignores `has_precipitation`.
+/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and `y`
+/// is at or below `snow_line::height_cooling_start` (`sea_level + 17`), height
+/// cooling is not applied, so temperature is identically `base_temperature`
+/// (`>= 0.15_f32` is `false` for `< 0.15_f32` or `NaN`). Note `shouldFreeze`
+/// intentionally ignores `has_precipitation`.
 #[inline]
 pub(crate) fn cannot_freeze_fast(
     settings: BiomeTemperatureSettings,
@@ -1851,7 +1866,7 @@ pub(crate) fn cannot_freeze_fast(
 ) -> bool {
     settings.modifier == TemperatureModifier::None
         && settings.base_temperature >= 0.15_f32
-        && y <= sea_level.wrapping_add(17)
+        && y <= super::snow_line::height_cooling_start(sea_level)
 }
 
 /// Vanilla 26.3 `Biome.shouldSnow` checks

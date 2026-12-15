@@ -401,6 +401,11 @@ pub struct NativeFrame {
     shadow_camera: Option<horizon_shaders::Shadow>,
     /// `[sky] sun_path_rotation`, degrees: the tilt of the sun's and moon's path.
     sun_path_rotation: f32,
+    /// This frame's `shadow_view_proj` (`write`), the Shadow Cache's key.
+    pub(super) shadow_view_proj: [[f32; 4]; 4],
+    /// The pack's terrain shadow can be kept (no `[vertex]` or `[displacement]`): with the
+    /// Shadow Cache on, its light moves in steps (`pack_uniforms::native_light`).
+    pub(super) shadow_keepable: bool,
     /// `[sky] moon_period`, days, while its option is on: the pack's moon keeps its own orbit.
     moon_period: Option<f32>,
     /// Whether the pack's material reads `reflection` (`NativePack::new`): else no mirror
@@ -554,7 +559,7 @@ impl NativeFrame {
         lights: super::block_light::LightTable,
         pbr: Option<&[wgpu::Texture; 2]>,
         linear: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Native shader pack frame"),
             size: size_of::<FrameInputs>() as u64,
@@ -598,10 +603,12 @@ impl NativeFrame {
         ];
         entries.extend(block_light_entries);
         entries.extend(pack_texture_entries(&textures));
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Native shader pack frame"),
-            entries: &entries,
-        });
+        let layout = super::native_pack::checked(device, || {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Native shader pack frame"),
+                entries: &entries,
+            })
+        })?;
         let surface = surface_target(device, [1, 1]);
         let surface_view = surface.create_view(&Default::default());
         let opaque_depth = depth_copy(device, [1, 1]);
@@ -660,7 +667,7 @@ impl NativeFrame {
             &pbr,
             &[],
         );
-        Self {
+        Ok(Self {
             textures,
             block_light,
             ray_lights: None,
@@ -679,6 +686,8 @@ impl NativeFrame {
             shadow_map,
             shadow_camera: shadow.map(super::native_shadow::camera),
             sun_path_rotation: 0.0,
+            shadow_view_proj: [[0.0; 4]; 4],
+            shadow_keepable: false,
             moon_period: None,
             reflects: false,
             reads_opaque: false,
@@ -696,7 +705,7 @@ impl NativeFrame {
             start: std::time::Instant::now(),
             frames: 0,
             wetness: (0.0, None),
-        }
+        })
     }
 
     /// Tilts the sun's and moon's path by `degrees` (`[sky] sun_path_rotation`): the shadow
@@ -724,7 +733,7 @@ impl NativeFrame {
     pub fn shadow_view(&self, frame: &Frame) -> Option<super::external::ShadowView> {
         let camera = self.shadow_camera.as_ref()?;
         let moon = moon_angle(frame, self.moon_period);
-        let light = super::pack_uniforms::moon_light(frame, camera, moon);
+        let light = super::pack_uniforms::native_light(frame, camera, moon, self.shadow_keepable);
         Some(super::external::ShadowView {
             cull: super::pack_uniforms::shadow_culling_at(light, frame.camera, camera),
             light,
@@ -1008,7 +1017,15 @@ impl NativeFrame {
         let shadow = self.shadow_camera.as_ref();
         let sky = (self.sun_path_rotation, self.moon_period);
         let mut inputs = frame_inputs(frame, size, self.lens, seconds, index, shadow, sky);
+        if let Some(s) = shadow.filter(|_| self.shadow_keepable && frame.shadow_cache) {
+            let moon = moon_angle(frame, self.moon_period);
+            let light = super::pack_uniforms::native_light(frame, s, moon, true);
+            inputs.light_direction = light.to_array();
+            inputs.shadow_view_proj =
+                super::pack_uniforms::shadow_culling_at(light, frame.camera, s).to_cols_array_2d();
+        }
         inputs.wetness = self.wetness.0;
+        self.shadow_view_proj = inputs.shadow_view_proj;
         inputs.full_lightmap = self.full_lightmap;
         inputs.jitter = self.jitter;
         if let Some(distance) = self.ray_distance {
@@ -1295,32 +1312,33 @@ impl NativePost {
             }));
         let (stages, kept) =
             kept::chain_cancellable(device, manifest, stages, &entries, constants, cancel)?;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Native shader pack post"),
-            entries: &entries,
-        });
+        let layout = super::native_pack::checked(device, || {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Native shader pack post"),
+                entries: &entries,
+            })
+        })?;
         let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] = Default::default();
         groups[GROUP as usize] = Some(&layout);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Native shader pack post"),
-            bind_group_layouts: &groups,
-            ..Default::default()
-        });
+        let pipeline_layout = super::native_pack::checked(device, || {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Native shader pack post"),
+                bind_group_layouts: &groups,
+                ..Default::default()
+            })
+        })?;
         let mut passes = Vec::with_capacity(stages.len());
         for (i, stage) in stages.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(BuildError::Cancelled);
             }
-            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
             let target = kept::target(&kept, plan[i].writes);
             let layout = kept::pass(&kept, Some(i)).map_or(&pipeline_layout, |p| &p.pipeline);
             let label = &stage.label;
-            let pipeline = post_pipeline(device, label, layout, stage.module, constants, target);
-            let internal = pollster::block_on(internal.pop());
-            if let Some(e) = internal.or(pollster::block_on(validation.pop())) {
-                return Err(BuildError::Refused(format!("{}: {e}", stage.file)));
-            }
+            let pipeline = super::native_pack::checked(device, || {
+                post_pipeline(device, label, layout, stage.module, constants, target)
+            })
+            .map_err(|e| BuildError::Refused(format!("{}: {e}", stage.file)))?;
             passes.push((stage.label, pipeline));
         }
         if cancel.load(Ordering::Relaxed) {
@@ -1334,22 +1352,19 @@ impl NativePost {
         let module = naga::front::wgsl::parse_str(&source)
             .map_err(|e| BuildError::Refused(format!("{file}: {}", e.emit_to_string(&source))))?;
         let present = present_constants(&module, constants);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Tonemap"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-        });
-        let stages = (
-            Some(&pipeline_layout),
-            "horizon_vs_tonemap",
-            "horizon_fs_tonemap",
-        );
-        let pipeline = fullscreen_pipeline(device, "Tonemap", &module, stages, format, &present);
-        let internal = pollster::block_on(internal.pop());
-        if let Some(e) = internal.or(pollster::block_on(validation.pop())) {
-            return Err(BuildError::Refused(format!("{file}: {e}")));
-        }
+        let pipeline = super::native_pack::checked(device, || {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Tonemap"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+            });
+            let stages = (
+                Some(&pipeline_layout),
+                "horizon_vs_tonemap",
+                "horizon_fs_tonemap",
+            );
+            fullscreen_pipeline(device, "Tonemap", &module, stages, format, &present)
+        })
+        .map_err(|e| BuildError::Refused(format!("{file}: {e}")))?;
         let display = Display {
             decoder: frame.decoder.clone(),
             label: tonemap.map(|s| s.label.clone()),
@@ -1964,6 +1979,30 @@ pub fn frame_inputs(
             [0.0; 3]
         },
         end_flash: pack.end_flash,
+        lightning: frame
+            .lightning
+            .bolts
+            .iter()
+            .map(|bolt| glam::DVec3::from_array(bolt.at) - frame.camera)
+            .map(|offset| (offset.length_squared(), offset))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map_or([0.0; 4], |(_, offset)| {
+                offset.as_vec3().extend(1.0).to_array()
+            }),
+        boss_battle: boss_battle(pack.boss_battle),
+        boss_battle_padding: [0; 3],
+    }
+}
+
+/// Maps Iris's `bossBattle` code (`0` none, `1` custom, `2` dragon, `3` wither, `4` raid)
+/// to Shader API 0.2's `frame.boss_battle` (`0` none, `1` dragon, `2` wither, `3` raid, `4` other).
+fn boss_battle(iris_kind: i32) -> u32 {
+    match iris_kind {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        _ => 4,
     }
 }
 
@@ -2247,6 +2286,31 @@ mod tests {
     }
 
     #[test]
+    fn lightning_frame_input_selects_the_nearest_bolt_foot_in_world_axes() {
+        let bolts = [
+            crate::gfx::lightning::Bolt {
+                at: [20_000_001.25, 120.0, -10.0],
+                seed: 0,
+            },
+            crate::gfx::lightning::Bolt {
+                at: [20_000_004.25, 64.0, -13.0],
+                seed: 1,
+            },
+        ];
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        frame.camera = glam::DVec3::new(20_000_000.5, 65.5, -10.5);
+        frame.yaw = 45.0;
+        frame.lightning.bolts = &bolts;
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.lightning, [3.75, -1.5, -2.5, 1.0]);
+
+        frame.lightning.bolts = &[];
+        let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.lightning, [0.0; 4]);
+    }
+
+    #[test]
     fn end_flash_frame_inputs_are_world_space_and_clear_between_flashes() {
         let hud = crate::hud::HudBatch::scratch([4, 4]);
         let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
@@ -2264,6 +2328,18 @@ mod tests {
         let inputs = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
         assert_eq!(inputs.end_flash, 0.0);
         assert_eq!(inputs.end_flash_direction, [0.0; 3]);
+    }
+
+    #[test]
+    fn boss_battle_maps_iris_codes_to_shader_api_codes() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        for (iris, expected) in [(0, 0), (2, 1), (3, 2), (4, 3), (1, 4)] {
+            frame.pack.boss_battle = iris;
+            let inputs =
+                super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+            assert_eq!(inputs.boss_battle, expected, "iris bossBattle={iris}");
+        }
     }
 
     #[test]
@@ -2411,7 +2487,7 @@ mod tests {
         let hud = crate::hud::HudBatch::scratch([4, 4]);
         let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
         let mut native =
-            NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+            NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false).unwrap();
         frame.pack.still_ticks = Some(47_811);
         frame.pack.eye_light = [0, 15];
         frame.pack.rain = 1.0;
@@ -2459,7 +2535,9 @@ mod tests {
             },
         );
         let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
-        let new = || NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+        let new = || {
+            NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false).unwrap()
+        };
         let (mut used, mut fresh) = (new(), new());
         frame.pack.rain = 1.0;
         frame.pack.eye_light = [12, 3];
@@ -2597,7 +2675,8 @@ api = \"0.2\"
     /// A pack's frame with nothing but an SDR display written (`headroom` 1): the tonemap
     /// holds the picture to the headroom, and a zeroed buffer has none.
     fn sdr_frame(device: &wgpu::Device, queue: &wgpu::Queue) -> NativeFrame {
-        let frame = NativeFrame::new(device, None, Vec::new(), Default::default(), None, false);
+        let frame =
+            NativeFrame::new(device, None, Vec::new(), Default::default(), None, false).unwrap();
         let inputs = FrameInputs {
             headroom: 1.0,
             ..Default::default()
@@ -3168,7 +3247,8 @@ api = \"0.2\"
                 .partition(|s| s.kind == StageKind::Post);
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let frame =
-                NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+                NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false)
+                    .unwrap();
             let inputs = FrameInputs {
                 headroom: 1.0,
                 ..Default::default()
@@ -3758,7 +3838,7 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
         let hud = crate::hud::HudBatch::scratch([4, 4]);
         let frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
         let mut native =
-            NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+            NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false).unwrap();
         let fields = |i: &FrameInputs| (i.hdr, i.headroom, i.paper_white, i.peak, i.black_level);
         assert_eq!(
             fields(&native.next_inputs(&frame, [4, 4], SDR)),
@@ -3823,7 +3903,8 @@ fn tonemap(input: TonemapInput) -> vec3<f32> {
             let tonemap = report.stages.iter().find(|s| s.kind == StageKind::Tonemap);
             let format = wgpu::TextureFormat::Rgba16Float;
             let frame =
-                NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+                NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false)
+                    .unwrap();
             let inputs = FrameInputs {
                 hdr: u32::from(hdr),
                 headroom: if hdr { headroom } else { 1.0 },

@@ -169,7 +169,7 @@ impl Game<'_> {
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
     fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
-        let Some(map) = self.maps.data.get(&id) else {
+        let Some(map) = self.maps.data.get(id) else {
             return;
         };
         for d in map.decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
@@ -220,6 +220,30 @@ impl Game<'_> {
                 [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
                 u32::MAX,
             );
+            if let Some(name) = &d.name
+                && let Ok(text) = horizon_client::api_text::to_engine(name)
+            {
+                let f = self.gui.atlas.font.width_text(&text);
+                if f > 0.0 {
+                    let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
+                    let mut temp = HudBatch::scratch([1, 1]);
+                    temp.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
+                    batch.patches.extend(temp.patches);
+                    let tm = glam::Mat4::from_translation(glam::Vec3::new(
+                        x + (f32::from(d.x) / 2.0 + 64.0) * scale,
+                        y + (f32::from(d.y) / 2.0 + 64.0 + 4.0) * scale,
+                        0.0,
+                    )) * glam::Mat4::from_scale(glam::Vec3::splat(scale * f1));
+                    for quad in temp.vertices.as_chunks::<6>().0 {
+                        let corners = [quad[0], quad[1], quad[2], quad[5]].map(|v| {
+                            let p = tm.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], 0.0));
+                            [p.x, p.y]
+                        });
+                        let uvs = [quad[0].uv, quad[1].uv, quad[2].uv, quad[5].uv];
+                        batch.quad(corners, uvs, quad[0].color);
+                    }
+                }
+            }
         }
     }
 }
@@ -339,6 +363,7 @@ mod tests {
                 game.register_made_maps(maps);
                 let original = game.map(source).unwrap();
                 assert_eq!((original.scale, original.center), (0, [0, 0]));
+                drop(original);
                 let derived = game.map(source + 1).unwrap();
                 assert_eq!((derived.scale, derived.center), (1, [64, 64]));
             }

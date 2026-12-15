@@ -436,6 +436,26 @@ pub enum MotionEvent {
     /// around a drowning player (8, or the count a mod set).
     Drown(i32),
 }
+/// `DedicatedServer.isUnderSpawnProtection`'s square for one body: the
+/// world spawn and its radius. The game only sets it in the spawn's own
+/// dimension (see `Game::acting_spawn_protection`), so a body carrying one
+/// is under spawn protection exactly inside it: a square in x/z, any y
+/// (`MinecraftServer.isUnderSpawnProtection`'s chebyshev distance).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnProtection {
+    pub spawn: [i32; 3],
+    pub radius: i32,
+}
+impl SpawnProtection {
+    pub fn contains(&self, position: BlockPos) -> bool {
+        self.radius > 0
+            && position
+                .x
+                .abs_diff(self.spawn[0])
+                .max(position.z.abs_diff(self.spawn[2]))
+                <= self.radius as u32
+    }
+}
 #[derive(Clone)]
 pub struct PlayerMotion {
     /// Entity-owned random stream, independent of the level. Like mobs, a new
@@ -448,6 +468,9 @@ pub struct PlayerMotion {
     /// swimming is not left in the swimming box in the seat (#4427).
     pub is_passenger: bool,
     pub fire_ticks: i32,
+    pub silent: bool,
+    pub glowing: bool,
+    pub no_gravity: bool,
     pub air: i32,
     pub respiration: i32,
 
@@ -624,6 +647,12 @@ pub struct PlayerMotion {
     /// The level's world border, whose walls stop the player's movement
     /// from inside (the game keeps it current; None: no border).
     pub border: Option<horizon_core::geometry::border::BorderGeometry>,
+    /// This body's spawn-protection square, set by the game for the acting
+    /// player's turn or tick as it sets `border` (`None` for an operator,
+    /// the integrated server's own player and client prediction, none of
+    /// which vanilla's dedicated server ever holds back). Landing reads it
+    /// (`FarmlandBlock.fallOn`, `TurtleEggBlock.canDestroyEgg`).
+    pub spawn_protection: Option<SpawnProtection>,
     /// A mod's boxes in which the level's blocks don't stop this player (arismoko/horizon#3717).
     pub collision_exclusions: horizon_world::collision_exclusions::CollisionExclusions,
     /// Where its moves' collisions looked for blocks while something keeps them (the anticheat's
@@ -679,6 +708,16 @@ impl PlayerMotion {
                 .and_then(|t| crate::save::number(t.get("invulnerable_time")))
                 .unwrap_or(0) as i32;
             self.fall_distance = level.fall_distance;
+            // ServerPlayer.readAdditionalSaveData:
+            // `getBooleanOr("spawn_extra_particles_on_fall", false)` (byte
+            // value), so a launch saved mid-flight still throws its extra
+            // fall particles.
+            self.spawn_extra_particles_on_fall = level
+                .player_fall_particles
+                .or_else(|| {
+                    extra.map(|t| crate::entity_nbt::flag(t, "spawn_extra_particles_on_fall"))
+                })
+                .unwrap_or(false);
             // LivingEntity.readAdditionalSaveData: the impulse context, so a launch
             // saved mid-air still measures its fall from the impact point.
             self.impulse = crate::save::saved_impulse(extra);

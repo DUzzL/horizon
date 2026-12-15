@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[path = "mesh_autotune_bench.rs"]
+mod bench;
+
 /// Shared wall-clock deadline for optional startup calibration (submissions + readbacks).
 const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -22,16 +25,101 @@ const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// - unset / `"auto"`: load cached profile or calibrate on cache miss
 /// - `"default"`: skip calibration and use analytical default
 /// - `"rebench"`: ignore cached profile, recalibrate, and overwrite cache
-/// - `"<slice_quads>,<wg_size>,<cull|nocull>"`: force a specific config (e.g. `"8,16,cull"` or
-///   `"16,32,nocull"`; requires `slice_quads <= wg_size <= 2 * slice_quads`)
+/// - `"<slice_quads>,<wg_size>,<cull|nocull>[,<hiz|nohiz>]"`: force a specific config
+///   (e.g. `"8,16,cull"`, `"16,32,nocull"`, or `"16,16,nocull,nohiz"`;
+///   requires `slice_quads <= wg_size <= 2 * slice_quads`)
 pub const TUNE_ENV_VAR: &str = "HORIZON_MESH_TUNE";
 
 /// Bump whenever mesh shader WGSL or autotuner parameter semantics change so stale
 /// cached profiles automatically recalibrate.
-pub const SHADER_REVISION: &str = "slice-c-v1";
+pub const SHADER_REVISION: &str = "slice-d-v2";
 
 /// Profile JSON schema version.
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
+
+/// Mesh shaders must beat the MDI baseline by at least 5% (`mesh * 100 <= mdi * 95`) for
+/// `TerrainPipelineMode::Auto` to switch away from MDI.
+const MESH_WIN_THRESHOLD_NUM: u128 = 95;
+const MESH_WIN_THRESHOLD_DEN: u128 = 100;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Solid-terrain pipeline chosen by the backend-level autotuner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerrainBackend {
+    /// Standard per-section multi-draw indirect (MDI) terrain pipeline (`vs_section_opaque`).
+    #[default]
+    Mdi,
+    /// Single-list flat pulled terrain pipeline (`vs_section_flat_opaque`, `gfx/flat.rs`).
+    Flat,
+    /// Direct hardware mesh-shader terrain pipeline (`ms_terrain`).
+    Mesh,
+}
+
+impl TerrainBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mdi => "mdi",
+            Self::Flat => "flat",
+            Self::Mesh => "mesh",
+        }
+    }
+
+    pub fn auto_pick(self) -> crate::graphics::MeshPipelineAutoPick {
+        match self {
+            Self::Mdi => crate::graphics::MeshPipelineAutoPick::Mdi,
+            Self::Flat => crate::graphics::MeshPipelineAutoPick::Flat,
+            Self::Mesh => crate::graphics::MeshPipelineAutoPick::Mesh,
+        }
+    }
+}
+
+/// Selects the fastest measured solid-terrain backend across `{Mdi, Flat, Mesh}` with a 5%
+/// hysteresis threshold favoring `Mdi` (preventing noisy flips when timings are within noise).
+pub fn choose_backend(
+    best_mesh_ns: Option<u64>,
+    mdi_baseline_ns: Option<u64>,
+    flat_baseline_ns: Option<u64>,
+) -> TerrainBackend {
+    let mdi = mdi_baseline_ns.filter(|&ns| ns > 0);
+    let flat = flat_baseline_ns.filter(|&ns| ns > 0);
+    let mesh = best_mesh_ns.filter(|&ns| ns > 0);
+
+    let beats_mdi = |cand: u64| match mdi {
+        Some(m) => {
+            u128::from(cand) * MESH_WIN_THRESHOLD_DEN <= u128::from(m) * MESH_WIN_THRESHOLD_NUM
+        }
+        None => false,
+    };
+
+    match (
+        mesh.filter(|&ns| beats_mdi(ns)),
+        flat.filter(|&ns| beats_mdi(ns)),
+    ) {
+        (Some(m_ns), Some(f_ns)) => {
+            if m_ns <= f_ns {
+                TerrainBackend::Mesh
+            } else {
+                TerrainBackend::Flat
+            }
+        }
+        (Some(_), None) => TerrainBackend::Mesh,
+        (None, Some(_)) => TerrainBackend::Flat,
+        (None, None) => TerrainBackend::Mdi,
+    }
+}
+
+/// Selects two-phase mesh Hi-Z occlusion when measured faster than single-pass mesh rendering
+/// (or defaults to `true` when Hi-Z timing could not be measured).
+pub fn choose_hiz(hiz_on_ns: Option<u64>, hiz_off_ns: Option<u64>) -> bool {
+    match (hiz_on_ns, hiz_off_ns) {
+        (Some(on), Some(off)) if on > 0 && off > 0 => on < off,
+        _ => true,
+    }
+}
 
 /// Estimated per-vertex LDS footprint of `TerrainWire` in `terrain_mesh.wgsl` (bytes).
 const TERRAIN_WIRE_BYTES: u32 = 96;
@@ -42,7 +130,7 @@ const MESH_PRIMITIVE_BYTES: u32 = 16;
 /// Fixed overhead of `TerrainMeshOutput` counts/padding in LDS (bytes).
 const MESH_OUTPUT_HEADER_BYTES: u32 = 16;
 
-/// Tunable direct mesh shader shape and primitive-culling toggle.
+/// Tunable direct mesh shader shape, primitive-culling, and Hi-Z occlusion toggle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MeshTuneConfig {
     /// Quads emitted per mesh workgroup (`8`, `16`, or `32`).
@@ -51,6 +139,10 @@ pub struct MeshTuneConfig {
     pub workgroup_size: u32,
     /// Enable `@builtin(cull_primitive)` conservative frustum/backface/sub-pixel culling.
     pub primitive_cull: bool,
+    /// Enable two-phase reversed-Z Hi-Z meshlet occlusion culling (`false` when Hi-Z is measured
+    /// slower than single-pass mesh rendering or explicitly disabled via `nohiz`).
+    #[serde(default = "default_true")]
+    pub use_hiz: bool,
 }
 
 impl Default for MeshTuneConfig {
@@ -59,6 +151,7 @@ impl Default for MeshTuneConfig {
             slice_quads: 16,
             workgroup_size: 32,
             primitive_cull: false,
+            use_hiz: true,
         }
     }
 }
@@ -78,16 +171,24 @@ impl MeshTuneConfig {
             slice_quads: sq,
             workgroup_size: wg,
             primitive_cull: false,
+            use_hiz: true,
         }
     }
 
-    /// Creates a config with explicit `(slice_quads, workgroup_size, primitive_cull)`.
+    /// Creates a config with explicit `(slice_quads, workgroup_size, primitive_cull)` and Hi-Z on.
     pub const fn with_params(slice_quads: u32, workgroup_size: u32, primitive_cull: bool) -> Self {
         Self {
             slice_quads,
             workgroup_size,
             primitive_cull,
+            use_hiz: true,
         }
+    }
+
+    /// Returns a copy with `use_hiz` updated.
+    pub const fn with_hiz(mut self, use_hiz: bool) -> Self {
+        self.use_hiz = use_hiz;
+        self
     }
 
     /// Returns `true` when the parameter tuple is structurally valid for `terrain_mesh.wgsl`.
@@ -127,28 +228,42 @@ impl MeshTuneConfig {
         64u32.div_ceil(self.slice_quads)
     }
 
+    /// Conservative output-memory byte estimate for a mesh output struct whose per-vertex
+    /// payload is `wire_bytes` bytes.
+    pub const fn estimated_output_bytes(self, wire_bytes: u32) -> u32 {
+        self.max_vertices()
+            .saturating_mul(wire_bytes)
+            .saturating_add(self.max_primitives().saturating_mul(MESH_PRIMITIVE_BYTES))
+            .saturating_add(MESH_OUTPUT_HEADER_BYTES)
+    }
+
+    /// Returns `true` when this slice shape's estimated mesh output struct with `wire_bytes`
+    /// per vertex fits within `max_mesh_output_memory_size` bytes.
+    pub const fn fits_output(self, wire_bytes: u32, max_mesh_output_memory_size: u32) -> bool {
+        self.estimated_output_bytes(wire_bytes) <= max_mesh_output_memory_size
+    }
+
     /// Conservative LDS byte estimate for `ms_terrain`'s `var<workgroup> terrain_mesh_out`.
+    #[allow(dead_code)]
     pub const fn estimated_lds_bytes(self) -> u32 {
-        self.max_vertices() * TERRAIN_WIRE_BYTES
-            + self.max_primitives() * MESH_PRIMITIVE_BYTES
-            + MESH_OUTPUT_HEADER_BYTES
+        self.estimated_output_bytes(TERRAIN_WIRE_BYTES)
     }
 
-    /// Short display tag (e.g. `8x16+cull`).
+    /// Short display tag (e.g. `8x16+cull` or `16x16+nocull+nohiz`).
     pub fn tag(self) -> String {
-        format!(
-            "{}x{}+{}",
-            self.slice_quads,
-            self.workgroup_size,
-            if self.primitive_cull {
-                "cull"
-            } else {
-                "nocull"
-            }
-        )
+        let cull = if self.primitive_cull {
+            "cull"
+        } else {
+            "nocull"
+        };
+        if self.use_hiz {
+            format!("{}x{}+{cull}", self.slice_quads, self.workgroup_size)
+        } else {
+            format!("{}x{}+{cull}+nohiz", self.slice_quads, self.workgroup_size)
+        }
     }
 
-    /// Parses `"<slice_quads>,<wg_size>,<cull|nocull>"` (case-insensitive).
+    /// Parses `"<slice_quads>,<wg_size>,<cull|nocull>[,<hiz|nohiz>]"` (case-insensitive).
     pub fn parse_override(raw: &str) -> Option<Self> {
         let mut parts = raw.split(',').map(str::trim);
         let sq: u32 = parts.next()?.parse().ok()?;
@@ -158,10 +273,18 @@ impl MeshTuneConfig {
             "nocull" | "false" | "0" | "off" => false,
             _ => return None,
         };
+        let use_hiz = match parts.next() {
+            None => true,
+            Some(tok) => match tok.to_ascii_lowercase().as_str() {
+                "hiz" | "true" | "1" | "on" => true,
+                "nohiz" | "false" | "0" | "off" => false,
+                _ => return None,
+            },
+        };
         if parts.next().is_some() {
             return None;
         }
-        let cfg = Self::with_params(sq, wg, cull);
+        let cfg = Self::with_params(sq, wg, cull).with_hiz(use_hiz);
         cfg.is_valid().then_some(cfg)
     }
 
@@ -206,7 +329,7 @@ impl TuneDirective {
                     }
                     log::warn!(
                         "Horizon mesh autotune: ignoring invalid {TUNE_ENV_VAR}={val:?} \
-                         (expected auto|default|rebench|<8|16|32>,<16|32|64>,<cull|nocull> \
+                         (expected auto|default|rebench|<8|16|32>,<16|32|64>,<cull|nocull>[,<hiz|nohiz>] \
                          with slice_quads <= wg_size <= 2 * slice_quads)"
                     );
                 }
@@ -244,6 +367,16 @@ pub struct TuneProfile {
     pub device_key: String,
     pub adapter_name: String,
     pub winner: MeshTuneConfig,
+    #[serde(default)]
+    pub recommended_backend: TerrainBackend,
+    #[serde(default)]
+    pub mdi_baseline_ns: Option<u64>,
+    #[serde(default)]
+    pub flat_baseline_ns: Option<u64>,
+    #[serde(default)]
+    pub hiz_on_ns: Option<u64>,
+    #[serde(default)]
+    pub hiz_off_ns: Option<u64>,
     pub calibration_ms: u64,
     pub candidates: Vec<CandidateTiming>,
 }
@@ -351,7 +484,10 @@ pub fn config_fits_limits(cfg: MeshTuneConfig, limits: &wgpu::Limits) -> bool {
     if cfg.max_primitives() > limits.max_mesh_output_primitives {
         return false;
     }
-    if cfg.estimated_lds_bytes() > limits.max_compute_workgroup_storage_size {
+    if !cfg.fits_output(
+        TERRAIN_WIRE_BYTES,
+        limits.max_compute_workgroup_storage_size,
+    ) {
         return false;
     }
     if cfg.workgroup_size > limits.max_mesh_invocations_per_workgroup {
@@ -451,24 +587,86 @@ fn resolve_forced_config(
     analytical_default(limits, info).map(|fallback| (fallback, "env-override-fallback"))
 }
 
-/// Result of resolving the active [`MeshTuneConfig`] at renderer startup.
+/// Result of resolving the active [`MeshTuneConfig`] and preferred backend at startup.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct TuneOutcome {
     pub config: MeshTuneConfig,
+    pub recommended_backend: TerrainBackend,
+    pub mdi_baseline_ns: Option<u64>,
+    pub flat_baseline_ns: Option<u64>,
+    pub hiz_on_ns: Option<u64>,
+    pub hiz_off_ns: Option<u64>,
     pub source: &'static str,
     pub calibration_ms: u64,
     pub candidates: Vec<CandidateTiming>,
 }
 
-/// Resolves the best [`MeshTuneConfig`] for `device`:
+/// Measurements collected by [`bench::benchmark_candidates`].
+#[derive(Clone, Debug, Default)]
+pub(in crate::gfx) struct BenchmarkReport {
+    /// Sweep timings across pruned mesh candidates (used to select the winning mesh config).
+    pub candidates: Vec<CandidateTiming>,
+    /// Selected mesh candidate and its balanced shootout median, when Mesh ran in the shootout.
+    pub mesh_shootout: Option<CandidateTiming>,
+    /// Whether the balanced 3x3 shootout finished all slots before the calibration deadline.
+    pub shootout_complete: bool,
+    pub mdi_baseline_ns: Option<u64>,
+    pub flat_baseline_ns: Option<u64>,
+    pub hiz_on_ns: Option<u64>,
+    pub hiz_off_ns: Option<u64>,
+}
+
+/// Pure decision derived from a [`BenchmarkReport`]: keeps sweep-based mesh config selection
+/// separate from shootout-based backend comparison and cache eligibility.
+struct ReportDecision {
+    selected_mesh_cfg: Option<MeshTuneConfig>,
+    mesh_shootout_ns: Option<u64>,
+    recommended_backend: TerrainBackend,
+    comparison_complete: bool,
+}
+
+fn resolve_report_decision(
+    report: &BenchmarkReport,
+    mesh_enabled: bool,
+    has_mdi: bool,
+    has_flat: bool,
+) -> ReportDecision {
+    let best_sweep = report.candidates.iter().min_by_key(|r| r.median_gpu_ns);
+    let selected_mesh_cfg = report
+        .mesh_shootout
+        .as_ref()
+        .or(best_sweep)
+        .map(|b| b.config);
+    let mesh_shootout_ns = report.mesh_shootout.as_ref().map(|b| b.median_gpu_ns);
+    let recommended_backend = choose_backend(
+        mesh_shootout_ns,
+        report.mdi_baseline_ns,
+        report.flat_baseline_ns,
+    );
+    let comparison_complete = report.shootout_complete
+        && (!mesh_enabled || report.mesh_shootout.is_some())
+        && (!has_mdi || report.mdi_baseline_ns.is_some())
+        && (!has_flat || report.flat_baseline_ns.is_some());
+    ReportDecision {
+        selected_mesh_cfg,
+        mesh_shootout_ns,
+        recommended_backend,
+        comparison_complete,
+    }
+}
+
+/// Resolves the best [`MeshTuneConfig`] and [`TerrainBackend`] for `device`:
 /// 1. Honors `HORIZON_MESH_TUNE` (`default`, `rebench`, or explicit override checked against
 ///    device limits).
 /// 2. Checks the atomic profile cache under `cache_path`.
-/// 3. On cache miss (and when `TIMESTAMP_QUERY` is enabled on `device`), runs the
-///    synthetic multi-distance packed meshlet micro-benchmark and persists the winner.
+/// 3. On cache miss (and when `TIMESTAMP_QUERY` is enabled on `device`), benchmarks Per-Section
+///    MDI (`vs_section_opaque`), Flat (`vs_section_flat_opaque`), and — when `EXPERIMENTAL_MESH_SHADER`
+///    is enabled on `device` — pruned mesh-shader shapes plus two-phase Mesh Hi-Z occlusion,
+///    then atomically persists the winning profile.
 ///
-/// Returns `None` if no valid mesh-shader tuple fits the opened device's limits.
+/// Returns `None` only when mesh shaders are enabled on `device` and no mesh-shader tuple fits
+/// the opened device's limits (non-mesh devices still resolve `MDI` vs `Flat` cleanly).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gfx) fn resolve_mesh_tune(
     device: &wgpu::Device,
@@ -476,14 +674,19 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     info: &wgpu::AdapterInfo,
     group0: &wgpu::BindGroupLayout,
     group1: &wgpu::BindGroupLayout,
+    mdi_pipeline: Option<&wgpu::RenderPipeline>,
+    flat_pipeline: Option<&wgpu::RenderPipeline>,
+    multi_draw: bool,
+    cull: Option<&mut crate::gfx::cull::Cull>,
     color_cfg: (wgpu::TextureFormat, bool),
     sprite_constants: &[(&str, f64)],
     cache_path: &Path,
     directive: TuneDirective,
 ) -> Option<TuneOutcome> {
     let limits = device.limits();
+    let mesh_enabled = super::mesh_shader::on(device);
     match directive {
-        TuneDirective::Forced(cfg) => {
+        TuneDirective::Forced(cfg) if mesh_enabled => {
             let Some((resolved, source)) = resolve_forced_config(cfg, &limits, info) else {
                 log::warn!(
                     "Horizon mesh autotune: no mesh shader config fits opened device limits; \
@@ -497,70 +700,118 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             );
             return Some(TuneOutcome {
                 config: resolved,
+                recommended_backend: TerrainBackend::Mesh,
+                mdi_baseline_ns: None,
+                flat_baseline_ns: None,
+                hiz_on_ns: None,
+                hiz_off_ns: None,
                 source,
                 calibration_ms: 0,
                 candidates: Vec::new(),
             });
         }
         TuneDirective::DefaultOnly => {
-            let Some(cfg) = analytical_default(&limits, info) else {
-                log::warn!(
-                    "Horizon mesh autotune: no mesh shader config fits opened device limits; \
-                     disabling mesh terrain backend"
-                );
-                return None;
+            let cfg = if mesh_enabled {
+                let Some(cfg) = analytical_default(&limits, info) else {
+                    log::warn!(
+                        "Horizon mesh autotune: no mesh shader config fits opened device limits; \
+                         disabling mesh terrain backend"
+                    );
+                    return None;
+                };
+                cfg
+            } else {
+                MeshTuneConfig::default()
             };
             log::info!(
-                "Horizon mesh autotune: using analytical default {} ({TUNE_ENV_VAR}=default)",
+                "Horizon terrain autotune: using analytical default {} ({TUNE_ENV_VAR}=default)",
                 cfg.tag()
             );
             return Some(TuneOutcome {
                 config: cfg,
+                recommended_backend: TerrainBackend::Mdi,
+                mdi_baseline_ns: None,
+                flat_baseline_ns: None,
+                hiz_on_ns: None,
+                hiz_off_ns: None,
                 source: "analytical-default",
                 calibration_ms: 0,
                 candidates: Vec::new(),
             });
         }
-        TuneDirective::Auto | TuneDirective::Rebench => {}
+        TuneDirective::Forced(_) | TuneDirective::Auto | TuneDirective::Rebench => {}
     }
 
-    let key = device_cache_key(info, SHADER_REVISION);
+    let rev_owned;
+    let rev = if mesh_enabled {
+        SHADER_REVISION
+    } else {
+        rev_owned = format!("{SHADER_REVISION}-nomesh");
+        &rev_owned
+    };
+    let key = device_cache_key(info, rev);
     if directive == TuneDirective::Auto
         && let Some(profile) = load_cached_profile(cache_path, &key)
-        && config_fits_limits(profile.winner, &limits)
+        && (!mesh_enabled || config_fits_limits(profile.winner, &limits))
     {
         log::info!(
-            "Horizon mesh autotune: cache hit {} for {} ({:?}, rev {SHADER_REVISION}, \
-             calibrated in {} ms)",
+            "Horizon terrain autotune: cache hit {} (backend={}, mdi={:?}ns, flat={:?}ns, \
+             hiz={:?}/{:?}ns) for {} ({:?}, rev {rev}, calibrated in {} ms)",
             profile.winner.tag(),
+            profile.recommended_backend.as_str(),
+            profile.mdi_baseline_ns,
+            profile.flat_baseline_ns,
+            profile.hiz_on_ns,
+            profile.hiz_off_ns,
             info.name,
             info.backend,
             profile.calibration_ms
         );
         return Some(TuneOutcome {
             config: profile.winner,
+            recommended_backend: profile.recommended_backend,
+            mdi_baseline_ns: profile.mdi_baseline_ns,
+            flat_baseline_ns: profile.flat_baseline_ns,
+            hiz_on_ns: profile.hiz_on_ns,
+            hiz_off_ns: profile.hiz_off_ns,
             source: "cache-hit",
             calibration_ms: profile.calibration_ms,
             candidates: profile.candidates,
         });
     }
 
-    let candidates = prune_candidates(&limits, info);
-    if candidates.is_empty() {
-        log::warn!(
-            "Horizon mesh autotune: no mesh shader config fits opened device limits; \
-             disabling mesh terrain backend"
-        );
-        return None;
-    }
-    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) || candidates.len() <= 1 {
-        let cfg = analytical_default(&limits, info)?;
+    let candidates = if mesh_enabled {
+        let pruned = prune_candidates(&limits, info);
+        if pruned.is_empty() {
+            log::warn!(
+                "Horizon mesh autotune: no mesh shader config fits opened device limits; \
+                 disabling mesh terrain backend"
+            );
+            return None;
+        }
+        pruned
+    } else {
+        Vec::new()
+    };
+    let has_backend_work =
+        !candidates.is_empty() || (mdi_pipeline.is_some() && flat_pipeline.is_some());
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) || !has_backend_work {
+        let cfg = if mesh_enabled {
+            analytical_default(&limits, info)?
+        } else {
+            MeshTuneConfig::default()
+        };
         log::info!(
-            "Horizon mesh autotune: TIMESTAMP_QUERY unavailable; using analytical default {}",
+            "Horizon terrain autotune: TIMESTAMP_QUERY unavailable; using analytical default {}",
             cfg.tag()
         );
         return Some(TuneOutcome {
             config: cfg,
+            recommended_backend: TerrainBackend::Mdi,
+            mdi_baseline_ns: None,
+            flat_baseline_ns: None,
+            hiz_on_ns: None,
+            hiz_off_ns: None,
             source: "no-timestamp-fallback",
             calibration_ms: 0,
             candidates: Vec::new(),
@@ -568,55 +819,124 @@ pub(in crate::gfx) fn resolve_mesh_tune(
     }
 
     let t0 = Instant::now();
-    let results = benchmark_candidates(
+    let report = bench::benchmark_candidates(bench::BenchRequest {
         device,
         queue,
         group0,
         group1,
+        mdi_pipeline,
+        flat_pipeline,
+        multi_draw,
+        cull,
         color_cfg,
         sprite_constants,
-        &candidates,
-    );
+        candidates: &candidates,
+    });
     let calibration_ms = t0.elapsed().as_millis() as u64;
 
-    if let Some(best) = results.iter().min_by_key(|r| r.median_gpu_ns) {
-        let summary: Vec<String> = results
+    let decision = resolve_report_decision(
+        &report,
+        mesh_enabled,
+        mdi_pipeline.is_some(),
+        flat_pipeline.is_some(),
+    );
+    let any_measured = decision.selected_mesh_cfg.is_some()
+        || report.mdi_baseline_ns.is_some()
+        || report.flat_baseline_ns.is_some();
+    if any_measured {
+        let use_hiz = choose_hiz(report.hiz_on_ns, report.hiz_off_ns);
+        let winner = decision
+            .selected_mesh_cfg
+            .map(|cfg| cfg.with_hiz(use_hiz))
+            .unwrap_or_else(|| {
+                if mesh_enabled {
+                    analytical_default(&limits, info).unwrap_or_default()
+                } else {
+                    MeshTuneConfig::default()
+                }
+            });
+        let recommended_backend = decision.recommended_backend;
+        let summary: Vec<String> = report
+            .candidates
             .iter()
             .map(|r| format!("{}={:.3}ms", r.config.tag(), r.median_gpu_ns as f64 / 1e6))
             .collect();
+        let fmt_ns = |opt: Option<u64>| {
+            opt.map_or_else(
+                || "n/a".to_owned(),
+                |ns| format!("{:.3}ms", ns as f64 / 1e6),
+            )
+        };
+        let hiz_text = match (report.hiz_on_ns, report.hiz_off_ns) {
+            (Some(on), Some(off)) => format!(
+                "on={:.3}ms/off={:.3}ms->{}",
+                on as f64 / 1e6,
+                off as f64 / 1e6,
+                if use_hiz { "hiz" } else { "nohiz" }
+            ),
+            _ => "n/a".to_owned(),
+        };
         log::info!(
-            "Horizon mesh autotune: calibrated {} candidates in {} ms on {} ({:?}) -> winner {} [{}]",
-            results.len(),
+            "Horizon terrain autotune: calibrated in {} ms on {} ({:?}) -> backend={} \
+             (mdi={}, flat={}, mesh={}, hiz={hiz_text}) [{}]",
             calibration_ms,
             info.name,
             info.backend,
-            best.config.tag(),
+            recommended_backend.as_str(),
+            fmt_ns(report.mdi_baseline_ns),
+            fmt_ns(report.flat_baseline_ns),
+            fmt_ns(decision.mesh_shootout_ns),
             summary.join(", ")
         );
-        let profile = TuneProfile {
-            version: PROFILE_VERSION,
-            device_key: key,
-            adapter_name: info.name.clone(),
-            winner: best.config,
-            calibration_ms,
-            candidates: results.clone(),
-        };
-        if let Err(err) = save_cached_profile(cache_path, &profile) {
+        if decision.comparison_complete {
+            let profile = TuneProfile {
+                version: PROFILE_VERSION,
+                device_key: key,
+                adapter_name: info.name.clone(),
+                winner,
+                recommended_backend,
+                mdi_baseline_ns: report.mdi_baseline_ns,
+                flat_baseline_ns: report.flat_baseline_ns,
+                hiz_on_ns: report.hiz_on_ns,
+                hiz_off_ns: report.hiz_off_ns,
+                calibration_ms,
+                candidates: report.candidates.clone(),
+            };
+            if let Err(err) = save_cached_profile(cache_path, &profile) {
+                log::warn!(
+                    "Horizon terrain autotune: failed to save profile cache to {}: {err}",
+                    cache_path.display()
+                );
+            }
+        } else {
             log::warn!(
-                "Horizon mesh autotune: failed to save profile cache to {}: {err}",
-                cache_path.display()
+                "Horizon terrain autotune: skipping cache save because calibration was incomplete \
+                 (shootout_complete={}, mesh_enabled={mesh_enabled}, mesh_shootout={}, mdi={}, flat={})",
+                report.shootout_complete,
+                report.mesh_shootout.is_some(),
+                report.mdi_baseline_ns.is_some(),
+                report.flat_baseline_ns.is_some(),
             );
         }
         Some(TuneOutcome {
-            config: best.config,
+            config: winner,
+            recommended_backend,
+            mdi_baseline_ns: report.mdi_baseline_ns,
+            flat_baseline_ns: report.flat_baseline_ns,
+            hiz_on_ns: report.hiz_on_ns,
+            hiz_off_ns: report.hiz_off_ns,
             source: "calibrated",
             calibration_ms,
-            candidates: results,
+            candidates: report.candidates,
         })
     } else {
-        let cfg = analytical_default(&limits, info)?;
+        let cfg = if mesh_enabled {
+            analytical_default(&limits, info)?
+        } else {
+            MeshTuneConfig::default()
+        };
         log::warn!(
-            "Horizon mesh autotune: calibration produced no valid timings; caching analytical \
+            "Horizon terrain autotune: calibration produced no valid timings; caching analytical \
              fallback {}",
             cfg.tag()
         );
@@ -625,597 +945,32 @@ pub(in crate::gfx) fn resolve_mesh_tune(
             device_key: key,
             adapter_name: info.name.clone(),
             winner: cfg,
+            recommended_backend: TerrainBackend::Mdi,
+            mdi_baseline_ns: None,
+            flat_baseline_ns: None,
+            hiz_on_ns: None,
+            hiz_off_ns: None,
             calibration_ms,
             candidates: Vec::new(),
         };
         if let Err(err) = save_cached_profile(cache_path, &profile) {
             log::warn!(
-                "Horizon mesh autotune: failed to save fallback profile cache to {}: {err}",
+                "Horizon terrain autotune: failed to save fallback profile cache to {}: {err}",
                 cache_path.display()
             );
         }
         Some(TuneOutcome {
             config: cfg,
+            recommended_backend: TerrainBackend::Mdi,
+            mdi_baseline_ns: report.mdi_baseline_ns,
+            flat_baseline_ns: report.flat_baseline_ns,
+            hiz_on_ns: report.hiz_on_ns,
+            hiz_off_ns: report.hiz_off_ns,
             source: "calibration-fallback",
             calibration_ms,
             candidates: Vec::new(),
         })
     }
-}
-
-/// Polls `device` until `submission` completes or `deadline` expires.
-fn poll_before_deadline(
-    device: &wgpu::Device,
-    submission: wgpu::SubmissionIndex,
-    deadline: Instant,
-) -> bool {
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return false;
-    };
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(remaining),
-        })
-        .is_ok()
-}
-
-/// Runs the on-device synthetic multi-distance packed meshlet micro-benchmark for each
-/// candidate using `TIMESTAMP_QUERY` (2 warmup + 6 timed iterations, median GPU ns).
-pub(in crate::gfx) fn benchmark_candidates(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    group0: &wgpu::BindGroupLayout,
-    group1: &wgpu::BindGroupLayout,
-    (color_format, linear_light): (wgpu::TextureFormat, bool),
-    sprite_constants: &[(&str, f64)],
-    candidates: &[MeshTuneConfig],
-) -> Vec<CandidateTiming> {
-    const BENCH_W: u32 = 1280;
-    const BENCH_H: u32 = 720;
-    const WARMUP_ITERS: usize = 2;
-    const TIMED_ITERS: usize = 6;
-    const SECTIONS: usize = 24;
-    const QUADS_PER_SECTION: usize = 64 * 64; // 64 meshlets/section * 64 quads = 4,096 quads/section -> 1,536 meshlets total
-    const TOTAL_QUADS: usize = SECTIONS * QUADS_PER_SECTION;
-
-    let pipeline_cache =
-        horizon_hdr::empty_pipeline_cache(device, Some("Horizon mesh autotune pipeline cache"));
-
-    // Build synthetic multi-distance packed quads (near ~32..96m, mid ~128..256m, far ~320..640m)
-    // so both LDS occupancy and sub-pixel primitive culling are exercised realistically.
-    let mut arena_words: Vec<[u32; 2]> = Vec::with_capacity(TOTAL_QUADS * 3);
-    let mut block_slots: Vec<u32> = Vec::with_capacity((TOTAL_QUADS >> 6) + 1);
-    let mut slot_origins: Vec<[f32; 4]> = Vec::with_capacity(SECTIONS);
-
-    for sec in 0..SECTIONS {
-        let tier = sec % 3;
-        let lateral = ((sec / 3) as f32 - 3.5) * 28.0;
-        let dist = match tier {
-            0 => 40.0 + (sec as f32) * 2.0,
-            1 => 180.0 + (sec as f32) * 4.0,
-            _ => 420.0 + (sec as f32) * 10.0,
-        };
-        let y = -16.0 - (tier as f32) * 24.0;
-        slot_origins.push([lateral, y, -dist, 1.0]);
-
-        for q in 0..QUADS_PER_SECTION {
-            let slot = sec * QUADS_PER_SECTION + q;
-            if slot & 63 == 0 {
-                block_slots.push(sec as u32);
-            }
-            let bx = (q & 15) as u32;
-            let bz = ((q >> 4) & 15) as u32;
-            let by = ((q >> 8) & 15) as u32;
-            // Packed +Z facing quad (axis=2, side=1, start=0, dir=0) facing camera at origin.
-            let orient = bx | (by << 4) | (bz << 8) | (2u32 << 12) | (1u32 << 14);
-            let lo_x = 0xff_ff_ff_ffu32; // white tint, alpha 255
-            let lo_y = 0xff_ff_ff_ffu32; // full brightness all 4 corners
-            let lo_z = (16u32 << 6) | (16u32 << 18) | (0b11_10_00_01u32 << 24);
-            let hi_x = 0x0fff_0000u32; // layer 0, corner 0 light
-            let hi_y = 0x00ff_ffffu32; // corner 1 & 2 light
-            let hi_z = 0x0000_0fffu32 | (orient << 12); // bit 31 = 0 (packed, not FULL)
-            arena_words.push([lo_x, lo_y]);
-            arena_words.push([lo_z, hi_x]);
-            arena_words.push([hi_y, hi_z]);
-        }
-    }
-
-    let arena_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune arena"),
-        size: (arena_words.len() * std::mem::size_of::<[u32; 2]>()) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&arena_buf, 0, bytemuck::cast_slice(&arena_words));
-
-    let block_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune block_slots"),
-        size: (block_slots.len() * std::mem::size_of::<u32>()) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&block_slots_buf, 0, bytemuck::cast_slice(&block_slots));
-
-    let origins_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune slot_origins"),
-        size: (slot_origins.len() * std::mem::size_of::<[f32; 4]>()) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&origins_buf, 0, bytemuck::cast_slice(&slot_origins));
-
-    // Minimal Globals with reversed-Z perspective projection looking down -Z.
-    let proj = glam::Mat4::perspective_infinite_reverse_rh(
-        70.0_f32.to_radians(),
-        BENCH_W as f32 / BENCH_H as f32,
-        0.05,
-    );
-    let view = glam::Mat4::look_at_rh(
-        glam::Vec3::ZERO,
-        glam::Vec3::new(0.0, -0.35, -1.0).normalize(),
-        glam::Vec3::Y,
-    );
-    let vp = proj * view;
-    let globals = crate::gfx::Globals {
-        view_proj: vp.to_cols_array_2d(),
-        fog_color: [0.5, 0.7, 1.0, 1.0],
-        fog: [0.0, 1e6, 0.0, 1e6],
-        sky_color: [0.5, 0.7, 1.0, 1.0],
-        misc: [0.0, 0.0, BENCH_W as f32 / BENCH_H as f32, 0.7],
-        inverse_view: view.inverse().to_cols_array_2d(),
-        sunrise: [0.0; 4],
-        sun: [0.0, 1.0, 0.0, 0.0],
-        fog_ends: [1e6, 1e6, 0.0, 0.0],
-        end_portal_sprites: [[0.0; 4]; 2],
-        time: [0.0; 4],
-        crumbling_sprite: [0.0; 4],
-        outline_params: [0.0; 4],
-        dynamic_lights: [[0.0; 4]; 16],
-        colored_lights: [[[0.0; 4]; 2]; 16],
-        colored_count: [0; 4],
-        emissive_layers: [[0; 4]; 128],
-        emissive_count: [0; 4],
-        sunrise_fan: [[0.0; 4]; 32],
-        filtering: [0.0, 16.0, 0.0, 4.0],
-        hdr_light: [0.0; 4],
-        hdr_settings: [0.0; 4],
-        view_origin: [0.0; 4],
-        world_view: [0.0; 4],
-        world_warp: crate::gfx::WorldWarp::uniform(None),
-    };
-    let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune globals"),
-        size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
-
-    let sprite_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Mesh autotune sprite"),
-        size: wgpu::Extent3d {
-            width: 16,
-            height: 16,
-            depth_or_array_layers: 2,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let sprite_views: Vec<wgpu::TextureView> = (0..crate::gfx::bound_sprite_arrays())
-        .map(|_| {
-            sprite_tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        })
-        .collect();
-    let light_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Mesh autotune lightmap"),
-        size: wgpu::Extent3d {
-            width: 16,
-            height: 16,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let light_view = light_tex.create_view(&Default::default());
-    let thresh_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Mesh autotune thresholds"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let thresh_view = thresh_tex.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-
-    let group0_bg = crate::gfx::terrain_group(
-        device,
-        "Mesh autotune group 0",
-        group0,
-        &globals_buf,
-        &sprite_views,
-        &sampler,
-        &light_view,
-        &sampler,
-        &thresh_view,
-    );
-
-    let group1_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Mesh autotune group 1"),
-        layout: group1,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: block_slots_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: origins_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: crate::gfx::flat::ARENA_BINDING,
-                resource: arena_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Mesh autotune color"),
-        size: wgpu::Extent3d {
-            width: BENCH_W,
-            height: BENCH_H,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: color_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let color_view = color_tex.create_view(&Default::default());
-    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Mesh autotune depth"),
-        size: wgpu::Extent3d {
-            width: BENCH_W,
-            height: BENCH_H,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let depth_view = depth_tex.create_view(&Default::default());
-
-    let group2_layout = super::mesh_shader::bind_group_layout(device);
-    let pipe_layout = super::mesh_shader::pipeline_layout(device, group0, group1, &group2_layout);
-
-    let frame_consts = crate::gfx::linear_blend::frame_constants(color_format, linear_light);
-    let mut plain_constants = Vec::with_capacity(sprite_constants.len() + frame_consts.len() + 1);
-    plain_constants.extend_from_slice(sprite_constants);
-    plain_constants.push(("HDR_LIGHTING", 0.0));
-    plain_constants.extend_from_slice(&frame_consts);
-
-    let draw_params = super::mesh_shader::MeshDrawParams::new(
-        super::mesh_shader::PASS_OPAQUE,
-        0,
-        BENCH_W as f32,
-        BENCH_H as f32,
-    );
-    let draw_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune draw uniform"),
-        size: std::mem::size_of::<super::mesh_shader::MeshDrawParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&draw_uniform, 0, bytemuck::bytes_of(&draw_params));
-
-    let query_count = (TIMED_ITERS * 2) as u32;
-    let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
-        label: Some("Mesh autotune timestamps"),
-        ty: wgpu::QueryType::Timestamp,
-        count: query_count,
-    });
-    let query_bytes = u64::from(query_count) * 8;
-    let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune query resolve"),
-        size: query_bytes,
-        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Mesh autotune query readback"),
-        size: query_bytes,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    let limits = device.limits();
-    let max_dim = limits.max_mesh_workgroups_per_dimension.clamp(1, 65_535);
-    let max_total = limits.max_mesh_workgroup_total_count.max(1);
-    let ts_period = f64::from(queue.get_timestamp_period());
-    if !ts_period.is_finite() || ts_period <= 0.0 {
-        log::warn!(
-            "Horizon mesh autotune: invalid timestamp period ({ts_period}); skipping calibration"
-        );
-        return Vec::new();
-    }
-
-    let mut timings = Vec::with_capacity(candidates.len());
-    let mut clock_warmed = false;
-    let deadline = Instant::now() + CALIBRATION_TIMEOUT;
-
-    for &cfg in candidates {
-        if Instant::now() >= deadline {
-            log::warn!(
-                "Horizon mesh autotune: calibration deadline ({}s) exceeded; using {} collected \
-                 timings",
-                CALIBRATION_TIMEOUT.as_secs(),
-                timings.len()
-            );
-            return timings;
-        }
-        let sq = cfg.slice_quads as usize;
-        let total_slices = TOTAL_QUADS.div_ceil(sq);
-        let mut slices: Vec<[u32; 4]> = Vec::with_capacity(total_slices);
-        for s in 0..total_slices {
-            let first_q = s * sq;
-            let count = (TOTAL_QUADS - first_q).min(sq) as u32;
-            let sec = (first_q / QUADS_PER_SECTION) as u32;
-            let vbase = 0x1000_0000u32 + (first_q as u32) * 4;
-            slices.push([vbase, count, sec, 0]);
-        }
-        let (wg_x, wg_y, wg_z) =
-            super::mesh_shader::dispatch_2d(total_slices as u32, max_dim, max_total);
-        let clamped_slices = (total_slices as u32).min(wg_x.saturating_mul(wg_y));
-        let mut meta = [0u32; 32];
-        meta[3] = clamped_slices;
-        meta[8] = wg_x.max(1);
-
-        let slices_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh autotune slices"),
-            size: (slices.len() * 16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&slices_buf, 0, bytemuck::cast_slice(&slices));
-
-        let meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh autotune meta"),
-            size: (meta.len() * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&meta_buf, 0, bytemuck::cast_slice(&meta));
-
-        let group2_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Mesh autotune group 2"),
-            layout: &group2_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: slices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &draw_uniform,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            super::mesh_shader::MeshDrawParams,
-                        >() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: meta_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Mesh autotune candidate shader"),
-            source: wgpu::ShaderSource::Wgsl(super::mesh_shader::shader_with(cfg).into()),
-        });
-        let pipeline = super::mesh_shader::create_mesh_terrain_pipeline_cached(
-            device,
-            Some(&pipe_layout),
-            &module,
-            "fs_opaque",
-            color_format,
-            Some(wgpu::TextureFormat::Depth32Float),
-            &plain_constants,
-            pipeline_cache.as_ref(),
-        );
-
-        // Submit warmup passes first so pipeline/clock ramp-up and query pool state are settled
-        // before the timed submission. On the very first candidate, run extra clock-ramp passes
-        // (and one dummy timestamp resolve) so GPU boost clocks and query pools are fully awake.
-        let warmup_count = if clock_warmed { WARMUP_ITERS } else { 6 };
-        let mut warmup_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Mesh autotune warmup"),
-        });
-        for i in 0..warmup_count {
-            let dummy_ts = (!clock_warmed && i == 0).then_some(wgpu::RenderPassTimestampWrites {
-                query_set: &query_set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
-            });
-            let mut pass = warmup_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Mesh autotune warmup pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: dummy_ts,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group0_bg, &[]);
-            pass.set_bind_group(1, &group1_bg, &[]);
-            pass.set_bind_group(2, &group2_bg, &[0]);
-            pass.draw_mesh_tasks(wg_x, wg_y, wg_z);
-        }
-        if !clock_warmed {
-            warmup_enc.resolve_query_set(&query_set, 0..2, &resolve_buf, 0);
-            clock_warmed = true;
-        }
-        let warmup_sub = queue.submit(Some(warmup_enc.finish()));
-        if !poll_before_deadline(device, warmup_sub, deadline) {
-            log::warn!(
-                "Horizon mesh autotune: warmup timed out for {} after {}s; using {} collected \
-                 timings",
-                cfg.tag(),
-                CALIBRATION_TIMEOUT.as_secs(),
-                timings.len()
-            );
-            return timings;
-        }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Mesh autotune bench"),
-        });
-        for i in 0..TIMED_ITERS {
-            let ts_writes = Some(wgpu::RenderPassTimestampWrites {
-                query_set: &query_set,
-                beginning_of_pass_write_index: Some((i * 2) as u32),
-                end_of_pass_write_index: Some((i * 2 + 1) as u32),
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Mesh autotune pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: ts_writes,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group0_bg, &[]);
-            pass.set_bind_group(1, &group1_bg, &[]);
-            pass.set_bind_group(2, &group2_bg, &[0]);
-            pass.draw_mesh_tasks(wg_x, wg_y, wg_z);
-        }
-        encoder.resolve_query_set(&query_set, 0..query_count, &resolve_buf, 0);
-        encoder.copy_buffer_to_buffer(&resolve_buf, 0, &readback_buf, 0, query_bytes);
-        let timed_sub = queue.submit(Some(encoder.finish()));
-
-        let slice = readback_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        if !poll_before_deadline(device, timed_sub, deadline) {
-            log::warn!(
-                "Horizon mesh autotune: timed pass poll timed out for {} after {}s; using {} \
-                 collected timings",
-                cfg.tag(),
-                CALIBRATION_TIMEOUT.as_secs(),
-                timings.len()
-            );
-            return timings;
-        }
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or_default();
-        match rx.recv_timeout(remaining) {
-            Ok(Ok(())) => {
-                if let Ok(data) = slice.get_mapped_range() {
-                    let raw: Vec<u64> = data
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u64::from_le_bytes)
-                        .collect();
-                    drop(data);
-                    let mut samples: Vec<u64> = (0..TIMED_ITERS)
-                        .filter_map(|i| {
-                            let s = raw.get(i * 2).copied()?;
-                            let e = raw.get(i * 2 + 1).copied()?;
-                            (e > s).then(|| ((e - s) as f64 * ts_period).round() as u64)
-                        })
-                        .collect();
-                    if !samples.is_empty() {
-                        samples.sort_unstable();
-                        let median = samples[samples.len() / 2];
-                        timings.push(CandidateTiming {
-                            config: cfg,
-                            median_gpu_ns: median,
-                        });
-                    }
-                }
-                readback_buf.unmap();
-            }
-            Ok(Err(err)) => {
-                log::warn!(
-                    "Horizon mesh autotune: timestamp readback map failed for {}: {err}",
-                    cfg.tag()
-                );
-            }
-            Err(_) => {
-                log::warn!(
-                    "Horizon mesh autotune: timestamp readback timed out for {} after {}s; \
-                     using {} collected timings",
-                    cfg.tag(),
-                    CALIBRATION_TIMEOUT.as_secs(),
-                    timings.len()
-                );
-                return timings;
-            }
-        }
-    }
-
-    timings
 }
 
 #[cfg(test)]
@@ -1352,6 +1107,30 @@ mod tests {
     }
 
     #[test]
+    fn fits_output_prunes_32_quad_slices_for_material_wire_under_32kib() {
+        const GUARANTEED_MIN_OUTPUT_BYTES: u32 = 32 * 1024;
+        const MATERIAL_WIRE_BYTES: u32 = 256;
+
+        let slice8 = MeshTuneConfig::with_params(8, 16, false);
+        let slice16 = MeshTuneConfig::with_params(16, 32, false);
+        let slice32 = MeshTuneConfig::with_params(32, 64, false);
+
+        // 8-quad and 16-quad slices fit ~256 B/vertex HorizonMaterialOut under 32 KiB.
+        assert!(slice8.fits_output(MATERIAL_WIRE_BYTES, GUARANTEED_MIN_OUTPUT_BYTES));
+        assert!(slice16.fits_output(MATERIAL_WIRE_BYTES, GUARANTEED_MIN_OUTPUT_BYTES));
+        // 32-quad slices (128 verts * 256 B = 32 KiB before primitives/header) exceed 32 KiB.
+        assert!(!slice32.fits_output(MATERIAL_WIRE_BYTES, GUARANTEED_MIN_OUTPUT_BYTES));
+
+        // Existing TERRAIN_WIRE_BYTES budget remains identical for all slice sizes.
+        for cfg in [slice8, slice16, slice32] {
+            let exact = cfg.estimated_lds_bytes();
+            assert_eq!(exact, cfg.estimated_output_bytes(TERRAIN_WIRE_BYTES));
+            assert!(cfg.fits_output(TERRAIN_WIRE_BYTES, exact));
+            assert!(!cfg.fits_output(TERRAIN_WIRE_BYTES, exact - 1));
+        }
+    }
+
+    #[test]
     fn directive_parsing_handles_all_modes_and_overrides() {
         assert_eq!(TuneDirective::parse(None, None), TuneDirective::Auto);
         assert_eq!(
@@ -1374,11 +1153,62 @@ mod tests {
             TuneDirective::parse(Some("32,64,nocull"), None),
             TuneDirective::Forced(MeshTuneConfig::with_params(32, 64, false))
         );
+        assert_eq!(
+            TuneDirective::parse(Some("16,16,nocull,nohiz"), None),
+            TuneDirective::Forced(MeshTuneConfig::with_params(16, 16, false).with_hiz(false))
+        );
+        assert_eq!(
+            MeshTuneConfig::with_params(16, 16, false)
+                .with_hiz(false)
+                .tag(),
+            "16x16+nocull+nohiz"
+        );
         // Invalid (8, 32) has wg_size (32) > max_primitives (16), so ignored -> Auto.
         assert_eq!(
             TuneDirective::parse(Some("8,32,cull"), None),
             TuneDirective::Auto
         );
+        // Invalid 4th Hi-Z token -> ignored -> Auto.
+        assert_eq!(
+            TuneDirective::parse(Some("16,16,nocull,maybe"), None),
+            TuneDirective::Auto
+        );
+        // Backend & Hi-Z decision helpers (5% hysteresis favoring MDI across {Mdi, Flat, Mesh}).
+        assert_eq!(
+            choose_backend(Some(950), Some(1_000), None),
+            TerrainBackend::Mesh
+        );
+        assert_eq!(
+            choose_backend(Some(951), Some(1_000), None),
+            TerrainBackend::Mdi
+        );
+        assert_eq!(
+            choose_backend(Some(1_200), Some(1_000), None),
+            TerrainBackend::Mdi
+        );
+        assert_eq!(choose_backend(Some(500), None, None), TerrainBackend::Mdi);
+        // Non-mesh GPU (MDI vs Flat): Flat wins only if >=5% faster than MDI.
+        assert_eq!(
+            choose_backend(None, Some(1_000), Some(950)),
+            TerrainBackend::Flat
+        );
+        assert_eq!(
+            choose_backend(None, Some(1_000), Some(960)),
+            TerrainBackend::Mdi
+        );
+        // 3-way: fastest beating MDI wins.
+        assert_eq!(
+            choose_backend(Some(800), Some(1_000), Some(900)),
+            TerrainBackend::Mesh
+        );
+        assert_eq!(
+            choose_backend(Some(900), Some(1_000), Some(800)),
+            TerrainBackend::Flat
+        );
+        assert!(choose_hiz(Some(400), Some(700)));
+        assert!(!choose_hiz(Some(700), Some(700)));
+        assert!(!choose_hiz(Some(800), Some(700)));
+        assert!(choose_hiz(None, Some(700)));
         // Legacy HORIZON_MESH_SLICE_QUADS fallback.
         assert_eq!(
             TuneDirective::parse(None, Some("32")),
@@ -1402,12 +1232,17 @@ mod tests {
             "shader_revision change must invalidate cache key"
         );
 
-        let winner = MeshTuneConfig::with_params(8, 16, true);
+        let winner = MeshTuneConfig::with_params(8, 16, true).with_hiz(false);
         let profile = TuneProfile {
             version: PROFILE_VERSION,
             device_key: key_a.clone(),
             adapter_name: info_a.name.clone(),
             winner,
+            recommended_backend: TerrainBackend::Mesh,
+            mdi_baseline_ns: Some(320_000),
+            flat_baseline_ns: Some(360_000),
+            hiz_on_ns: Some(410_000),
+            hiz_off_ns: Some(390_000),
             calibration_ms: 420,
             candidates: vec![
                 CandidateTiming {
@@ -1468,7 +1303,10 @@ mod tests {
         }
         let features = super::super::mesh_shader::MESH_SHADER
             | wgpu::Features::TIMESTAMP_QUERY
-            | (offered & wgpu::Features::PIPELINE_CACHE);
+            | (offered
+                & (wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | wgpu::Features::PIPELINE_CACHE));
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Mesh autotune GPU test"),
             required_features: features,
@@ -1484,14 +1322,107 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_path = dir.path().join("mesh-shader-tune.json");
         let sprite_consts = &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)];
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+        // Build BOTH production baselines: per-section MDI (`vs_section_opaque`) AND Flat
+        // (`vs_section_flat_opaque`) plus Hi-Z cull.
+        let terrain_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Mesh autotune test terrain shader"),
+            source: wgpu::ShaderSource::Wgsl(crate::gfx::terrain_shader().into()),
+        });
+        let mdi_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Mesh autotune test MDI layout"),
+            bind_group_layouts: &[Some(&g0), Some(&g1)],
+            ..Default::default()
+        });
+        let frame_consts = crate::gfx::linear_blend::frame_constants(color_format, false);
+        let mut plain_consts = Vec::with_capacity(sprite_consts.len() + frame_consts.len() + 1);
+        plain_consts.extend_from_slice(sprite_consts);
+        plain_consts.push(("HDR_LIGHTING", 0.0));
+        plain_consts.extend_from_slice(&frame_consts);
+        let origin_attr = wgpu::vertex_attr_array![5 => Float32x4];
+        let mdi_buffers = [
+            None,
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &origin_attr,
+            }),
+        ];
+        let make_baseline =
+            |label: &str, vs: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&mdi_layout),
+                    vertex: wgpu::VertexState {
+                        module: &terrain_mod,
+                        entry_point: Some(vs),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &plain_consts,
+                            ..Default::default()
+                        },
+                        buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &terrain_mod,
+                        entry_point: Some("fs_opaque"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &plain_consts,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let mdi_pipeline = make_baseline(
+            "Mesh autotune test per-section MDI pipeline",
+            "vs_section_opaque",
+            &mdi_buffers,
+        );
+        let flat_pipeline = make_baseline(
+            "Mesh autotune test Flat pipeline",
+            "vs_section_flat_opaque",
+            &[],
+        );
+        let mut cull = crate::gfx::cull::Cull::new(
+            &device,
+            color_format,
+            crate::gfx::cull::DepthTest::Compute,
+        );
+
+        let multi_draw = device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let first = resolve_mesh_tune(
             &device,
             &queue,
             &info,
             &g0,
             &g1,
-            (wgpu::TextureFormat::Rgba8UnormSrgb, false),
+            Some(&mdi_pipeline),
+            Some(&flat_pipeline),
+            multi_draw,
+            cull.as_mut(),
+            (color_format, false),
             sprite_consts,
             &cache_path,
             TuneDirective::Auto,
@@ -1505,12 +1436,37 @@ mod tests {
             "all calibrated candidates must report non-zero GPU time: {:?}",
             first.candidates
         );
+        assert!(
+            first.mdi_baseline_ns.is_some_and(|ns| ns > 0),
+            "per-section MDI baseline must report non-zero GPU time: {:?}",
+            first.mdi_baseline_ns
+        );
+        assert!(
+            first.flat_baseline_ns.is_some_and(|ns| ns > 0),
+            "Flat baseline must report non-zero GPU time: {:?}",
+            first.flat_baseline_ns
+        );
+        if cull.is_some() {
+            assert!(
+                first.hiz_on_ns.is_some_and(|ns| ns > 0)
+                    && first.hiz_off_ns.is_some_and(|ns| ns > 0),
+                "Mesh Hi-Z A/B benchmark must report non-zero GPU times: on={:?} off={:?}",
+                first.hiz_on_ns,
+                first.hiz_off_ns
+            );
+        }
         assert!(cache_path.exists());
         eprintln!(
-            "[mesh_autotune_gpu] adapter={} calibration_ms={} winner={} candidates={:?}",
+            "[mesh_autotune_gpu] adapter={} calibration_ms={} winner={} backend={} \
+             mdi_ns={:?} flat_ns={:?} hiz_on_ns={:?} hiz_off_ns={:?} candidates={:?}",
             info.name,
             first.calibration_ms,
             first.config.tag(),
+            first.recommended_backend.as_str(),
+            first.mdi_baseline_ns,
+            first.flat_baseline_ns,
+            first.hiz_on_ns,
+            first.hiz_off_ns,
             first
                 .candidates
                 .iter()
@@ -1524,7 +1480,11 @@ mod tests {
             &info,
             &g0,
             &g1,
-            (wgpu::TextureFormat::Rgba8UnormSrgb, false),
+            Some(&mdi_pipeline),
+            Some(&flat_pipeline),
+            multi_draw,
+            cull.as_mut(),
+            (color_format, false),
             sprite_consts,
             &cache_path,
             TuneDirective::Auto,
@@ -1532,5 +1492,328 @@ mod tests {
         .expect("cached tune outcome");
         assert_eq!(second.source, "cache-hit");
         assert_eq!(second.config, first.config);
+        assert_eq!(second.recommended_backend, first.recommended_backend);
+        assert_eq!(second.mdi_baseline_ns, first.mdi_baseline_ns);
+        assert_eq!(second.flat_baseline_ns, first.flat_baseline_ns);
+        assert_eq!(second.hiz_on_ns, first.hiz_on_ns);
+        assert_eq!(second.hiz_off_ns, first.hiz_off_ns);
+    }
+
+    #[test]
+    fn mdi_vs_flat_autotune_without_mesh_shader_feature() {
+        let _guard = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        let offered = adapter.features();
+        if !offered.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return;
+        }
+        // Deliberately open a device WITHOUT `EXPERIMENTAL_MESH_SHADER` to exercise the
+        // default/non-mesh solid-terrain autotune path (`MDI` vs `Flat`).
+        let features = wgpu::Features::TIMESTAMP_QUERY
+            | (offered
+                & (wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | wgpu::Features::PIPELINE_CACHE));
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Non-mesh autotune GPU test"),
+            required_features: features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("open timestamp-only device");
+        assert!(
+            !device
+                .features()
+                .contains(super::super::mesh_shader::MESH_SHADER)
+        );
+
+        let info = adapter.get_info();
+        let g0 = super::super::mesh_shader::group0_layout(&device);
+        let g1 = super::super::mesh_shader::group1_layout(&device);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("mesh-shader-tune.json");
+        let sprite_consts = &[("SPRITE_ARRAYS", 1.0), ("SPRITE_SPLIT", 2048.0)];
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let terrain_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Non-mesh autotune test terrain shader"),
+            source: wgpu::ShaderSource::Wgsl(crate::gfx::terrain_shader().into()),
+        });
+        let mdi_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Non-mesh autotune test MDI layout"),
+            bind_group_layouts: &[Some(&g0), Some(&g1)],
+            ..Default::default()
+        });
+        let frame_consts = crate::gfx::linear_blend::frame_constants(color_format, false);
+        let mut plain_consts = Vec::with_capacity(sprite_consts.len() + frame_consts.len() + 1);
+        plain_consts.extend_from_slice(sprite_consts);
+        plain_consts.push(("HDR_LIGHTING", 0.0));
+        plain_consts.extend_from_slice(&frame_consts);
+        let origin_attr = wgpu::vertex_attr_array![5 => Float32x4];
+        let mdi_buffers = [
+            None,
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &origin_attr,
+            }),
+        ];
+        let make_baseline =
+            |label: &str, vs: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&mdi_layout),
+                    vertex: wgpu::VertexState {
+                        module: &terrain_mod,
+                        entry_point: Some(vs),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &plain_consts,
+                            ..Default::default()
+                        },
+                        buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &terrain_mod,
+                        entry_point: Some("fs_opaque"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &plain_consts,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: color_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let mdi_pipeline = make_baseline(
+            "Non-mesh autotune per-section MDI pipeline",
+            "vs_section_opaque",
+            &mdi_buffers,
+        );
+        let flat_pipeline = make_baseline(
+            "Non-mesh autotune Flat pipeline",
+            "vs_section_flat_opaque",
+            &[],
+        );
+
+        let multi_draw = device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        let first = resolve_mesh_tune(
+            &device,
+            &queue,
+            &info,
+            &g0,
+            &g1,
+            Some(&mdi_pipeline),
+            Some(&flat_pipeline),
+            multi_draw,
+            None,
+            (color_format, false),
+            sprite_consts,
+            &cache_path,
+            TuneDirective::Auto,
+        )
+        .expect("calibrated non-mesh tune outcome");
+        assert_eq!(first.source, "calibrated");
+        assert!(
+            first.candidates.is_empty(),
+            "non-mesh device must skip mesh candidates"
+        );
+        assert!(first.mdi_baseline_ns.is_some_and(|ns| ns > 0));
+        assert!(first.flat_baseline_ns.is_some_and(|ns| ns > 0));
+        assert_ne!(
+            first.recommended_backend,
+            TerrainBackend::Mesh,
+            "non-mesh device must recommend MDI or Flat, never Mesh"
+        );
+        assert!(first.hiz_on_ns.is_none() && first.hiz_off_ns.is_none());
+        eprintln!(
+            "[mesh_autotune_nomesh_gpu] adapter={} calibration_ms={} backend={} mdi_ns={:?} flat_ns={:?}",
+            info.name,
+            first.calibration_ms,
+            first.recommended_backend.as_str(),
+            first.mdi_baseline_ns,
+            first.flat_baseline_ns,
+        );
+
+        let second = resolve_mesh_tune(
+            &device,
+            &queue,
+            &info,
+            &g0,
+            &g1,
+            Some(&mdi_pipeline),
+            Some(&flat_pipeline),
+            multi_draw,
+            None,
+            (color_format, false),
+            sprite_consts,
+            &cache_path,
+            TuneDirective::Auto,
+        )
+        .expect("cached non-mesh tune outcome");
+        assert_eq!(second.source, "cache-hit");
+        assert_eq!(second.recommended_backend, first.recommended_backend);
+        assert_eq!(second.mdi_baseline_ns, first.mdi_baseline_ns);
+        assert_eq!(second.flat_baseline_ns, first.flat_baseline_ns);
+    }
+
+    #[test]
+    fn scaling_fixture_geometry_and_median_helpers_are_valid() {
+        let mut total_quads = 0usize;
+        let mut min_q = usize::MAX;
+        let mut max_q = 0usize;
+        for sec in 0..bench::BENCH_SECTIONS {
+            let q = bench::section_quad_count(sec);
+            assert!(
+                q > 0 && q.is_multiple_of(64),
+                "section {sec} quads {q} must be a 64-quad multiple"
+            );
+            total_quads += q;
+            min_q = min_q.min(q);
+            max_q = max_q.max(q);
+        }
+        const {
+            assert!(bench::BENCH_SECTIONS >= 128);
+        }
+        assert!(min_q < max_q, "fixture must span sparse and dense sections");
+        assert!(total_quads >= 200_000, "fixture must exercise far-RD scale");
+        assert_eq!(bench::median_u64(&mut []), None);
+        assert_eq!(bench::median_u64(&mut [42]), Some(42));
+        assert_eq!(bench::median_u64(&mut [90, 10, 50, 30, 70]), Some(50));
+        assert_eq!(bench::median_u64(&mut [400, 100, 300, 200]), Some(300));
+    }
+
+    #[test]
+    fn candidate0_retry_matches_by_config_and_inserts_when_missing() {
+        let cfg0 = MeshTuneConfig {
+            workgroup_size: 64,
+            ..MeshTuneConfig::default()
+        };
+        let cfg1 = MeshTuneConfig {
+            workgroup_size: 32,
+            ..MeshTuneConfig::default()
+        };
+
+        // Candidate 0 produced no valid sweep timestamps, so candidates[0] belongs to candidate 1.
+        let mut candidates = vec![CandidateTiming {
+            config: cfg1,
+            median_gpu_ns: 150,
+        }];
+        let mut best_idx = Some((1, 150));
+        bench::record_candidate0_retry(&mut candidates, cfg0, 120, &mut best_idx);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].config, cfg0);
+        assert_eq!(candidates[0].median_gpu_ns, 120);
+        assert_eq!(candidates[1].config, cfg1);
+        assert_eq!(candidates[1].median_gpu_ns, 150);
+        assert_eq!(best_idx, Some((0, 120)));
+
+        // Slower retry preserves the lower median for candidate 0.
+        bench::record_candidate0_retry(&mut candidates, cfg0, 140, &mut best_idx);
+        assert_eq!(candidates[0].median_gpu_ns, 120);
+        assert_eq!(best_idx, Some((0, 120)));
+
+        // Faster retry updates candidate 0 in place.
+        bench::record_candidate0_retry(&mut candidates, cfg0, 110, &mut best_idx);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].median_gpu_ns, 110);
+        assert_eq!(best_idx, Some((0, 110)));
+    }
+
+    #[test]
+    fn shootout_decision_keeps_selected_config_and_rejects_incomplete_cache() {
+        let cfg_a = MeshTuneConfig {
+            workgroup_size: 64,
+            ..MeshTuneConfig::default()
+        };
+        let cfg_b = MeshTuneConfig {
+            workgroup_size: 32,
+            ..MeshTuneConfig::default()
+        };
+
+        // Sweep picked A (100ns vs B=105ns); shootout measured A=120ns, Flat=110ns, MDI=130ns.
+        // Auto must keep A as the selected config and pick Flat (not Mesh via B's sweep 105ns).
+        let report = BenchmarkReport {
+            candidates: vec![
+                CandidateTiming {
+                    config: cfg_a,
+                    median_gpu_ns: 100,
+                },
+                CandidateTiming {
+                    config: cfg_b,
+                    median_gpu_ns: 105,
+                },
+            ],
+            mesh_shootout: Some(CandidateTiming {
+                config: cfg_a,
+                median_gpu_ns: 120,
+            }),
+            shootout_complete: true,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: Some(90),
+            hiz_off_ns: Some(100),
+        };
+        let decision = resolve_report_decision(&report, true, true, true);
+        assert_eq!(decision.selected_mesh_cfg, Some(cfg_a));
+        assert_eq!(decision.mesh_shootout_ns, Some(120));
+        assert_eq!(decision.recommended_backend, TerrainBackend::Flat);
+        assert!(decision.comparison_complete);
+
+        // Deadline expired after MDI + Flat slots before Mesh ran: sweep config stays available,
+        // but comparison is incomplete so the backend decision must not be cached.
+        let incomplete = BenchmarkReport {
+            candidates: vec![CandidateTiming {
+                config: cfg_a,
+                median_gpu_ns: 100,
+            }],
+            mesh_shootout: None,
+            shootout_complete: false,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: None,
+            hiz_off_ns: None,
+        };
+        let inc_decision = resolve_report_decision(&incomplete, true, true, true);
+        assert_eq!(inc_decision.selected_mesh_cfg, Some(cfg_a));
+        assert_eq!(inc_decision.mesh_shootout_ns, None);
+        assert_eq!(inc_decision.recommended_backend, TerrainBackend::Flat);
+        assert!(!inc_decision.comparison_complete);
+
+        // Non-mesh GPU: requires only MDI + Flat and completed shootout.
+        let non_mesh = BenchmarkReport {
+            candidates: Vec::new(),
+            mesh_shootout: None,
+            shootout_complete: true,
+            mdi_baseline_ns: Some(130),
+            flat_baseline_ns: Some(110),
+            hiz_on_ns: None,
+            hiz_off_ns: None,
+        };
+        let nm_decision = resolve_report_decision(&non_mesh, false, true, true);
+        assert_eq!(nm_decision.selected_mesh_cfg, None);
+        assert_eq!(nm_decision.recommended_backend, TerrainBackend::Flat);
+        assert!(nm_decision.comparison_complete);
     }
 }

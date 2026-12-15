@@ -35,6 +35,10 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long `stop` may take before the game is killed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the post-`Done` readiness probe retries while the game finishes its initial save and
+/// hands its control endpoint from the startup stub to the tick loop. Short, so `Running` (and with
+/// it `notification/server/started`) follows the game's first real answer within milliseconds.
+const READY_PROBE_INTERVAL: Duration = Duration::from_millis(15);
 
 /// A line from the supervisor, in the game's log format (`[HH:mm:ss] [thread/LEVEL]: message`, local time
 /// as the game's own lines), on stdout and in the log the API serves.
@@ -172,6 +176,13 @@ fn prepare_world(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<()
 /// `[proxy]` on: starts its listener on the public port and says which port the game listens on, behind it.
 /// With it off, a `forwarding.secret` the proxy left is removed (the game would refuse everyone else with it).
 fn start_proxy(shared: &Arc<Shared>, dir: &Path, config: &Config) -> Result<Option<u16>, String> {
+    // Decided here once, like the listeners: a later `server.port`/`bind` edit
+    // waits for the restart that applies it, and the query keeps telling players
+    // the address they really use.
+    *shared.hosting.lock().unwrap() = Some(crate::api::Hosting {
+        ip: config.server.bind.clone(),
+        port: config.server.port,
+    });
     if !config.proxy.enabled {
         crate::proxy::remove_own_secret(dir);
         return Ok(None);
@@ -321,6 +332,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             config.engine.low_memory,
             config.engine.parallel_tick,
             &config.entities,
+            &config.regions,
             transfers.as_deref(),
         );
         let (mut child, _leases) = match spawned {
@@ -683,16 +695,23 @@ fn is_done_message(message: &str) -> bool {
     message.starts_with("Done (")
 }
 
-/// Marks the process ready only if it is still the current process in its startup phase.
+/// Marks the process ready only if it is still the current process in its startup phase. Called by
+/// the readiness probe once the game's control endpoint answers for real — after its post-`Done`
+/// initial save and the startup-control handover, as vanilla sends `serverStarted` after
+/// `saveEverything` at the end of `initServer` — never at the `Done` line itself. The started
+/// notification goes out before waiters are woken, so no dispatch can answer ahead of it.
 fn mark_running(shared: &Shared, pid: u32) -> bool {
-    let mut state = shared.state.lock().unwrap();
-    if state.engine_pid != Some(pid) || state.phase != Phase::Starting {
-        return false;
+    {
+        let mut state = shared.state.lock().unwrap();
+        if state.engine_pid != Some(pid) || state.phase != Phase::Starting {
+            return false;
+        }
+        state.phase = Phase::Running;
+        state.done_seen = false;
     }
-    state.phase = Phase::Running;
-    drop(state);
     shared.emit("phase", json!({ "phase": "running" }));
     crate::management::started(shared);
+    shared.phase_changed.notify_all();
     true
 }
 
@@ -732,7 +751,7 @@ fn wait_for_ready(shared: Arc<Shared>, pid: u32) {
             }
             Err(_) => {}
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(READY_PROBE_INTERVAL);
     }
 }
 
@@ -753,6 +772,9 @@ fn pump(shared: &Arc<Shared>, pid: u32, from: impl Read + Send + 'static, to_std
                     let message = info_message(&line);
                     if is_done_message(message) && !readiness_started {
                         readiness_started = true;
+                        // The post-`Done` window opens here: dispatch waits for readiness from now
+                        // on (management.rs), while the probe below still decides when that is.
+                        shared.note_done_seen(pid);
                         let ready = shared.clone();
                         let _ = thread::Builder::new()
                             .name("engine-readiness".into())
@@ -842,6 +864,9 @@ fn schedule_backups(shared: Arc<Shared>) {
         .name("backups".into())
         .spawn(move || {
             let mut last = Instant::now();
+            // A restart refused the last try: the zip was not made, so the next
+            // tick tries again instead of waiting out another whole interval.
+            let mut retry = false;
             loop {
                 thread::sleep(Duration::from_secs(30));
                 let Ok(config) = Config::load(&shared.dir) else {
@@ -850,10 +875,15 @@ fn schedule_backups(shared: Arc<Shared>) {
                 let Ok(Some(every)) = config.backups.interval() else {
                     continue;
                 };
-                if last.elapsed() < every || shared.state.lock().unwrap().phase != Phase::Running {
+                if shared.state.lock().unwrap().phase != Phase::Running {
                     continue;
                 }
-                last = Instant::now();
+                let now = Instant::now();
+                if !backup_due(last, every, retry, now) {
+                    continue;
+                }
+                retry = false;
+                last = now;
                 match shared.back_up(&backup::auto_name(std::time::SystemTime::now())) {
                     Ok(path) => {
                         note(&shared, "INFO", &format!("Backed up to {}", path.display()));
@@ -866,14 +896,58 @@ fn schedule_backups(shared: Arc<Shared>) {
                             );
                         }
                     }
-                    Err(e) => note(
-                        &shared,
-                        "WARN",
-                        &format!("The automatic backup failed: {e}"),
-                    ),
+                    Err(e) => {
+                        retry = e == crate::api::RESTARTING;
+                        note(
+                            &shared,
+                            "WARN",
+                            &format!("The automatic backup failed: {e}"),
+                        );
+                    }
                 }
             }
         });
+}
+
+/// Whether the automatic backup is due: the interval has passed since the last
+/// one, or that one was refused because a restart still had the old game saving.
+fn backup_due(last: Instant, every: Duration, retry: bool, now: Instant) -> bool {
+    retry || now.duration_since(last) >= every
+}
+
+/// How a finished game run is classified (the `supervise` loop's exit match):
+/// not-up first, then a requested restart — unless a shutdown was asked for
+/// since, which wins over both restart paths — then a clean stop, else crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    NotUp,
+    Restart,
+    /// `/restart` in game: the restart exit code, with its log/phase side effects.
+    RestartByCode,
+    Stopped,
+    Crashed,
+}
+
+fn classify_exit(
+    code: Option<i32>,
+    not_up: bool,
+    restart: bool,
+    shutdown: bool,
+    stopping: bool,
+) -> ExitKind {
+    if not_up {
+        return ExitKind::NotUp;
+    }
+    if restart && !shutdown {
+        return ExitKind::Restart;
+    }
+    if code == Some(engine::RESTART_EXIT_CODE) && !shutdown {
+        return ExitKind::RestartByCode;
+    }
+    if stopping || code == Some(0) {
+        return ExitKind::Stopped;
+    }
+    ExitKind::Crashed
 }
 
 /// Runs one engine process to its end: console lines in, the log out, and a clean `stop` when asked.
@@ -947,6 +1021,9 @@ fn supervise(
             // another way (in game, RCON, `horizon-server cmd`) leaves the supervisor and its API up.
             if command == "stop" {
                 shared.shutdown.store(true, Ordering::SeqCst);
+                // A shutdown asked for since a restart request wins over it, as
+                // on the force-stop and signal/API-stop paths below.
+                restart = false;
                 shared.proxy(crate::proxy::Proxy::closing);
             }
             if command == "stop" && stopping.is_none() {
@@ -1001,23 +1078,26 @@ fn supervise(
             let _ = child.kill();
             stopping = Some(Instant::now());
         }
-        match child_status {
-            Some(_) if not_up => return Exit::NotUp,
-            Some(_) if restart => return Exit::Restart,
-            // `/restart` in game, on the console or through RCON: the game saved, stopped and says so by its exit
-            // code. A shutdown asked for since wins: it is not started again.
-            Some(status)
-                if status.code() == Some(engine::RESTART_EXIT_CODE)
-                    && !shared.shutdown.load(Ordering::SeqCst) =>
-            {
-                note(shared, "INFO", "Restarting the server");
-                shared.set_phase(Phase::Restarting);
-                return Exit::Restart;
-            }
-            Some(status) if stopping.is_some() || status.success() => return Exit::Stopped,
-            Some(status) => return Exit::Crashed(status),
-            None => thread::sleep(Duration::from_millis(50)),
+        if let Some(status) = child_status {
+            return match classify_exit(
+                status.code(),
+                not_up,
+                restart,
+                shared.shutdown.load(Ordering::SeqCst),
+                stopping.is_some(),
+            ) {
+                ExitKind::NotUp => Exit::NotUp,
+                ExitKind::Restart => Exit::Restart,
+                ExitKind::RestartByCode => {
+                    note(shared, "INFO", "Restarting the server");
+                    shared.set_phase(Phase::Restarting);
+                    Exit::Restart
+                }
+                ExitKind::Stopped => Exit::Stopped,
+                ExitKind::Crashed => Exit::Crashed(status),
+            };
         }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1119,6 +1199,22 @@ impl EngineWriter {
 mod tests {
     use super::*;
 
+    /// A backup refused during a restart is tried at the next tick, not after
+    /// another whole interval; an ordinary failure waits the interval out.
+    #[test]
+    fn a_restart_refusal_retries_the_automatic_backup_at_the_next_tick() {
+        let now = Instant::now();
+        let every = Duration::from_secs(6 * 60 * 60);
+        assert!(!backup_due(
+            now,
+            every,
+            false,
+            now + Duration::from_secs(30)
+        ));
+        assert!(backup_due(now, every, false, now + every));
+        assert!(backup_due(now, every, true, now + Duration::from_secs(30)));
+    }
+
     /// A restore asked for while the game is stopped is done before the next start (the loop's
     /// head runs `apply_queued`), not left queued for some later restart.
     #[test]
@@ -1218,6 +1314,36 @@ mod tests {
         assert!(error.contains("world was not opened"), "{error}");
         assert!(pending.join("journal.json").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Exit classification: a shutdown asked for since a restart request wins
+    /// over both restart paths; the exit-code restart needs no shutdown pending.
+    #[test]
+    fn exit_classification_lets_a_later_shutdown_win_over_a_restart() {
+        let restart_code = Some(crate::engine::RESTART_EXIT_CODE);
+        // (code, not_up, restart, shutdown, stopping) -> kind
+        let cases = [
+            ((Some(1), true, false, false, true), ExitKind::NotUp),
+            ((Some(1), false, true, false, true), ExitKind::Restart),
+            // The typed-stop-during-restart case: shutdown set, restart asked.
+            ((Some(0), false, true, true, true), ExitKind::Stopped),
+            (
+                (restart_code, false, false, false, true),
+                ExitKind::RestartByCode,
+            ),
+            ((restart_code, false, false, true, true), ExitKind::Stopped),
+            ((restart_code, false, true, true, true), ExitKind::Stopped),
+            ((Some(0), false, false, false, false), ExitKind::Stopped),
+            ((Some(1), false, false, false, false), ExitKind::Crashed),
+            ((None, false, false, false, false), ExitKind::Crashed),
+        ];
+        for ((code, not_up, restart, shutdown, stopping), want) in cases {
+            assert_eq!(
+                classify_exit(code, not_up, restart, shutdown, stopping),
+                want,
+                "code={code:?} not_up={not_up} restart={restart} shutdown={shutdown} stopping={stopping}"
+            );
+        }
     }
 
     #[test]
@@ -1578,6 +1704,190 @@ mod tests {
             "Done without a control endpoint is ready"
         );
         assert_eq!(state.phase, Phase::Running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control-endpoint stub for `dir`: the first `server-status` is answered with the startup
+    /// stub's error (the game is between `Done` and its first tick), then the gate channel captures
+    /// the stub until the test lets it go, after which each further connection gets the next of
+    /// `later_replies` to its `server-status`. Returns the channel told once the error went out,
+    /// the gate to send on, and the stub thread.
+    fn startup_stub(
+        dir: &Path,
+        later_replies: &'static [&'static str],
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            launch::control_path(dir),
+            json!({ "port": port, "token": "t" }).to_string(),
+        )
+        .unwrap();
+        let (error_tx, error_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut first = listener.accept().unwrap().0;
+            {
+                let mut reader = BufReader::new(first.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                first.write_all(b"{\"ok\":true}\n").unwrap();
+                request.clear();
+                reader.read_line(&mut request).unwrap();
+                assert_eq!(request.trim(), "server-status");
+                first
+                    .write_all(b"{\"error\":\"the dedicated server is still starting\"}\n")
+                    .unwrap();
+                error_tx.send(()).unwrap();
+                gate_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            drop(first);
+            for reply in later_replies {
+                let mut stream = listener.accept().unwrap().0;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                stream.write_all(b"{\"ok\":true}\n").unwrap();
+                request.clear();
+                reader.read_line(&mut request).unwrap();
+                assert_eq!(request.trim(), "server-status");
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                drop(reader);
+                drop(stream);
+            }
+        });
+        (error_rx, gate_tx, server)
+    }
+
+    /// A management dispatch sent after `Done` but while the control endpoint still answers with
+    /// the startup stub's error: it waits (as vanilla's `submit(...).join()` does), the phase stays
+    /// `Starting` and no `server/started` goes out, then the first real answer flips the phase,
+    /// sends `server/started` and lets the dispatch answer from the game.
+    #[test]
+    fn dispatch_after_done_waits_for_readiness_then_answers() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-dispatch-wait-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Shared::with_install(&dir, None);
+        let note_rx = crate::management::test_outbox(&shared);
+        let pid = std::process::id();
+        shared.state.lock().unwrap().engine_pid = Some(pid);
+        // The probe's retry, then the dispatch's `players` (`server-status`).
+        let (error_rx, gate_tx, server) =
+            startup_stub(&dir, &["{\"tps\":20.0}", "{\"players\":[]}"]);
+        pump(
+            &shared,
+            pid,
+            std::io::Cursor::new(b"[12:00:00] [Server thread/INFO]: Done (2.1s)!\n".to_vec()),
+            false,
+        );
+        error_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(shared.phase(), Phase::Starting);
+        assert!(shared.state.lock().unwrap().done_seen);
+        assert!(
+            note_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "`server/started` waits for readiness, not just `Done`"
+        );
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let dispatch_shared = shared.clone();
+        let dispatch = thread::spawn(move || {
+            let reply = crate::management::receive(
+                &dispatch_shared,
+                1,
+                r#"{"jsonrpc":"2.0","id":1,"method":"minecraft:players"}"#,
+            );
+            let _ = reply_tx.send(reply);
+        });
+        assert!(
+            reply_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the dispatch waits instead of failing from the startup stub"
+        );
+
+        gate_tx.send(()).unwrap();
+        assert_eq!(
+            note_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/server/started"}"#
+        );
+        let reply = reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["result"], json!([]));
+        assert_eq!(shared.phase(), Phase::Running);
+        dispatch.join().unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same post-`Done` dispatch, but the run ends before the endpoint ever answers (the
+    /// initial save failed): the waiter wakes with the pre-initialization refusal, the phase never
+    /// reaches `Running` and `server/started` is never sent.
+    #[test]
+    fn dispatch_after_done_fails_when_the_run_ends_before_readiness() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-dispatch-crash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Shared::with_install(&dir, None);
+        let note_rx = crate::management::test_outbox(&shared);
+        let pid = std::process::id();
+        shared.state.lock().unwrap().engine_pid = Some(pid);
+        let (error_rx, gate_tx, server) = startup_stub(&dir, &[]);
+        pump(
+            &shared,
+            pid,
+            std::io::Cursor::new(b"[12:00:00] [Server thread/INFO]: Done (2.1s)!\n".to_vec()),
+            false,
+        );
+        error_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(shared.phase(), Phase::Starting);
+        assert!(shared.state.lock().unwrap().done_seen);
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let dispatch_shared = shared.clone();
+        let dispatch = thread::spawn(move || {
+            let reply = crate::management::receive(
+                &dispatch_shared,
+                1,
+                r#"{"jsonrpc":"2.0","id":1,"method":"minecraft:players"}"#,
+            );
+            let _ = reply_tx.send(reply);
+        });
+        assert!(
+            reply_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the dispatch is waiting out the startup window"
+        );
+
+        // What the supervisor does after a crash, before the restart backoff.
+        shared.set_phase(Phase::Restarting);
+        let reply = reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply["error"]["data"],
+            "Method cannot be dispatched pre server initialization: minecraft:players"
+        );
+        assert_ne!(shared.phase(), Phase::Running);
+        assert!(
+            note_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "`server/started` is never sent for a run that never came up"
+        );
+        gate_tx.send(()).unwrap();
+        dispatch.join().unwrap();
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

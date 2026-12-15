@@ -93,6 +93,12 @@ pub struct PackInputs {
     /// The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness):
     /// `playerMood` and `constantMood`.
     pub mood: f32,
+    /// `bossBattle`: which boss bar shows, 0 none, 1 custom, 2 the Ender Dragon,
+    /// 3 the Wither, 4 a raid.
+    pub boss_battle: i32,
+    /// `lightningBoltPosition`: the last bolt drawn this frame, camera-relative,
+    /// with `w` 1, or all zero when none was drawn (see [`lightning_bolt_position`]).
+    pub lightning_bolt_position: [f32; 4],
     /// Under `HORIZON_STILL`, the world's ticks: the pack's clock (`frameTimeCounter`,
     /// `frameCounter`) instead of the wall clock and the frames drawn, and smoothed values
     /// (`wetness`, `eyeBrightnessSmooth`, `centerDepthSmooth`) at their targets.
@@ -130,6 +136,17 @@ impl FrameTiming {
 /// 192.33 in the Nether and the End, in every program kind our probe packs read it from.
 pub fn cloud_height(sky: &crate::environment::Sky) -> f32 {
     sky.cloud_height
+}
+
+/// The `lightningBoltPosition` uniform (spec 5.2) for the bolts drawn this frame, in draw
+/// order: the last one's foot relative to the camera, in double precision as the bolt
+/// renderer offsets its instances, with `w` 1; all zero when none was drawn, so a pack tells
+/// a drawn bolt from none by `w` alone.
+pub fn lightning_bolt_position(camera: DVec3, bolts: &[super::lightning::Bolt]) -> [f32; 4] {
+    bolts.last().map_or([0.0; 4], |bolt| {
+        let d = (DVec3::from_array(bolt.at) - camera).as_vec3();
+        [d.x, d.y, d.z, 1.0]
+    })
 }
 
 /// The local player's state behind Iris's status uniforms (`currentPlayerHealth`,
@@ -207,37 +224,42 @@ impl Value {
 
     /// Writes the value as the type the pack declared, at `offset` of a std140 block.
     pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
-        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
-        let (floats, integers): ([f32; 16], [i32; 16]) = match *self {
-            Value::F(f) => (f, f.map(|v| v as i32)),
-            Value::I(i) => {
-                let mut f = [0.0; 16];
-                let mut v = [0; 16];
-                for k in 0..3 {
-                    f[k] = i[k] as f32;
-                    v[k] = i[k];
-                }
-                (f, v)
-            }
+        let count = match ty.as_bytes().last() {
+            Some(n @ b'2'..=b'4') if ty.contains("vec") => (n - b'0') as usize,
+            _ => 1,
         };
-        let count = match ty {
-            "mat4" => 16,
-            "mat3" => {
-                // std140: three columns, each padded to a vec4, from the mat4's upper left.
-                for c in 0..3 {
-                    let column: [f32; 3] = std::array::from_fn(|r| floats[c * 4 + r]);
-                    put(out, offset + c * 16, bytemuck::cast_slice(&column));
+        // Most values already have the requested representation. In particular, a float
+        // or matrix write need not convert all 16 components to integers.
+        if ty == "bool" || ty.starts_with(['i', 'u']) {
+            let mut integers = [0; 4];
+            match self {
+                Value::I(i) => integers[..3].copy_from_slice(i),
+                Value::F(f) => {
+                    for (dst, src) in integers[..count].iter_mut().zip(f) {
+                        *dst = *src as i32;
+                    }
                 }
-                return;
             }
-            t => match t.as_bytes().last() {
-                Some(n @ b'2'..=b'4') if t.contains("vec") => (n - b'0') as usize,
-                _ => 1,
-            },
-        };
-        if ints {
             put(out, offset, bytemuck::cast_slice(&integers[..count]));
+            return;
+        }
+
+        let mut converted = [0.0; 16];
+        let floats = match self {
+            Value::F(f) => f,
+            Value::I(i) => {
+                converted[..3].copy_from_slice(&i.map(|v| v as f32));
+                &converted
+            }
+        };
+        if ty == "mat3" {
+            // std140: three columns, each padded to a vec4, from the mat4's upper left.
+            for c in 0..3 {
+                let column = &floats[c * 4..c * 4 + 3];
+                put(out, offset + c * 16, bytemuck::cast_slice(column));
+            }
         } else {
+            let count = if ty == "mat4" { 16 } else { count };
             put(out, offset, bytemuck::cast_slice(&floats[..count]));
         }
     }
@@ -417,6 +439,8 @@ pub const NAMES: &[&str] = &[
     "horizonWaterPatch31",
     "isElytraFlying",
     "cloudHeight",
+    "bossBattle",
+    "lightningBoltPosition",
 ];
 
 /// What programs that draw the game's geometry (gbuffers, shadow) read as `fogMode`,
@@ -507,6 +531,25 @@ pub fn tilt_matrix(tilt: f32) -> Mat4 {
 /// The world direction of the shadow light (7.1): the sun by day, the moon by night.
 pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
     moon_light(frame, shadow, frame.sky.moon_angle)
+}
+
+/// How far in degrees a native pack's light moves between Shadow Cache redraws: the sun covers
+/// it in about 0.8 s of a running day, and a shadow 10 blocks long moves 0.04 blocks.
+pub const NATIVE_LIGHT_STEP: f32 = 0.25;
+
+/// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`),
+/// stepped for the Shadow Cache: with it on and a pack whose terrain shadow can be kept
+/// (`keepable`: no `[vertex]` or `[displacement]`), its sky angle moves in steps of
+/// `NATIVE_LIGHT_STEP`, so the kept map stays the light's between steps instead of being drawn
+/// again every frame of a running day. `shaders/` packs keep `shadow_light`, to Iris's bit.
+pub fn native_light(frame: &Frame, shadow: &Shadow, moon_angle: f32, keepable: bool) -> Vec3 {
+    let angle = light_angle(frame, moon_angle);
+    let angle = if frame.shadow_cache && keepable {
+        (angle / NATIVE_LIGHT_STEP).round() * NATIVE_LIGHT_STEP
+    } else {
+        angle
+    };
+    body(angle, shadow.sun_path_rotation).normalize()
 }
 
 /// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`).
@@ -1066,6 +1109,8 @@ impl FrameUniforms {
                 "heldBlockLightValue2" => Value::i(&[inputs.held_light[1]]),
                 "isElytraFlying" => Value::i(&[inputs.elytra_flying as i32]),
                 "cloudHeight" => Value::f(&[inputs.cloud_height]),
+                "bossBattle" => Value::i(&[inputs.boss_battle]),
+                "lightningBoltPosition" => Value::f(&inputs.lightning_bolt_position),
                 "cloudTime" => Value::f(&[inputs.cloud_time]),
                 "ambientLight" => Value::f(&[inputs.ambient_light]),
                 // Iris 1.11.7 gave both the same value in every scene measured.
@@ -1189,7 +1234,7 @@ fn components(name: &str) -> usize {
         | "skyColor"
         | "endFlashPosition" => 3,
         "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" | "screenSize" | "fsrScreenSize" => 2,
-        "entityColor" => 4,
+        "entityColor" | "lightningBoltPosition" => 4,
         // Horizon's own vec4s, a dynamic light and half a boat's water patch box; their counts
         // are ints.
         n if n.starts_with("horizonDynamicLight") && n != "horizonDynamicLightCount" => 4,
@@ -1423,7 +1468,12 @@ mod tests {
 
     #[test]
     fn elytra_and_cloud_height_uniforms_are_written() {
-        assert!(NAMES.ends_with(&["isElytraFlying", "cloudHeight"]));
+        assert!(NAMES.ends_with(&[
+            "isElytraFlying",
+            "cloudHeight",
+            "bossBattle",
+            "lightningBoltPosition"
+        ]));
         let mut out = vec![0u8; 16];
         Value::i(&[1]).write("bool", &mut out, 0);
         assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), 1);
@@ -1946,6 +1996,100 @@ pub(super) mod initial_history_tests {
         assert!((float(&u, "cloudTime")[0] - 157.98).abs() < 1e-3);
         // A trip across the 256-cell texture takes 256 * 400 ticks, then starts again.
         assert_eq!(crate::clouds::drift(256 * 400 + 3, 0.25, 256), 3.25);
+    }
+
+    /// `bossBattle` (spec 5.2) reaches the pack as the `int` the game classified, and a
+    /// custom uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn boss_battle_is_the_games_int_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            boss_battle: 3,
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(int(&u, index("bossBattle").unwrap()), 3);
+        assert!(Value::i(&[3]).read_as("bossBattle", "int"));
+        assert!(!Value::i(&[3]).read_as("bossBattle", "float"));
+        assert_eq!(zero("bossBattle").map(|v| v.n), Some(1));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.int.battle = bossBattle\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(v[0], 3.0, "the custom uniform after the frame's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+    }
+
+    /// `lightningBoltPosition` (spec 5.2): the last bolt drawn, camera-relative in double
+    /// precision with `w` 1, and all zero when none was drawn.
+    #[test]
+    fn lightning_bolt_position_is_the_last_drawn_bolt_relative_to_the_camera() {
+        let camera = DVec3::new(1000.5, 64.5, -2000.25);
+        let bolt = |at: [f64; 3]| super::super::lightning::Bolt { at, seed: 0 };
+        assert_eq!(lightning_bolt_position(camera, &[]), [0.0; 4]);
+        assert_eq!(
+            lightning_bolt_position(camera, &[bolt([1002.5, 66.5, -1994.25])]),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+        // Several drawn: the last drawn wins, as the renderer draws them in order.
+        assert_eq!(
+            lightning_bolt_position(
+                camera,
+                &[
+                    bolt([0.0, 0.0, 0.0]),
+                    bolt([999.5, 63.5, -2001.25]),
+                    bolt([1002.5, 66.5, -1994.25]),
+                ],
+            ),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+    }
+
+    /// `lightningBoltPosition` reaches the pack as the `vec4` the game computed, and a custom
+    /// uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn lightning_bolt_position_is_the_games_vec4_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            lightning_bolt_position: [2.0, -3.0, 6.0, 1.0],
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(
+            float(&u, "lightningBoltPosition")[..4],
+            [2.0, -3.0, 6.0, 1.0]
+        );
+        assert!(Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec4"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec3"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "float"));
+        assert_eq!(zero("lightningBoltPosition").map(|v| v.n), Some(4));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.vec4.p = lightningBoltPosition\nuniform.float.w = lightningBoltPosition.w\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(&v[..4], &[2.0, -3.0, 6.0, 1.0]),
+            other => panic!("the custom vec4 reads {other:?}"),
+        }
+        match u.values[NAMES.len() + 1] {
+            Value::F(v) => assert_eq!(v[0], 1.0, "the custom uniform after the vec4's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+        // No bolt drawn (the default): all zero, `w` included.
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "lightningBoltPosition")[..4], [0.0; 4]);
     }
 
     #[test]
@@ -2789,6 +2933,32 @@ pub(super) mod initial_history_tests {
         f.sky.sun_angle = 180.0;
         let night = world_look(&f, Some((0.0, 90.0)));
         assert_eq!(night.light_direction, night.moon_direction);
+    }
+
+    #[test]
+    fn a_native_light_moves_in_steps_only_with_the_shadow_cache() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut f = frame(&hud);
+        let shadow = Shadow::default();
+        let at = |f: &mut Frame<'_>, sun: f32| {
+            f.sky.sun_angle = sun;
+            f.sky.moon_angle = sun + 180.0;
+            native_light(f, &shadow, f.sky.moon_angle, true)
+        };
+        f.shadow_cache = true;
+        // within one step the light holds still, so the kept shadow map stays valid
+        assert_eq!(at(&mut f, 30.01), at(&mut f, 30.12));
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.2));
+        // on a step it is the plain light
+        assert!((at(&mut f, 30.25) - shadow_light(&f, &shadow)).length() < 1e-6);
+        // a pack whose terrain is never kept gets the plain light
+        assert!(
+            (native_light(&f, &shadow, f.sky.moon_angle, false) - shadow_light(&f, &shadow))
+                .length()
+                < 1e-6
+        );
+        f.shadow_cache = false;
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.12));
     }
 
     pub(in crate::gfx) fn frame(hud: &HudBatch) -> Frame<'_> {

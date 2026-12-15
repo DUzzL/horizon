@@ -135,10 +135,15 @@ pub fn clientbound(
             return v1_21_1::recipes::clientbound(session, id, payload)
                 .map(|body| body.map(|body| (id, Some(body))));
         }
-        if id == cb::CONTAINER_SET_SLOT
-            && let Some((id, body)) = v1_21_1::container_slot(session, payload)?
-        {
-            return Ok(Some((id, Some(body))));
+        if id == cb::CONTAINER_SET_SLOT {
+            // The old client ignored a window that was neither its menu nor -1 (cursor) or -2
+            // (inventory), rather than disconnecting.
+            if matches!(payload.first().map(|&b| b as i8), Some(i8::MIN..=-3)) {
+                return Ok(None);
+            }
+            if let Some((id, body)) = v1_21_1::container_slot(session, payload)? {
+                return Ok(Some((id, Some(body))));
+            }
         }
         if id == cb::EXPLODE {
             return v1_21_1::explosion(session, payload).map(|body| Some((id, Some(body))));
@@ -312,6 +317,13 @@ pub fn clientbound(
             }
             strip_id(p.encode())
         }
+        (State::Play, cb::BLOCK_EVENT) => {
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::BlockEvent(e) = &mut p {
+                e.block = ids.block.up(e.block).unwrap_or(0);
+            }
+            strip_id(p.encode())
+        }
         (State::Play, cb::SECTION_BLOCKS_UPDATE) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::SectionBlocksUpdate(s) = &mut p {
@@ -353,6 +365,10 @@ pub fn clientbound(
                 }
                 if session.version.at_most(ServerVersion::V1_21_1) {
                     v1_21_1::boats::metadata(session, d);
+                    v1_21_1::entity_data(session, d);
+                }
+                if session.version.at_most(ServerVersion::V1_21_3) {
+                    v1_21_3::entity_data(session, d);
                 }
                 if session.version.at_most(ServerVersion::V1_21_4) {
                     v1_21_4::entity_data(session, d);
@@ -389,7 +405,11 @@ pub fn clientbound(
             | cb::SOUND_ENTITY
             | cb::RECIPE_BOOK_ADD
             | cb::PLACE_GHOST_RECIPE
-            | cb::COMMANDS,
+            // Property sets, inputs and displays carry item ids in the
+            // server's numbering (the <=1.21.1 form has its own arm above).
+            | cb::UPDATE_RECIPES
+            | cb::COMMANDS
+            | cb::AWARD_STATS,
         ) => redecode(ids, id, payload)?,
         _ => return Ok(Some((id, before.or(normalized_text)))),
     };
@@ -701,6 +721,7 @@ fn strip_id(body: Vec<u8>) -> Vec<u8> {
 /// client resolves through RegistryData, without pretending to synchronize newer custom definitions.
 fn legacy_registries(session: &Session) -> Vec<Vec<u8>> {
     let version = session.version;
+    use super::client_session::{CAT_VARIANTS_1_20_5, FROG_VARIANTS_1_20_5};
     use super::v1_20_6_ids::{ENCHANTMENT_NAMES, PAINTING_VARIANT_NAMES};
     let mut tables: Vec<(&str, &[&str])> = Vec::new();
     if version.at_most(ServerVersion::V1_20_3) {
@@ -710,11 +731,23 @@ fn legacy_registries(session: &Session) -> Vec<Vec<u8>> {
             ("minecraft:painting_variant", old::PAINTING_VARIANT_NAMES),
             ("minecraft:banner_pattern", old::BANNER_PATTERN_NAMES),
             ("minecraft:wolf_variant", &["minecraft:pale"]),
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
         ]);
     } else if version.at_most(ServerVersion::V1_20_6) {
         tables.extend([
             ("minecraft:enchantment", ENCHANTMENT_NAMES),
             ("minecraft:painting_variant", PAINTING_VARIANT_NAMES),
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
+        ]);
+    } else if version.at_most(ServerVersion::V1_21_4) {
+        // Cats and frogs are built in until 1.21.4 (data-driven from 1.21.5, when the
+        // server syncs them): without synthesis the pinned client registers them in
+        // alphabetical order and every wire id names the wrong variant.
+        tables.extend([
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
         ]);
     }
     if version.at_most(ServerVersion::V1_21_1) {
@@ -787,6 +820,16 @@ pub(super) fn spawn_info(r: &mut Reader, version: ServerVersion) -> Result<play:
     let debug = r.bool()?;
     let flat = r.bool()?;
     let last_death = <crate::buf::Opt<play::GlobalPos>>::read(r)?;
+    let portal_cooldown = r.varint()?;
+    let sea_level = if version.at_most(ServerVersion::V1_21_1) {
+        match dimension.as_str() {
+            "minecraft:the_nether" => 32,
+            "minecraft:the_end" => 0,
+            _ => 63,
+        }
+    } else {
+        r.varint()?
+    };
     Ok(play::SpawnInfo {
         dimension_type,
         dimension,
@@ -796,13 +839,8 @@ pub(super) fn spawn_info(r: &mut Reader, version: ServerVersion) -> Result<play:
         debug,
         flat,
         last_death,
-        portal_cooldown: r.varint()?,
-        // Before the field was synced, ClientLevel inherited Level.getSeaLevel() = 63.
-        sea_level: if version.at_most(ServerVersion::V1_21_1) {
-            63
-        } else {
-            r.varint()?
-        },
+        portal_cooldown,
+        sea_level,
     })
 }
 
@@ -1289,6 +1327,23 @@ pub(crate) mod v1_21_11 {
     /// Entity data of an AgeableMob moves past the entry 26.1 inserted after the baby flag.
     pub fn entity_data(session: &Session, data: &mut play::SetEntityData) {
         let kind = session.kinds.lock().unwrap().get(&data.id).copied();
+        // Slime and magma cube became AgeableMobs in 26.1: baby at 16, age lock at 17,
+        // their size from 16 to 18 (the mirror of the down step).
+        if kind.is_some_and(|k| matches!(k, entity::SLIME | entity::MAGMA_CUBE))
+            && data.values.iter().any(|(index, _, _)| *index == 16)
+        {
+            use crate::entity_data::{Value, serializer};
+            for (index, _, _) in &mut data.values {
+                if *index == 16 {
+                    *index = 18;
+                }
+            }
+            data.values
+                .push((16, serializer::BOOLEAN, Value::Bool(false)));
+            data.values
+                .push((17, serializer::BOOLEAN, Value::Bool(false)));
+            return;
+        }
         if kind.is_some_and(|k| AGEABLE.contains(&k)) {
             for (index, _, _) in &mut data.values {
                 // 0xFF is the end of the list: an index the shift would make it stays put.
@@ -1349,6 +1404,71 @@ pub(crate) mod v1_21_11 {
     mod tests {
         use super::*;
 
+        /// A 1.21.4 server's recipe-book update names items in its own
+        /// numbering: after the translate step the property set and the
+        /// stonecutter display carry the pinned ids.
+        #[test]
+        fn a_1_21_4_recipe_update_takes_pinned_item_ids() {
+            use crate::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
+            // 1.21.4's own bytes: diamond is 836 there (1012 pinned), and its
+            // slot display type for a bare item is 2 (4 pinned).
+            let mut w = Writer::new();
+            w.varint(1);
+            w.string("minecraft:furnace_input");
+            w.varint(1);
+            w.varint(836);
+            w.varint(1);
+            w.varint(2); // holder set: one item
+            w.varint(836);
+            w.varint(2); // slot display: item
+            w.varint(836);
+            let session = Session::new(ServerVersion::V1_21_4);
+            let id = packet_ids::play::clientbound::UPDATE_RECIPES;
+            let out = crate::adapter::translate::clientbound(&session, State::Play, id, &w.data)
+                .unwrap()
+                .expect("the recipe update is renumbered")
+                .1
+                .expect("rewritten");
+            let update = UpdateRecipes::read(&mut Reader::new(&out)).unwrap();
+            assert_eq!(update.properties[0].1, [1012]);
+            assert_eq!(update.stonecutter[0].0, HolderSet::Items(vec![1012]));
+            assert_eq!(update.stonecutter[0].1, SlotDisplay::Item(1012));
+        }
+
+        #[test]
+        fn a_slimes_size_moves_to_18_with_its_new_flags() {
+            use crate::entity_data::{Value, serializer};
+            let session = Session::new(ServerVersion::V1_21_11);
+            for (id, kind) in [(1, entity::SLIME), (2, entity::MAGMA_CUBE)] {
+                session.kinds.lock().unwrap().insert(id, kind);
+                let mut p = play::SetEntityData {
+                    id,
+                    values: vec![(16, serializer::INT, Value::Int(4))],
+                };
+                entity_data(&session, &mut p);
+                assert!(
+                    p.values.contains(&(18, serializer::INT, Value::Int(4))),
+                    "{kind:?} size"
+                );
+                assert!(
+                    p.values
+                        .contains(&(16, serializer::BOOLEAN, Value::Bool(false))),
+                    "{kind:?} flag at 16"
+                );
+                assert!(
+                    p.values
+                        .contains(&(17, serializer::BOOLEAN, Value::Bool(false))),
+                    "{kind:?} flag at 17"
+                );
+                // A partial update without the size leaves the flags alone.
+                let mut partial = play::SetEntityData {
+                    id,
+                    values: vec![(0, serializer::BYTE, Value::Byte(0))],
+                };
+                entity_data(&session, &mut partial);
+                assert_eq!(partial.values.len(), 1, "{kind:?} partial");
+            }
+        }
         #[test]
         fn a_1_21_11_time_becomes_the_overworld_clock() {
             let mut w = Writer::new();
@@ -2608,6 +2728,30 @@ pub(crate) mod client_layout_v1_21_1 {
         }
 
         #[test]
+        fn a_pre_1_21_2_login_synthesizes_its_dimensions_sea_level() {
+            for (dimension, sea_level) in [
+                ("minecraft:the_nether", 32),
+                ("minecraft:the_end", 0),
+                ("minecraft:overworld", 63),
+                ("custom:dim", 63),
+            ] {
+                let mut w = Writer::new();
+                w.varint(0);
+                w.string(dimension);
+                w.i64(42);
+                w.u8(0);
+                w.i8(-1);
+                w.bool(false);
+                w.bool(false);
+                w.bool(false);
+                w.varint(5);
+                let info = spawn_info(&mut Reader::new(&w.data), ServerVersion::V1_21_1).unwrap();
+                assert_eq!(info.sea_level, sea_level, "{dimension}");
+                assert_eq!(info.portal_cooldown, 5, "{dimension}");
+            }
+        }
+
+        #[test]
         fn a_teleport_s_angles_become_degrees_and_its_velocity_is_zero() {
             let mut w = Writer::new();
             w.varint(9);
@@ -2657,6 +2801,117 @@ pub(crate) mod client_layout_v1_21_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_event_reasons_pass_through_translate_unchanged() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // The packet's event byte is a reason enum id (10 elder guardian, 11 immediate
+        // respawn), not a `minecraft:game_event` registry id: it passes through as-is.
+        for event in [9u8, 10, 11] {
+            let packet = play::Clientbound::GameEvent(play::GameEvent { event, param: 1.5 });
+            let body = strip_id(packet.encode());
+            let (id, out) = clientbound(
+                &session,
+                State::Play,
+                packet_ids::play::clientbound::GAME_EVENT,
+                &body,
+            )
+            .unwrap()
+            .unwrap();
+            let p = play::Clientbound::decode(id, out.as_deref().unwrap_or(&body)).unwrap();
+            let play::Clientbound::GameEvent(e) = p else {
+                panic!("{p:?}");
+            };
+            assert_eq!(e.event, event);
+            assert_eq!(e.param, 1.5);
+        }
+    }
+
+    #[test]
+    fn legacy_registries_synthesize_builtin_cats_and_frogs_until_1_21_4() {
+        let names = |version: ServerVersion, registry: &str| {
+            legacy_registries(&Session::new(version))
+                .iter()
+                .filter_map(|body| configuration::RegistryData::read(&mut Reader::new(body)).ok())
+                .find(|data| data.registry == registry)
+                .map(|data| {
+                    data.entries
+                        .iter()
+                        .map(|e| e.id.clone())
+                        .collect::<Vec<_>>()
+                })
+        };
+        for version in [
+            ServerVersion::V1_20_2,
+            ServerVersion::V1_20_6,
+            ServerVersion::V1_21_1,
+            ServerVersion::V1_21_4,
+        ] {
+            let cats = names(version, "minecraft:cat_variant").expect("cats synthesized");
+            assert_eq!(cats.len(), 11, "{version:?}");
+            assert_eq!(cats[0], "minecraft:tabby", "{version:?}");
+            assert_eq!(cats[1], "minecraft:black", "{version:?}");
+            let frogs = names(version, "minecraft:frog_variant").expect("frogs synthesized");
+            assert_eq!(
+                frogs,
+                ["minecraft:temperate", "minecraft:warm", "minecraft:cold"],
+                "{version:?}"
+            );
+        }
+        // From 1.21.5 the server syncs these registries itself.
+        assert!(names(ServerVersion::V1_21_5, "minecraft:cat_variant").is_none());
+    }
+
+    #[test]
+    fn award_stats_take_the_pinned_ids_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // 1.21.11 numbers: crafted emerald 899 (1013 pinned), custom bell_ring 70 (71).
+        let mut w = Writer::new();
+        w.varint(2);
+        for (kind, value, count) in [(1, 899, 3), (8, 70, 5)] {
+            w.varint(kind);
+            w.varint(value);
+            w.varint(count);
+        }
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::AWARD_STATS,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, packet_ids::play::clientbound::AWARD_STATS);
+        let stats = play::StatList::read(&mut Reader::new(&body.unwrap())).unwrap();
+        assert_eq!(stats, vec![(1, 1013, 3), (8, 71, 5)]);
+    }
+
+    #[test]
+    fn a_block_event_takes_the_pinned_block_id_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_8);
+        // 1.21.8 numbers bamboo_planks 23 (24 pinned).
+        let packet = play::Clientbound::BlockEvent(play::BlockEvent {
+            pos: [1, 2, 3],
+            b0: 4,
+            b1: 5,
+            block: 23,
+        });
+        let body = strip_id(packet.encode());
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::BLOCK_EVENT,
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        let p = play::Clientbound::decode(id, &body.unwrap()).unwrap();
+        let play::Clientbound::BlockEvent(e) = p else {
+            panic!("{p:?}");
+        };
+        assert_eq!(e.block, 24);
+        assert_eq!((e.pos, e.b0, e.b1), ([1, 2, 3], 4, 5));
+    }
 
     #[test]
     fn a_1_21_11_unknown_entity_is_dropped_and_vanilla_entities_are_remapped() {
@@ -3070,6 +3325,18 @@ mod legacy_registry_tests {
         assert_eq!(paintings.entries.len(), 30);
         assert_eq!(paintings.entries[0].id, "minecraft:kebab");
         assert_eq!(paintings.entries[29].id, "minecraft:donkey_kong");
+        let (id, body) = session.next_incoming().unwrap();
+        assert_eq!(id, registry);
+        let cats = configuration::RegistryData::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!(cats.registry, "minecraft:cat_variant");
+        assert_eq!(cats.entries.len(), 11);
+        assert_eq!(cats.entries[0].id, "minecraft:tabby");
+        let (id, body) = session.next_incoming().unwrap();
+        assert_eq!(id, registry);
+        let frogs = configuration::RegistryData::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!(frogs.registry, "minecraft:frog_variant");
+        assert_eq!(frogs.entries.len(), 3);
+        assert_eq!(frogs.entries[0].id, "minecraft:temperate");
         let (id, body) = session.next_incoming().unwrap();
         assert_eq!(id, registry);
         let instruments = configuration::RegistryData::read(&mut Reader::new(&body)).unwrap();

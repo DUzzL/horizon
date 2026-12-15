@@ -16,7 +16,7 @@ use horizon_client::{
     containers::{BlockEntity, FurnaceKind},
     hud::{HudAtlas, HudBatch, Rect, rgba},
     items::ItemStack,
-    menu::place::{PostPlace, Stacked},
+    menu::place::{CraftScratch, PostPlace, Stacked},
     random_source,
     recipe_book::{Book, BookType, ClientBook, Collection, Entry, GhostTarget, Tab},
     recipe_book_screen::{
@@ -86,6 +86,9 @@ pub(super) struct RecipeUi {
     custom: mod_screen::ModRecipeUi,
     /// The last authoritative property-set and stonecutter generation.
     pub(super) server_properties: crate::recipe_book::ServerRecipeProperties,
+    /// Single player: the station tables of the server this window runs,
+    /// which its world's packs are part of (`Integrated::stations`).
+    pub(super) integrated_stations: Option<std::sync::Arc<horizon_client::stations::StationData>>,
     book: Option<Book>,
     tab: Option<Tab>,
     pub(super) search: Option<EditBox>,
@@ -150,6 +153,53 @@ impl TransferChecks {
         self.asked = Some((tag, display_id, now));
         Some(tag)
     }
+
+    fn answer(&self, display_id: i32) -> Option<RecipeTransferCheck> {
+        self.answers
+            .iter()
+            .find(|a| a.display_id == display_id)
+            .map(|a| a.check.clone())
+    }
+
+    fn needs_ask(&self, display_id: i32, now: Instant) -> bool {
+        let waiting = self
+            .asked
+            .is_some_and(|(_, _, at)| now.duration_since(at) < CHECK_WAIT);
+        if waiting {
+            return false;
+        }
+        match self.answers.iter().find(|a| a.display_id == display_id) {
+            None => true,
+            Some(a) => now.duration_since(a.at) >= CHECK_REFRESH,
+        }
+    }
+
+    fn record(
+        &mut self,
+        tag: i32,
+        container: i32,
+        check: RecipeTransferCheck,
+        now: Instant,
+    ) -> bool {
+        if self.asked.map(|(id, _, _)| id) != Some(tag)
+            || self.seen.as_ref().map(|s| s.0) != Some(container)
+        {
+            return false;
+        }
+        let (_, display_id, _) = self.asked.take().unwrap();
+        if let Some(i) = self.answers.iter().position(|a| a.display_id == display_id) {
+            self.answers.remove(i);
+        }
+        if self.answers.len() >= CHECK_KEPT {
+            self.answers.remove(0);
+        }
+        self.answers.push(CheckAnswer {
+            display_id,
+            at: now,
+            check,
+        });
+        true
+    }
 }
 
 /// One answer of `TransferChecks`.
@@ -157,16 +207,12 @@ struct CheckAnswer {
     display_id: i32,
     /// When it came.
     at: Instant,
-    /// How many times it was asked again for this view of the menu.
-    refreshes: u32,
     check: RecipeTransferCheck,
 }
 
 /// How old an answer is asked again while it is wanted (chests beside a
-/// station change without the client seeing it), and how many times for one
-/// view of the menu.
-const CHECK_REFRESH: Duration = Duration::from_secs(2);
-const CHECK_REFRESHES: u32 = 15;
+/// station change without the client seeing it).
+const CHECK_REFRESH: Duration = Duration::from_millis(500);
 /// A request with no answer this long is given up, and another may go.
 const CHECK_WAIT: Duration = Duration::from_millis(500);
 /// The answers kept for one view of the menu.
@@ -418,6 +464,7 @@ impl Game<'_> {
                 can_equip: None,
                 known_recipes: Some(&self.level.recipe_book),
                 slot_rules: Some(self),
+                item_names: Some(self),
             };
             for i in 0..36 {
                 menu.set_player_item(i, self.inventory[i].clone());
@@ -516,19 +563,19 @@ impl Game<'_> {
                 .or_else(|| r.registries.name(registry, id))
                 .map(str::to_owned)
         };
-        let item = |id: i32| name_of("minecraft:item", id);
         let category = |id: i32| {
             name_of("minecraft:recipe_book_category", id).or_else(|| {
                 horizon_client::recipe_book::Category::from_id(id).map(|c| c.name().to_owned())
             })
         };
-        let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
         book.use_server_entries(
             entries,
             &horizon_client::recipe_book::PacketNames {
-                item: &item,
+                item: &|id| name_of("minecraft:item", id),
                 category: &category,
-                tag: &tag,
+                tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
+                dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
+                stack: Some(&|sent| self.to_stack(&Some(sent.clone()))),
             },
         );
     }
@@ -608,10 +655,10 @@ impl Game<'_> {
         };
         let filtering = self.book_filtering(book_type);
         let (gw, gh) = self.book_grid();
-        let available = self.book_available(book_type);
-        let shown = |e: &Entry| {
+        let (available, mut scratch) = (self.book_available(book_type), CraftScratch::default());
+        let mut shown = |e: &Entry| {
             (book_type != BookType::Crafting || e.fits(gw, gh))
-                && (!filtering || book.can_craft(e, &available))
+                && (!filtering || book.can_craft_with(e, &available, &mut scratch))
         };
         let new = |level: &Self, e: &Entry| level.level.recipe_book.to_be_displayed.contains(&e.id);
         let mut tabs = Vec::new();
@@ -665,13 +712,11 @@ impl Game<'_> {
         let Some(book) = ui.book.as_ref() else {
             return View::default();
         };
-        let available = self.book_available(book_type);
+        let (available, mut scratch) = (self.book_available(book_type), CraftScratch::default());
         let (gw, gh) = self.book_grid();
-        let selected = |e: &Entry| match book_type {
-            BookType::Crafting => e.fits(gw, gh),
-            _ => true,
-        };
-        let craftable = |e: &Entry| selected(e) && book.can_craft(e, &available);
+        let selected = |e: &Entry| book_type != BookType::Crafting || e.fits(gw, gh);
+        let mut craftable =
+            |e: &Entry| selected(e) && book.can_craft_with(e, &available, &mut scratch);
         let filtering = self.book_filtering(book_type);
         let mut tabs = Vec::new();
         for tab in book_type.tabs() {
@@ -1590,10 +1635,10 @@ impl Game<'_> {
     /// transfer of `display_id` into the open crafting grid. Asked for when
     /// there is no answer for what the client sees now (the window, its state
     /// id, the inventory and the grid), and again every `CHECK_REFRESH` while
-    /// it is wanted, at most `CHECK_REFRESHES` times for that view: chests a
-    /// station takes from change where the client can't see them. One request
-    /// out at a time. None until the answer comes, outside a screen that takes
-    /// recipes, and on a server that doesn't advertise `horizon:recipe_check`.
+    /// it is wanted: chests a station takes from change where the client can't
+    /// see them. One request out at a time. None until the answer comes,
+    /// outside a screen that takes recipes, and on a server that doesn't
+    /// advertise `horizon:recipe_check`.
     pub(in crate::game) fn transfer_recipe_check(
         &mut self,
         display_id: i32,
@@ -1635,14 +1680,8 @@ impl Game<'_> {
                 ..Default::default()
             };
         }
-        let answer = (checks.answers.iter()).find(|a| a.display_id == display_id);
-        let ask = match answer {
-            None => true,
-            Some(a) => a.refreshes < CHECK_REFRESHES && now.duration_since(a.at) >= CHECK_REFRESH,
-        };
-        let answer = answer.map(|a| a.check.clone());
-        let waiting = (checks.asked).is_some_and(|(_, _, at)| now.duration_since(at) < CHECK_WAIT);
-        if ask && !waiting {
+        let answer = checks.answer(display_id);
+        if checks.needs_ask(display_id, now) {
             self.ensure_book();
             let id = (self.recipe_ui.book.as_ref())
                 .and_then(|book| book.entries.iter().find(|e| e.display_id == display_id))
@@ -1689,34 +1728,18 @@ impl Game<'_> {
                 missing_cells.push(u32::from(cell));
             }
         }
-        let checks = &mut self.recipe_ui.checks;
-        if reader.remaining() != 0
-            || checks.asked.map(|(id, _, _)| id) != Some(tag)
-            || checks.seen.as_ref().map(|s| s.0) != Some(container)
-        {
+        if reader.remaining() != 0 {
             return;
         }
-        let (_, display_id, _) = checks.asked.take().unwrap();
-        let refreshes = match checks
-            .answers
-            .iter()
-            .position(|a| a.display_id == display_id)
-        {
-            Some(i) => checks.answers.remove(i).refreshes + 1,
-            None => 0,
-        };
-        if checks.answers.len() >= CHECK_KEPT {
-            checks.answers.remove(0);
-        }
-        checks.answers.push(CheckAnswer {
-            display_id,
-            at: Instant::now(),
-            refreshes,
-            check: RecipeTransferCheck {
+        self.recipe_ui.checks.record(
+            tag,
+            container,
+            RecipeTransferCheck {
                 result,
                 missing_cells,
             },
-        });
+            Instant::now(),
+        );
     }
 
     /// `ServerboundPlaceRecipePacket`: the server places the recipe
@@ -1767,7 +1790,7 @@ impl Game<'_> {
     /// The container changed under the book: comparators and saving.
     fn recipe_book_changed(&mut self) {
         if let Some(key) = self.container {
-            self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+            self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
             self.container_changed(key);
         }
     }
@@ -1957,7 +1980,7 @@ impl Game<'_> {
                         .map(|e| vec![book.entries[e.0].result.clone()])
                         .collect();
                     let stack = screen::display_stack(&results, self.swap_index());
-                    let item = horizon_client::stations::hover_name(&self.pack.names, &stack);
+                    let item = self.stack_hover_name(&stack);
                     let (x, y) = Self::button_pos(xo, yo, n);
                     in_book(
                         Narratable::recipe(item, b.entries.len() > 1, [x, y, 25.0, 25.0]),
@@ -2372,6 +2395,39 @@ mod request_generation_tests {
             checks.asked.map(|(tag, id, _)| (tag, id)),
             Some((retry, 42))
         );
+    }
+
+    #[test]
+    fn wanted_check_answers_keep_refreshing_without_a_lifetime_cap() {
+        let mut checks = TransferChecks {
+            seen: Some((7, 1, Vec::new())),
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for round in 0..25 {
+            assert!(
+                checks.needs_ask(42, now),
+                "round {round} should be eligible to refresh"
+            );
+            let tag = checks.ask(42, now).unwrap();
+            assert!(!checks.needs_ask(42, now));
+            let expected = if round < 24 {
+                RecipeTransferCheck {
+                    result: RecipeTransferResult::Missing,
+                    missing_cells: vec![round],
+                }
+            } else {
+                RecipeTransferCheck {
+                    result: RecipeTransferResult::Moves,
+                    missing_cells: Vec::new(),
+                }
+            };
+            assert!(checks.record(tag, 7, expected.clone(), now));
+            assert_eq!(checks.answer(42), Some(expected));
+            assert!(!checks.needs_ask(42, now));
+            now += CHECK_REFRESH;
+        }
+        assert!(checks.needs_ask(42, now));
     }
 }
 

@@ -56,6 +56,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // Per-map mod data synced alongside map updates.
+            C::CustomPayload(p) if p.channel == horizon_protocol::map_custom_data::CHANNEL => {
+                self.remote_map_custom_data(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;
@@ -110,6 +114,7 @@ impl Game<'_> {
                     r.local_entity_silent = false;
                     // handleLogin: the new LocalPlayer is the camera.
                     r.camera = None;
+                    self.spectated_camera_last.set(None);
                     r.logged_in = true;
                     r.view_distance = p.chunk_radius;
                     r.simulation_distance = p.simulation_distance;
@@ -241,6 +246,7 @@ impl Game<'_> {
                     r.health = (20.0, 20, 5.0);
                     // handleRespawn: the new LocalPlayer is the camera.
                     r.camera = None;
+                    self.spectated_camera_last.set(None);
                 }
                 self.capture(true);
                 if let Some((old_id, uuid)) = old_player {
@@ -288,6 +294,7 @@ impl Game<'_> {
             // ClientPacketListener.handleBlockDestruction: another player's crack.
             C::BlockDestruction(p) => {
                 self.destroy_block_progress(p.id, p.pos, i32::from(p.progress));
+                self.client_break_progress(p.id, p.pos, i32::from(p.progress));
             }
             C::SectionBlocksUpdate(p) => {
                 for (pos, state) in super::super::remote_chunks::section_blocks(&p) {
@@ -370,7 +377,6 @@ impl Game<'_> {
                 .audio
                 .stop_sounds(p.sound.as_deref(), p.source.map(|s| s as usize)),
             C::AddEntity(p) => {
-                self.audio.remove_sound_entity(p.id as u32);
                 let kind = self
                     .remote
                     .as_ref()
@@ -381,6 +387,24 @@ impl Game<'_> {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
+                // ClientPacketListener.createEntityFromPacket: a player
+                // whose UUID has no player-info entry yet is refused before
+                // anything is removed, sounded or spawned. The gate is the
+                // roster entry alone (`tab_players`, vanilla's
+                // `playerInfoMap`): a known-but-unlisted player still spawns.
+                if kind == "minecraft:player"
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| !r.tab_players.contains_key(&p.uuid))
+                {
+                    log::warn!(
+                        "Server attempted to add player prior to sending player info (Player id {})",
+                        horizon_protocol::crypto::uuid_string(p.uuid)
+                    );
+                    return Ok(());
+                }
+                self.audio.remove_sound_entity(p.id as u32);
                 let rotation =
                     [p.yaw, p.pitch, p.head_yaw].map(horizon_protocol::buf::unpack_degrees);
                 if let Some(r) = self.remote.as_mut() {
@@ -429,7 +453,7 @@ impl Game<'_> {
                 };
                 self.initialize_entity(holder, &kind);
                 let replace = self.tracks_remote_entity(p.id);
-                self.spawn_entity(p.id, &kind, p.position, rotation);
+                self.spawn_entity(p.id, p.uuid, &kind, p.position, rotation);
                 if let Some(r) = self.remote.as_mut() {
                     r.cart_lerps.remove(&p.id);
                     r.lerps.remove(&p.id);
@@ -911,11 +935,27 @@ impl Game<'_> {
                         }
                     }
                 }
+                // Entity.DATA_NO_GRAVITY_ID for a dropped item: read before
+                // the loop so a spawn carrying both the stack and the flag
+                // keeps the flag whatever order they arrive in.
+                let item_no_gravity = p.values.iter().find_map(|(index, _, value)| {
+                    (*index == 5)
+                        .then_some(value)
+                        .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })
+                });
                 for (index, _, value) in &p.values {
                     if *index == ITEM_ENTITY_ITEM
                         && let Value::Item(stack) = value
                     {
-                        self.remote_item_data(p.id, stack);
+                        self.remote_item_data(p.id, stack, item_no_gravity);
+                    }
+                    // A flag-only packet for an item that already spawned.
+                    if *index == 5
+                        && let Value::Bool(no_gravity) = value
+                        && let Some(item) =
+                            self.dropped.iter_mut().find(|d| d.id == p.id as u32)
+                    {
+                        item.no_gravity = *no_gravity;
                     }
                     // ExperienceOrb.DATA_VALUE (the icon's size).
                     if *index == 8
@@ -1405,12 +1445,19 @@ impl Game<'_> {
             C::GameRuleValues(p) => self.remote_world_options_rules(p.entries),
             // ClientPacketListener.handleSetHealth: LocalPlayer.hurtTo.
             C::SetHealth(p) => {
+                let previous = self.remote.as_ref().map(|r| r.health.0);
                 let flash = self.remote.as_mut().is_some_and(|r| {
                     r.health = (p.health, p.food, p.saturation);
                     std::mem::replace(&mut r.flash_on_set_health, true)
                 });
                 if flash && let Some(pl) = self.player.as_mut() {
                     pl.health.flash_health_change(p.health);
+                }
+                if flash
+                    && self.player.is_some()
+                    && let Some(damage) = previous.map(|health| health - p.health).filter(|v| *v > 0.0)
+                {
+                    self.input_feedback(horizon_client::input_source::Feedback::Hurt(damage));
                 }
                 self.apply_remote_health();
                 // The death screen opens (or the respawn is asked for) with the
@@ -1910,18 +1957,27 @@ impl Game<'_> {
                                 });
                                 if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                 {
-                                    // Without the services' profile property keys a
-                                    // signature can't be checked; a signed property
-                                    // counts as genuine.
+                                    // The raw property travels with the
+                                    // unpacked textures: `signed` is settled
+                                    // against the services' profile-property
+                                    // keys (`Remote::settle_skin_signatures`),
+                                    // never from the signature's presence.
                                     use horizon_client::skins::{self, Signature};
-                                    let signature = if t.signature.is_some() {
-                                        Signature::Signed
-                                    } else {
-                                        Signature::Unsigned
-                                    };
-                                    let textures =
-                                        skins::unpack(&t.value, signature, skins::texture_uris());
-                                    r.skin_textures.entry(e.uuid).or_insert(textures);
+                                    let textures = skins::unpack(
+                                        &t.value,
+                                        Signature::Unsigned,
+                                        skins::texture_uris(),
+                                    );
+                                    r.skin_textures
+                                        .entry(e.uuid)
+                                        .or_insert(super::StoredTextures {
+                                            textures,
+                                            property: Some((
+                                                t.value.clone(),
+                                                t.signature.clone(),
+                                            )),
+                                            verified: false,
+                                        });
                                 }
                             }
                         }
@@ -2087,7 +2143,20 @@ impl Game<'_> {
             C::OpenBook(p) => self.remote_open_book(p.hand),
             // handleSetSpawn: ClientLevel.setRespawnData, which spawn compasses point at.
             C::SetDefaultSpawnPosition(p) => {
-                let [x, y, z] = p.pos.pos;
+                let [x, y, z] = border_adjusted_spawn(
+                    self.border.geometry(),
+                    p.pos.pos,
+                    |x, z| {
+                        self.world.motion_blocking(x, z, |s| {
+                            horizon_world::heightmap::HeightmapType::MotionBlocking.is_opaque(
+                                horizon_world::worldgen::terrain::TerrainBlockStates::heightmap_state(
+                                    &self.pack.assets.properties,
+                                    s,
+                                ),
+                            )
+                        })
+                    },
+                );
                 self.spawn = (p.pos.dimension == "minecraft:overworld")
                     .then(|| Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5));
                 // 1.20.2 handleSetSpawn notified ReceivingLevelScreen here; the later
@@ -2167,5 +2236,62 @@ impl Game<'_> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// `Level.getWorldBorderAdjustedRespawnData` for a block position: inside the border it
+/// stands; outside, it becomes the border-centre column --
+/// `BlockPos.containing(centerX, 0, centerZ)`, each centre floored -- at its
+/// MOTION_BLOCKING height (`motion_blocking` is `Level.getHeight` there: the loaded
+/// column's heightmap height, or the dimension minimum Y where that column is not loaded).
+fn border_adjusted_spawn(
+    border: &horizon_core::geometry::border::BorderGeometry,
+    pos: [i32; 3],
+    motion_blocking: impl Fn(i32, i32) -> i32,
+) -> [i32; 3] {
+    if border.is_within_bounds(f64::from(pos[0]), f64::from(pos[2]), 0.0) {
+        return pos;
+    }
+    let center = border.center();
+    let x = center[0].floor() as i32;
+    let z = center[1].floor() as i32;
+    [x, motion_blocking(x, z), z]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::border_adjusted_spawn;
+    use horizon_client::worldborder::WorldBorder;
+
+    /// `ClientLevel.setRespawnData`: a default spawn inside the border is stored as sent;
+    /// outside it, the border-centre column at its MOTION_BLOCKING height -- the loaded
+    /// centre's height, or the dimension minimum Y (-64) where that column is not loaded.
+    /// The centre (-10.5, 20.9) floors to (-11, 20), not the truncated (-10, 20).
+    #[test]
+    fn a_default_spawn_outside_the_border_moves_to_the_centre() {
+        let mut border = WorldBorder::default();
+        border.set_center([-10.5, 20.9]);
+        border.set_size(100.0);
+        let border = border.geometry();
+
+        assert_eq!(
+            border_adjusted_spawn(border, [0, 64, 0], |_, _| panic!("inside: no lookup")),
+            [0, 64, 0]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [39, 64, 0], |_, _| panic!("inside: no lookup")),
+            [39, 64, 0]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [1000, 64, 1000], |x, z| {
+                assert_eq!((x, z), (-11, 20));
+                77
+            }),
+            [-11, 77, 20]
+        );
+        assert_eq!(
+            border_adjusted_spawn(border, [40, 64, 0], |_, _| -64),
+            [-11, -64, 20]
+        );
     }
 }

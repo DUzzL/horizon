@@ -279,6 +279,11 @@ impl Game<'_> {
         // ServerChunkCache.tickChunks no random ticks.
         let debug = self.world_debug;
         if !debug {
+            let switched = mod_api::__private::mods_switched();
+            if switched != self.block_ticks.last_mods_switched {
+                self.block_ticks.last_mods_switched = switched;
+                self.block_ticks.wake_deferred();
+            }
             // A failed tick still leaves the flag down behind it.
             if let Err(e) = self.tick_scheduled() {
                 self.block_ticks.end_handling_tick();
@@ -434,22 +439,97 @@ impl Game<'_> {
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
+    /// The geysers' pushes run between them in the order their tickers
+    /// joined `Level.blockEntityTickers` (a moving piston's id is that
+    /// number), each after the pushes of the pistons before it: a piston's
+    /// push after a geyser's wipes the geyser's motion out of a stuck
+    /// entity, and keeps it when the piston joined first. With no moving
+    /// piston, or no geyser pushing, this is the plain pass below and the
+    /// geysers launch in `tick_block_entities` as before.
     pub(super) fn tick_moving_pistons(&mut self) -> Result<()> {
-        // With no moving piston the level pass ticks nothing, and building the level would only list every
-        // player again: do what `with_level` does around the pass and no more.
-        if self.block_ticks.moving_pistons.is_empty() {
-            self.skip_level_call();
-        } else {
-            self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
-        }
-        self.finish_moving_pistons()
+        self.tick_moving_pistons_impl(false)
     }
 
     /// [`Self::tick_moving_pistons`] with the level pass always built: what the skip is compared with.
     #[cfg(test)]
     pub(super) fn tick_moving_pistons_full(&mut self) -> Result<()> {
-        self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
-        self.finish_moving_pistons()
+        self.tick_moving_pistons_impl(true)
+    }
+
+    fn tick_moving_pistons_impl(&mut self, always_level: bool) -> Result<()> {
+        // Last tick's early launches are spent: the block entity pass that
+        // followed this call read them, and a pass on its own from here
+        // launches every geyser itself.
+        self.geyser_early_launches.clear();
+        // With no moving piston the level pass ticks nothing, and building the level would only list every
+        // player again: do what `with_level` does around the pass and no more.
+        if self.block_ticks.moving_pistons.is_empty() {
+            // Nothing for a geyser to order against: it launches in the
+            // block entity pass, as before.
+            if always_level {
+                self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+            } else {
+                self.skip_level_call();
+            }
+            return self.finish_moving_pistons();
+        }
+        let geysers = self.geyser_launchers();
+        if geysers.is_empty() {
+            self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+            return self.finish_moving_pistons();
+        }
+        self.tick_moving_pistons_with_geysers(geysers);
+        self.process_level_events()?;
+        self.sync_moving_pistons();
+        Ok(())
+    }
+
+    /// [`Self::tick_moving_pistons_impl`] with geysers among the tickers: the
+    /// pistons that joined before each geyser tick and push, then it pushes.
+    /// Pistons that start moving during the pass wait for the next tick, as
+    /// the plain pass's snapshot does.
+    fn tick_moving_pistons_with_geysers(
+        &mut self,
+        geysers: Vec<((horizon_client::block_entities::Pos, u32), u64)>,
+    ) {
+        let mut pistons: Vec<(BlockPos, u64)> = self
+            .block_ticks
+            .moving_pistons
+            .iter()
+            .map(|(p, m)| (*p, m.id))
+            .collect();
+        // Join order is id order (production appends rising ids); sorting
+        // keeps the partition below by join order even for a list edited
+        // from outside.
+        pistons.sort_by_key(|&(_, id)| id);
+        let mut deltas = super::piston_push::PistonDeltas::default();
+        let mut next = 0;
+        for (slot, joined) in geysers {
+            let end = next + pistons[next..].partition_point(|&(_, id)| id < joined);
+            self.tick_piston_run(&pistons[next..end], &mut deltas);
+            next = end;
+            self.launch_geyser(slot);
+        }
+        self.tick_piston_run(&pistons[next..], &mut deltas);
+        self.end_piston_pushes(deltas);
+    }
+
+    /// The moving pistons in `run`, in order, then the pushes they asked for.
+    fn tick_piston_run(
+        &mut self,
+        run: &[(BlockPos, u64)],
+        deltas: &mut super::piston_push::PistonDeltas,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        self.with_level(|b, level, ticks| {
+            for &(pos, id) in run {
+                b.tick_moving_piston(level, ticks, pos, id);
+            }
+        });
+        let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
+        self.push_piston_entities_in(pushes, deltas);
     }
 
     fn finish_moving_pistons(&mut self) -> Result<()> {
@@ -493,7 +573,25 @@ impl Game<'_> {
             self.with_level(|b, _, ticks| b.scheduled_finish(ticks, fluids));
             laps.lap(name);
         }
+        self.sync_dirty_tick_chunks();
         Ok(())
+    }
+    /// Mark every resident chunk whose scheduled block or fluid tick queue was
+    /// modified (insert, dequeue, or clear) so saves and clean unloads persist it.
+    pub(in crate::game) fn sync_dirty_tick_chunks(&mut self) {
+        self.sync_dirty_tick_chunks_with(&[]);
+    }
+    /// Variant that also includes departing chunks already removed from `self.world.chunks`.
+    pub(in crate::game) fn sync_dirty_tick_chunks_with(
+        &mut self,
+        extra: &[std::sync::Arc<horizon_client::chunk::Chunk>],
+    ) {
+        for pos in self.block_ticks.drain_dirty_chunks() {
+            let key = (pos.x, pos.z);
+            if self.world.chunks.contains_key(&key) || extra.iter().any(|c| (c.x, c.z) == key) {
+                self.world.modified.insert(key);
+            }
+        }
     }
 }
 

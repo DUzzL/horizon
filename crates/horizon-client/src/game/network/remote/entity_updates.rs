@@ -3,7 +3,12 @@
 use super::*;
 
 impl Game<'_> {
-    pub(super) fn remote_item_data_body(&mut self, id: i32, stack: &Option<Stack>) {
+    pub(super) fn remote_item_data_body(
+        &mut self,
+        id: i32,
+        stack: &Option<Stack>,
+        no_gravity: Option<bool>,
+    ) {
         let Some(stack) = self.to_stack(stack) else {
             return;
         };
@@ -13,6 +18,9 @@ impl Game<'_> {
             .and_then(|r| r.pending_items.remove(&id));
         if let Some(item) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
             item.stack = stack;
+            if let Some(no_gravity) = no_gravity {
+                item.no_gravity = no_gravity;
+            }
             return;
         }
         let Some((p, velocity)) = position else {
@@ -23,10 +31,14 @@ impl Game<'_> {
         let mut random = horizon_client::mobs::entity_random(id as u32, at);
         let bob =
             super::super::item_entities::bob_offset(at, random.next_float(), self.clock.still());
-        self.dropped.push(ItemEntity {
+        let mut item = ItemEntity {
             random,
             ..ItemEntity::new(id as u32, stack, at, velocity, bob)
-        });
+        };
+        if let Some(no_gravity) = no_gravity {
+            item.no_gravity = no_gravity;
+        }
+        self.dropped.push(item);
     }
     /// `Entity.lerpMotion` (and `recreateFromPacket`'s motion) for the
     /// entities whose own tick moves them on a client: dropped items, experience
@@ -34,6 +46,36 @@ impl Game<'_> {
     pub(super) fn remote_motion_body(&mut self, id: i32, velocity: [f64; 3]) {
         self.remote_dragon_motion(id, velocity);
         let v = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        // An item, falling block, primed TNT or experience orb goes straight
+        // to its own indexed list (#13007); a miss falls through to the
+        // searches below, as before.
+        match self.tracked_entity_kind(id) {
+            TrackedKind::Item => {
+                if let Some(i) = self.dropped_index.find(&self.dropped, |d| d.id, id as u32) {
+                    self.dropped.update(i, |d| d.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::FallingBlock => {
+                if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id as u32) {
+                    self.falling.update(i, |f| f.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Tnt => {
+                if let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id as u32) {
+                    self.tnts.update(i, |t| t.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::ExperienceOrb => {
+                if let Some(i) = self.orb_index.find(&self.orbs, |o| o.id, id as u32) {
+                    self.orbs.update(i, |o| o.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Other => {}
+        }
         // `falling` and `tnts` are searched from the back: AddEntity calls this right after
         // appending the block or TNT, so a spawn doesn't walk the whole list.
         if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
@@ -49,6 +91,8 @@ impl Game<'_> {
             o.velocity = v;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id as u32) {
             self.carts.update(i, |c| c.velocity = v);
+        } else if let Some(i) = self.boats.iter().position(|b| b.id == id as u32) {
+            self.boats.update(i, |b| b.velocity = v);
         } else if let Some(i) = self
             .creatures
             .projectiles
