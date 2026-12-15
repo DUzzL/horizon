@@ -6791,6 +6791,77 @@ mod lava_cauldron_probe_tests {
         world
     }
 
+    /// Facts for `probe_registry`'s states, in its order, so the contact bits
+    /// lava_cauldron_contacts reads off them match the registry's ids.
+    fn probe_facts() -> BlockFacts {
+        use std::sync::Arc;
+        let sound: Arc<str> = Arc::from("");
+        let template = crate::blocks::StateFacts {
+            name: Arc::from("minecraft:air"),
+            emission: 0,
+            dynamic_light: false,
+            dampening: 0,
+            skylight_down: true,
+            shape_occlusion: false,
+            can_occlude: false,
+            solid_render: false,
+            hardness: 0.0,
+            requires_tool: false,
+            replaceable: true,
+            random_ticks: false,
+            block_entity: false,
+            render_shape: crate::blocks::RenderShape::Model,
+            destroy_overlay: false,
+            full_collision: false,
+            friction: 0.6,
+            explosion_resistance: 0.0,
+            item: Arc::from("minecraft:air"),
+            pick_item: Arc::from("minecraft:air"),
+            sounds: crate::blocks::Sounds {
+                volume: 1.0,
+                pitch: 1.0,
+                break_sound: sound.clone(),
+                step: sound.clone(),
+                place: sound.clone(),
+                hit: sound.clone(),
+                fall: sound,
+            },
+            fluid: crate::blocks::Fluid::None,
+            fluid_level: 0,
+            fluid_falling: false,
+            waterlogged: false,
+            random_offset: false,
+            outline_offset: false,
+            legacy_solid: false,
+            sturdy_full: 0,
+            classes: Arc::from([]),
+            outline: Arc::from([]),
+            outline_edges: Arc::from([]),
+            map_color: 0,
+        };
+        BlockFacts {
+            states: [
+                "minecraft:air",
+                "minecraft:stone",
+                "minecraft:lava_cauldron",
+            ]
+            .into_iter()
+            .map(|name| {
+                let mut state = template.clone();
+                state.name = Arc::from(name);
+                state.item = Arc::from(name);
+                state.pick_item = Arc::from(name);
+                state
+            })
+            .collect(),
+            contacts: Default::default(),
+            air: horizon_world::registry::BlockStateId(0),
+            woods: Default::default(),
+            sign_texts: Default::default(),
+            experience: Default::default(),
+        }
+    }
+
     fn entity_box(center_x: f64, feet_y: f64, center_z: f64, w: f64, h: f64) -> Aabb {
         Aabb::new(
             Vec3::new(center_x - w / 2.0, feet_y, center_z - w / 2.0),
@@ -6801,6 +6872,7 @@ mod lava_cauldron_probe_tests {
     #[test]
     fn probe_chicken_positions() {
         let registry = probe_registry();
+        let facts = probe_facts();
         let world = probe_world(&registry);
         let chicken = |cx: f64, fy: f64, cz: f64| entity_box(cx, fy, cz, 0.3, 0.7);
         let cases = [
@@ -6817,7 +6889,12 @@ mod lava_cauldron_probe_tests {
         ];
         for (name, bounds, expected) in cases {
             assert_eq!(
-                lava_cauldron_contacts(&world, &registry, bounds),
+                lava_cauldron_contacts(
+                    &world,
+                    &facts,
+                    bounds,
+                    crate::block_contact::contacts_around(&world, &facts, bounds),
+                ),
                 expected,
                 "{name}"
             );
