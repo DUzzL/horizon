@@ -450,6 +450,28 @@ impl Spill {
             && self.removed.is_empty()
             && self.used.is_empty()
     }
+    /// A region's spill after this one's: its runs of `spawns` move on by what this one holds.
+    pub(super) fn absorb(&mut self, other: Spill) {
+        let base = self.spawns.len();
+        self.used.extend(other.used.into_iter().map(|mut u| {
+            u.start += base;
+            u.end += base;
+            u
+        }));
+        self.spawns.extend(other.spawns);
+        self.orbs.extend(other.orbs);
+        self.removed.extend(other.removed);
+    }
+}
+impl Pending {
+    /// What a region's ticks recorded, with this one's.
+    pub(super) fn absorb(&mut self, other: Pending) {
+        self.shulker.extend(other.shulker);
+        self.banner.extend(other.banner);
+        self.names.extend(other.names);
+        self.pot.extend(other.pot);
+        self.copied.extend(other.copied);
+    }
 }
 
 /// Lets `say` change each use's run of `spawns`, newest first so the earlier
@@ -803,15 +825,18 @@ impl GameLevel<'_> {
         // part/vanilla starting amount before the global break_block event; a
         // spawner ignores the tool. An explicit global override is applied as given.
         let name = self.facts.get(state).name.clone();
+        let kind = self.facts.experience(&name);
+        // The spawner's own `spawnAfterBreak` ignores the tool; so does a block copying it.
+        let spawner = kind == Some(removal::BreakExperience::Spawner);
         let silk = tool.is_some_and(|tool| tool.enchantment_level("minecraft:silk_touch") > 0);
         let experience = exp_to_drop
             .or_else(|| self.part_break_experience(pos, state, breaker, tool))
             .unwrap_or_else(|| {
-                removal::break_experience(&mut self.world.random, &name)
-                    .filter(|_| !silk || &*name == "minecraft:spawner")
+                removal::break_experience(&mut self.world.random, kind)
+                    .filter(|_| !silk || spawner)
                     .unwrap_or(0)
             });
-        let experience = if exp_to_drop.is_none() && silk && &*name != "minecraft:spawner" {
+        let experience = if exp_to_drop.is_none() && silk && !spawner {
             0
         } else {
             experience
@@ -1160,7 +1185,7 @@ impl GameLevel<'_> {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
-                let mint = self.provenance_mint;
+                let mint = &self.provenance_mint;
                 let items = self.items;
                 super::decorated_pot::unpack_loot(
                     &mut tag,
@@ -1169,7 +1194,7 @@ impl GameLevel<'_> {
                     self.rand_sequences,
                     self.seed,
                     |stack| {
-                        if let Some(mint) = mint {
+                        if let Some(mint) = mint.as_ref() {
                             mint.loot_stack(
                                 items,
                                 stack,
@@ -1331,7 +1356,7 @@ impl Game<'_> {
             return;
         };
         let tick = host.hub.ticks;
-        let Some(observer) = host.hub.provenance_host_mut() else {
+        let Some(mut observer) = host.hub.provenance_host_mut() else {
             return;
         };
         let mut view = observer.hygiene_and_collect(&max);

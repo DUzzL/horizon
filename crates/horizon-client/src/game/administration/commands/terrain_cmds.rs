@@ -145,7 +145,7 @@ impl Game<'_> {
         columns: &[(i32, i32)],
     ) {
         for key in touched {
-            self.world.modified.insert(*key);
+            self.world.mark_dirty(*key);
             for sy in 0..self.world.layout().sections() as i32 {
                 self.world.dirty_sections.insert((key.0, sy, key.1));
             }
@@ -235,6 +235,16 @@ impl Game<'_> {
     pub(in crate::game) fn player_border(&mut self) {
         if let Some(p) = self.player.as_mut() {
             p.border = Some(self.border.geometry().clone());
+        }
+    }
+    /// The acting player's spawn square on its motion body, as its border
+    /// is: landing (`FarmlandBlock.fallOn`, `TurtleEggBlock.canDestroyEgg`)
+    /// reads it there, the game having set it for this turn or tick. An
+    /// operator's and the integrated server's own player carry none.
+    pub(in crate::game) fn player_spawn_protection(&mut self) {
+        let protection = self.acting_spawn_protection();
+        if let Some(p) = self.player.as_mut() {
+            p.spawn_protection = protection;
         }
     }
     /// `LivingEntity.baseTick`: a player outside the border, further than

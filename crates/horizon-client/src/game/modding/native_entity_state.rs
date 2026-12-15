@@ -5,7 +5,7 @@
 //! keeps for them (an armor stand's fire and invisibility, an item's fire),
 //! and `None` for the rest, as for a stale handle. Secondary use also reads
 //! the local client's live semantic sneak state; the other flags are server-only.
-//! Ticks lived (`Entity.tickCount`) are read for mobs, items, orbs and minecarts.
+//! Ticks lived (`Entity.tickCount`) are read for players, mobs, items, orbs and minecarts.
 use super::{Game, commands::Target};
 use horizon_client::mobs::{Mob, Species, sync};
 use horizon_client::motion::PlayerMotion;
@@ -59,7 +59,7 @@ fn player_pose(pose: Pose) -> &'static str {
 enum Body<'a> {
     Player(&'a PlayerMotion),
     Mob(&'a Mob),
-    Other(Target),
+    Other,
 }
 
 impl Game<'_> {
@@ -68,9 +68,8 @@ impl Game<'_> {
         self.native_target_body(self.native_entity_target(entity)?)
     }
 
-    /// The body a read of the entity's own movement state answers from: the server's entity,
-    /// or on a client the local player's body, whose sprinting, fluids and pose the client
-    /// keeps itself (`LocalPlayer`). None on a client for any other entity.
+    /// The server's entity, or on a client the local player's own body (`LocalPlayer`).
+    /// None on a client for any other entity.
     fn native_own_state_body(&self, entity: EntityRef) -> Option<Body<'_>> {
         if self.is_logical_server() {
             return self.native_entity_body(entity);
@@ -86,7 +85,7 @@ impl Game<'_> {
             Target::Player => Body::Player(self.player.as_ref()?),
             Target::Guest(conn) => Body::Player(self.command_guest(conn)?.motion.as_deref()?),
             Target::Mob(id) => Body::Mob(self.mobs.iter().find(|m| m.id == id)?),
-            t => Body::Other(t),
+            _ => Body::Other,
         })
     }
     /// `isSecondaryUseActive`: the local client's live semantic sneak state (not the
@@ -125,7 +124,7 @@ impl Game<'_> {
         match self.native_own_state_body(entity)? {
             Body::Player(p) => Some(p.fluids.was_touching_water),
             Body::Mob(m) => Some(m.fluids.in_water),
-            Body::Other(_) => None,
+            Body::Other => None,
         }
     }
     /// Whether the entity's eyes are submerged in water (`Entity.isUnderWater`:
@@ -135,34 +134,24 @@ impl Game<'_> {
         match self.native_target_body(self.native_entity_read_target(entity)?)? {
             Body::Player(p) => Some(p.is_eye_in_fluid(WATER) && p.fluids.was_touching_water),
             Body::Mob(m) => Some(m.fluids.eye_in_water && m.fluids.in_water),
-            Body::Other(_) => None,
+            Body::Other => None,
         }
     }
-    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune and either
-    /// burning (`fire_ticks > 0`) or carrying the client's synced on-fire flag.
-    /// Players, mobs, armor stands and dropped items on a server; on a remote client,
-    /// only the local player's own fire state is available (`None` for any other entity).
+    /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune, not
+    /// overridden false (`WitherSkull`, `ShulkerBullet`), and either burning
+    /// (`fire_ticks > 0`) or carrying the client's synced on-fire flag.
+    /// Every entity kind answers on a server; on a remote client, only the
+    /// local player's own fire state is available (`None` for any other entity).
     pub(super) fn entity_is_on_fire(&self, entity: EntityRef) -> Option<bool> {
         let target = self.native_entity_read_target(entity)?;
-        if self.remote.is_some() && !matches!(target, Target::Player) {
-            return None;
-        }
-        match self.native_target_body(target)? {
-            Body::Player(p) => Some(
-                p.fire_ticks > 0
-                    || (self.remote.is_some()
-                        && matches!(target, Target::Player)
-                        && self.remote.as_ref().is_some_and(|r| r.own_on_fire)),
-            ),
-            Body::Mob(m) => Some(m.is_on_fire()),
-            Body::Other(Target::Stand(id)) => {
-                Some(self.armor_stands.iter().find(|s| s.id == id)?.fire_ticks > 0)
+        if self.remote.is_some() {
+            if !matches!(target, Target::Player) {
+                return None;
             }
-            Body::Other(Target::Item(id)) => {
-                Some(self.dropped.iter().find(|i| i.id == id)?.fire_ticks > 0)
-            }
-            Body::Other(_) => None,
+            let p = self.player.as_ref()?;
+            return Some(p.fire_ticks > 0 || self.remote.as_ref().is_some_and(|r| r.own_on_fire));
         }
+        Some(self.read_entity_base(target)?.is_on_fire())
     }
     /// `Entity.isValid`: the entity is in the level and not removed. A stale handle, a mob queued for
     /// removal and a frame or painting that is gone are not valid.
@@ -184,7 +173,7 @@ impl Game<'_> {
         match self.native_own_state_body(entity)? {
             Body::Player(p) => Some(p.is_in_lava()),
             Body::Mob(m) => Some(m.fluids.in_lava),
-            Body::Other(_) => None,
+            Body::Other => None,
         }
     }
     /// The fluids the entity touched at its last fluid update, each with how deep its box is in
@@ -203,7 +192,7 @@ impl Game<'_> {
                     (m.fluids.water, m.fluids.in_water),
                     (m.fluids.lava, m.fluids.in_lava),
                 ),
-                Body::Other(_) => return None,
+                Body::Other => return None,
             },
         )
     }
@@ -216,33 +205,21 @@ impl Game<'_> {
             match self.native_target_body(self.native_entity_read_target(entity)?)? {
                 Body::Player(p) => eye_fluid(p.is_eye_in_fluid(WATER), p.is_eye_in_fluid(LAVA)),
                 Body::Mob(m) => eye_fluid(m.fluids.eye_in_water, m.fluids.eye_in_lava),
-                Body::Other(_) => return None,
+                Body::Other => return None,
             },
         )
     }
     /// Whether the entity's type never burns (`EntityType.fireImmune`):
-    /// players and mobs.
+    /// answers for every entity kind on a server.
     pub(super) fn entity_fire_immune(&self, entity: EntityRef) -> Option<bool> {
-        match self.native_entity_body(entity)? {
-            Body::Player(_) => Some(false),
-            Body::Mob(m) => Some(horizon_client::mobs::spawn_rules::fire_immune(m.species())),
-            Body::Other(_) => None,
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.fire_immune)
     }
     /// The ticks the entity burns for (`Entity.getRemainingFireTicks`):
-    /// players, mobs, armor stands and items.
+    /// answers for every entity kind on a server.
     pub(super) fn entity_fire_ticks(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
-            Body::Player(p) => Some(p.fire_ticks),
-            Body::Mob(m) => Some(m.fire_ticks),
-            Body::Other(Target::Stand(id)) => {
-                Some(self.armor_stands.iter().find(|s| s.id == id)?.fire_ticks)
-            }
-            Body::Other(Target::Item(id)) => {
-                Some(self.dropped.iter().find(|i| i.id == id)?.fire_ticks)
-            }
-            Body::Other(_) => None,
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.state.fire_ticks)
     }
     /// `Entity.getPortalCooldown`: a player's own portal state, the falling
     /// block's, a pearl's End gateway state, or the level's for the other
@@ -339,57 +316,24 @@ impl Game<'_> {
         entity: EntityRef,
         ticks: i32,
     ) -> bool {
-        match self.native_entity_target(entity) {
-            Some(Target::Player) => self.player.as_mut().is_some_and(|p| {
-                p.fire_ticks = ticks;
-                true
-            }),
-            Some(Target::Guest(conn)) => self
-                .lan
-                .as_mut()
-                .and_then(|lan| lan.hub.guests.motion_mut(conn))
-                .is_some_and(|p| {
-                    p.fire_ticks = ticks;
-                    true
-                }),
-            Some(Target::Mob(id)) => self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
-                m.fire_ticks = ticks;
-                m.needs_sync = true;
-                true
-            }),
-            Some(Target::Stand(id)) => self
-                .armor_stands
-                .iter_mut()
-                .find(|s| s.id == id)
-                .is_some_and(|s| {
-                    s.fire_ticks = ticks;
-                    true
-                }),
-            Some(Target::Item(id)) => {
-                self.dropped
-                    .iter_mut()
-                    .find(|i| i.id == id)
-                    .is_some_and(|i| {
-                        i.fire_ticks = ticks;
-                        true
-                    })
-            }
-            _ => false,
-        }
+        let Some(target) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.update_entity_base(target, |state| state.fire_ticks = ticks)
     }
     /// Clears positive fire ticks while retaining fire immunity (`Entity.clearFire`).
     pub(super) fn entity_clear_fire(&mut self, entity: EntityRef) -> bool {
-        let Some(ticks) = self.entity_fire_ticks(entity) else {
+        let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        self.entity_set_remaining_fire_ticks(entity, ticks.min(0))
+        self.update_entity_base(target, |state| state.fire_ticks = state.fire_ticks.min(0))
     }
     /// The entity's air (`Entity.getAirSupply`): players and mobs.
     pub(super) fn entity_air_supply(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
+        match self.native_own_state_body(entity)? {
             Body::Player(p) => Some(p.air),
             Body::Mob(m) => Some(m.air),
-            Body::Other(_) => None,
+            Body::Other => None,
         }
     }
     /// Sets the entity's air (`Entity.setAirSupply`).
@@ -427,37 +371,26 @@ impl Game<'_> {
     /// The most air the entity holds (`Entity.getMaxAirSupply`): 300, a
     /// dolphin's 4800, an axolotl's 6000.
     pub(super) fn entity_max_air_supply(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
+        match self.native_own_state_body(entity)? {
             Body::Mob(m) => Some(max_air(Some(m.species()))),
             _ => Some(max_air(None)),
         }
     }
-    /// Whether the mob makes no sounds (`Entity.isSilent`, its `Silent`
-    /// tag); false for a player.
+    /// Whether the entity makes no sounds (`Entity.isSilent`, its `Silent` tag).
     pub(super) fn entity_is_silent(&self, entity: EntityRef) -> Option<bool> {
-        match self.native_entity_body(entity)? {
-            Body::Player(_) => Some(false),
-            Body::Mob(m) => Some(m.silent),
-            Body::Other(_) => None,
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.state.silent)
     }
-    /// Silences the mob or lets it make sounds again (`Entity.setSilent`).
-    /// False for the other kinds.
+    /// Silences the entity or lets it make sounds again (`Entity.setSilent`).
     pub(super) fn entity_set_silent(&mut self, entity: EntityRef, silent: bool) -> bool {
-        let Some(Target::Mob(id)) = self.native_entity_target(entity) else {
+        let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        match self.mobs.iter_mut().find(|m| m.id == id) {
-            Some(m) => {
-                m.silent = silent;
-                true
-            }
-            None => false,
-        }
+        self.update_entity_base(target, |state| state.silent = silent)
     }
     /// Whether the entity's model is hidden (`Entity.isInvisible`): the
-    /// invisibility effect on a player or a mob, a mob's or an armor stand's
-    /// flag.
+    /// invisibility effect on a player or a mob, a mob's, armor stand's,
+    /// item frame's or glow item frame's flag.
     pub(super) fn entity_is_invisible(&self, entity: EntityRef) -> Option<bool> {
         match self.native_entity_target(entity)? {
             Target::Player => Some(self.potions.effects.get("invisibility").is_some()),
@@ -472,6 +405,7 @@ impl Game<'_> {
                 Some(m.is_invisible())
             }
             Target::Stand(id) => Some(self.armor_stands.iter().find(|s| s.id == id)?.invisible),
+            Target::Frame(id) => Some(self.item_frames.iter().find(|f| f.id == id)?.invisible),
             _ => None,
         }
     }
@@ -498,32 +432,47 @@ impl Game<'_> {
             _ => false,
         }
     }
-    /// Returns the mob's persistent glowing tag (`Entity.hasGlowingTag`).
+    /// Returns the entity's persistent glowing tag (`Entity.hasGlowingTag`).
     pub(super) fn entity_glowing(&self, entity: EntityRef) -> Option<bool> {
-        match self.native_entity_body(entity)? {
-            Body::Mob(m) => Some(m.glowing),
-            _ => None,
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.state.glowing)
     }
-    /// Returns the mob's no-gravity flag (`Entity.isNoGravity`).
+    /// Returns the entity's no-gravity flag (`Entity.isNoGravity`).
     pub(super) fn entity_no_gravity(&self, entity: EntityRef) -> Option<bool> {
-        match self.native_entity_body(entity)? {
-            Body::Mob(m) => Some(m.no_gravity),
-            _ => None,
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.state.no_gravity)
     }
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value for the local player and tracked mobs (as synced and, for the local player,
+    /// locally ticked between packets), which can lag or differ from the server's
+    /// authoritative count.
     pub(super) fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
+        match self.native_target_body(self.native_entity_read_target(entity)?)? {
             Body::Player(p) => Some(p.ticks_frozen),
             Body::Mob(m) => Some(m.ticks_frozen),
             _ => None,
         }
     }
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): players, mobs, item
+    /// entities, experience orbs and minecarts. Wraps as vanilla's `int` does.
     pub(super) fn entity_tick_count(&self, entity: EntityRef) -> Option<i32> {
         Some(match self.native_entity_target(entity)? {
+            Target::Player => self.player.as_ref()?.health.tick_count,
+            Target::Guest(conn) => {
+                let guest = self.command_guest(conn)?;
+                // The next body's count, in `guest_body::initialize`'s order: the
+                // loaded body first, then a carried count overwriting it. A guest
+                // with none of these gets its fresh body's 0 (`new_body(false)`
+                // clears the carried count, so a respawned body starts at 0 too).
+                guest
+                    .motion
+                    .as_deref()
+                    .map(|m| m.health.tick_count)
+                    .or(guest.carried_ticks)
+                    .or_else(|| guest.loaded_body.map(|b| b.tick_count))
+                    .unwrap_or(0)
+            }
             Target::Mob(id) => self.mobs.iter().find(|m| m.id == id)?.age as i32,
             Target::Item(id) => self.dropped.iter().find(|i| i.id == id)?.ticks as i32,
             Target::Orb(id) => self.orbs.iter().find(|o| o.id == id)?.ticks as i32,
@@ -531,16 +480,12 @@ impl Game<'_> {
             _ => return None,
         })
     }
-    /// Sets the mob's persistent glowing tag (`Entity.setGlowingTag`). Returns false for players and guests.
+    /// Sets the entity's persistent glowing tag (`Entity.setGlowingTag`).
     pub(super) fn entity_set_glowing(&mut self, entity: EntityRef, glowing: bool) -> bool {
-        let Some(Target::Mob(id)) = self.native_entity_target(entity) else {
+        let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
-            m.glowing = glowing;
-            m.needs_sync = true;
-            true
-        })
+        self.update_entity_base(target, |state| state.glowing = glowing)
     }
     /// Explodes an entity now, as its own explosion would: primed TNT explodes where it
     /// stands with its power (`PrimedTnt.explode`), and a creeper is lit and explodes at once
@@ -588,18 +533,25 @@ impl Game<'_> {
             true
         })
     }
-    /// Sets the mob's no-gravity flag (`Entity.setNoGravity`). Returns false for players and guests.
+    /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     pub(super) fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool {
-        let Some(Target::Mob(id)) = self.native_entity_target(entity) else {
+        let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
-            m.no_gravity = no_gravity;
-            m.needs_sync = true;
-            true
-        })
+        let updated = self.update_entity_base(target, |state| state.no_gravity = no_gravity);
+        // A dropped item's synced data is sent again only while it needs
+        // syncing, so the new flag reaches clients (both ways) instead of
+        // waiting for the item to move or be picked up.
+        if updated
+            && let Target::Item(id) = target
+            && let Some(item) = self.dropped.iter_mut().find(|i| i.id == id)
+        {
+            item.needs_sync = true;
+        }
+        updated
     }
-    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`). Returns false for players and guests.
+    /// Sets the entity's shared invisibility flag (`Entity.setInvisible`) for mobs, armor stands,
+    /// item frames and glow item frames. Returns false for players, guests and other kinds.
     pub(super) fn entity_set_invisible(&mut self, entity: EntityRef, invisible: bool) -> bool {
         match self.native_entity_target(entity) {
             Some(Target::Mob(id)) => self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
@@ -615,6 +567,15 @@ impl Game<'_> {
                     s.invisible = invisible;
                     true
                 }),
+            Some(Target::Frame(id)) => {
+                let Some(frame) = self.item_frames.iter_mut().find(|f| f.id == id) else {
+                    return false;
+                };
+                frame.invisible = invisible;
+                let pos = frame.pos;
+                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                true
+            }
             _ => false,
         }
     }
@@ -625,7 +586,7 @@ impl Game<'_> {
         Some(match self.native_own_state_body(entity)? {
             Body::Player(p) => player_pose(p.pose),
             Body::Mob(m) => POSES.get(usize::from(sync::pose_id(m))).copied()?,
-            Body::Other(_) => POSES[0],
+            Body::Other => POSES[0],
         })
     }
 }
@@ -801,7 +762,9 @@ mod tests {
                 0.0,
             ));
             let boat = game.entity(44).unwrap();
-            assert_eq!(boat.fire_ticks(game), None);
+            assert_eq!(boat.fire_ticks(game), Some(0));
+            assert!(boat.set_remaining_fire_ticks(game, 15));
+            assert_eq!(boat.fire_ticks(game), Some(15));
             let stale = EntityRef::new(WorldEpoch::new(mob.epoch().get() + 1), mob.id());
             assert_eq!(stale.fire_ticks(game), None);
         });
@@ -811,13 +774,78 @@ mod tests {
     #[ignore = "daily"]
     fn tick_count_reads_supported_entities_and_refuses_others() {
         use super::super::minecarts::{CartKind, Minecart};
+        use super::super::native_guest_turn_tests::with_guests;
         use horizon_client::entities::ExperienceOrb;
         use horizon_client::items::ItemStack;
+        use horizon_client::lan::guest::SavedBody;
         use horizon_core::geometry::Vec3;
         use mod_api::WorldEpoch;
 
-        with_player(|game, player| {
-            assert_eq!(player.tick_count(game), None);
+        with_guests(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+            let player = game.entity(20).unwrap();
+            game.player.as_mut().unwrap().health.tick_count = 314;
+            assert_eq!(player.tick_count(game), Some(314));
+
+            let (acting, parked) = (game.entity(12).unwrap(), game.entity(13).unwrap());
+            // Acting guest reads its live body's tick_count during its turn and after leaving.
+            game.as_guest(12, |game| {
+                game.player.as_mut().unwrap().health.tick_count = 88;
+                assert_eq!(acting.tick_count(game), Some(88));
+            })
+            .unwrap();
+            assert_eq!(acting.tick_count(game), Some(88));
+            assert_eq!(player.tick_count(game), Some(314));
+
+            // Parking a guest into SavedBody preserves tick_count while parked and after swap-in.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(512));
+            game.as_guest(13, |game| {
+                assert_eq!(parked.tick_count(game), Some(512));
+                game.player.as_mut().unwrap().health.tick_count = 513;
+                assert_eq!(parked.tick_count(game), Some(513));
+            })
+            .unwrap();
+            assert_eq!(parked.tick_count(game), Some(513));
+
+            // With no live body, a carried count wins over the loaded body (the
+            // order `guest_body::initialize` applies them in), and a guest with
+            // neither reads its fresh body's 0.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.carried_ticks = Some(600);
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(600));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    g.loaded_body = None;
+                    g.carried_ticks = None;
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(0));
 
             let kind = game
                 .res
@@ -1252,7 +1280,7 @@ mod tests {
             remote.entity_id = 7;
             remote.profile = 42;
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             // A handle this client really shows, so the refusal is the client
             // side's and not a fabricated id that never resolved.
             let entity = game.entity(15).unwrap();
@@ -1340,14 +1368,68 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
-    fn player_glowing_write_is_refused() {
-        with_player(|game, player| assert!(!player.set_glowing(game, true)));
+    fn player_glowing_and_no_gravity_writes_update_server_state() {
+        with_player(|game, player| {
+            assert_eq!(player.glowing(game), Some(false));
+            assert!(player.set_glowing(game, true));
+            assert_eq!(player.glowing(game), Some(true));
+            assert_eq!(player.no_gravity(game), Some(false));
+            assert!(player.set_no_gravity(game, true));
+            assert_eq!(player.no_gravity(game), Some(true));
+        });
     }
 
     #[test]
     #[ignore = "daily"]
-    fn player_no_gravity_write_is_refused() {
-        with_player(|game, player| assert!(!player.set_no_gravity(game, true)));
+    fn dropped_item_no_gravity_reads_writes_and_stops_falling() {
+        use horizon_client::items::ItemStack;
+        use mod_api::WorldEpoch;
+
+        with_player(|game, _player| {
+            let start_y = 10.0;
+            game.spawn_item(
+                ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    item: "minecraft:stone".into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                },
+                [0.5, start_y, 0.5],
+                [0.0; 3],
+                40,
+            );
+            let item = game.entity(game.dropped[0].id).unwrap();
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, true));
+            assert!(game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(true));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert_eq!(game.dropped[0].position.y, start_y);
+            assert_eq!(game.dropped[0].velocity.y, 0.0);
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, false));
+            assert!(!game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert!(game.dropped[0].position.y < start_y);
+
+            // A stale handle still answers nothing and writes nothing.
+            let stale = EntityRef::new(WorldEpoch::new(item.epoch().get() + 1), item.id());
+            assert_eq!(stale.no_gravity(game), None);
+            assert!(!stale.set_no_gravity(game, true));
+        });
     }
 
     #[test]
@@ -1427,7 +1509,7 @@ mod tests {
             assert_eq!(local.fluid_heights(host), Some(Vec::new()));
             assert_eq!(local.eye_fluid(host), Some(None));
 
-            game.spawn_entity(15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
             let zombie = game.entity(15).unwrap();
             // No water or lava in the world: these answers must come from the last
             // client fluid update, without a fresh world query or a server body.
@@ -1472,7 +1554,7 @@ mod tests {
                 assert_eq!(zombie.fluid_heights(host), Some(expected));
                 assert_eq!(zombie.eye_fluid(host), Some(eye.map(str::to_owned)));
             }
-            game.spawn_entity(16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(16, 16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
             let stand = game.entity(16).unwrap();
             let host = &*game as &dyn mod_api::ClientHost;
             assert_eq!(stand.fluid_heights(host), None);
@@ -1495,6 +1577,80 @@ mod tests {
                 None
             );
             assert_eq!(local.eye_fluid(&*game as &dyn mod_api::ClientHost), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn ticks_frozen_reads_synced_client_values_and_keeps_server_values() {
+        use super::super::{
+            native_client_session::tests::logged_client,
+            native_entity_refs::tests::with_client_game,
+        };
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::entity_data::Value;
+        use horizon_protocol::packets::play;
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local = game.entity(7).unwrap();
+            game.spawn_entity(15, 15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
+            let zombie = game.entity(15).unwrap();
+            game.spawn_entity(16, 16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
+            let stand = game.entity(16).unwrap();
+
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 7,
+                values: vec![(7, 1, Value::Int(45))],
+            }))
+            .unwrap();
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 15,
+                values: vec![(7, 1, Value::Int(90))],
+            }))
+            .unwrap();
+
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(45));
+            assert_eq!(zombie.ticks_frozen(host), Some(90));
+            assert_eq!(stand.ticks_frozen(host), None);
+            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 15);
+            assert_eq!(stale.ticks_frozen(host), None);
+
+            // Local prediction thaws the local player between packets (the
+            // passenger/on-foot motion tick), and the client read follows that
+            // current value rather than a synced-only snapshot.
+            game.player.as_mut().unwrap().ticks_frozen = 43;
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(43));
+
+            game.handle_packet(play::Clientbound::RemoveEntities(play::RemoveEntities {
+                ids: vec![15],
+            }))
+            .unwrap();
+            assert_eq!(
+                zombie.ticks_frozen(&*game as &dyn mod_api::ClientHost),
+                None
+            );
+            game.remote.as_mut().unwrap().logged_in = false;
+            assert_eq!(local.ticks_frozen(&*game as &dyn mod_api::ClientHost), None);
+        });
+
+        with_player(|game, player| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs.push(Mob::new(42, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(42).unwrap();
+            assert!(player.set_ticks_frozen(game, 53));
+            assert!(zombie.set_ticks_frozen(game, 110));
+            let host = &*game as &dyn mod_api::ServerHost;
+            assert_eq!(player.ticks_frozen(host), Some(53));
+            assert_eq!(zombie.ticks_frozen(host), Some(110));
         });
     }
 
@@ -1604,7 +1760,8 @@ mod fuse_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         let zombie_kind = game
             .res
             .mob_types()

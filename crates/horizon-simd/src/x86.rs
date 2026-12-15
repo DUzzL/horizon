@@ -59,6 +59,7 @@ impl Simd for Sse2Token {
     const HAS_FAST_LUT16: bool = false;
 
     type F32 = __m128;
+    type Mask32 = __m128;
     type Lut16F32 = [f32; 16];
 
     #[inline(always)]
@@ -92,6 +93,81 @@ impl Simd for Sse2Token {
     fn mul_f32(self, a: __m128, b: __m128) -> __m128 {
         // SAFETY: `Sse2Token` proves SSE2 support.
         unsafe { _mm_mul_ps(a, b) }
+    }
+    #[inline(always)]
+    fn div_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_div_ps(a, b) }
+    }
+    #[inline(always)]
+    fn abs_f32(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn neg_f32(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_xor_ps(_mm_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn cmp_lt_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_cmplt_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_le_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_cmple_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_gt_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_cmpgt_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_ge_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_cmpge_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_eq_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_cmpeq_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_and(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_and_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_or(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_or_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_not(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_xor_ps(a, _mm_castsi128_ps(_mm_set1_epi32(-1))) }
+    }
+    #[inline(always)]
+    fn mask_bitmask(self, m: __m128) -> u32 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_movemask_ps(m) as u32 }
+    }
+    #[inline(always)]
+    fn mask_any(self, m: __m128) -> bool {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_movemask_ps(m) != 0 }
+    }
+    #[inline(always)]
+    fn mask_all(self, m: __m128) -> bool {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_movemask_ps(m) == 0b1111 }
+    }
+    #[inline(always)]
+    fn select_f32(self, mask: __m128, when_true: __m128, when_false: __m128) -> __m128 {
+        // SAFETY: `Sse2Token` proves SSE2 support.
+        unsafe { _mm_or_ps(_mm_and_ps(mask, when_true), _mm_andnot_ps(mask, when_false)) }
     }
     #[inline(always)]
     fn prepare_lut16_f32(self, table: &[f32; 16]) -> [f32; 16] {
@@ -146,6 +222,7 @@ impl Simd for Sse41Token {
     const HAS_FAST_LUT16: bool = false;
 
     type F32 = __m128;
+    type Mask32 = __m128;
     type Lut16F32 = [f32; 16];
 
     #[inline(always)]
@@ -181,6 +258,81 @@ impl Simd for Sse41Token {
         unsafe { _mm_mul_ps(a, b) }
     }
     #[inline(always)]
+    fn div_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_div_ps(a, b) }
+    }
+    #[inline(always)]
+    fn abs_f32(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn neg_f32(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_xor_ps(_mm_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn cmp_lt_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_cmplt_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_le_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_cmple_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_gt_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_cmpgt_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_ge_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_cmpge_ps(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_eq_f32(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_cmpeq_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_and(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_and_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_or(self, a: __m128, b: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_or_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_not(self, a: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_xor_ps(a, _mm_castsi128_ps(_mm_set1_epi32(-1))) }
+    }
+    #[inline(always)]
+    fn mask_bitmask(self, m: __m128) -> u32 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_movemask_ps(m) as u32 }
+    }
+    #[inline(always)]
+    fn mask_any(self, m: __m128) -> bool {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_movemask_ps(m) != 0 }
+    }
+    #[inline(always)]
+    fn mask_all(self, m: __m128) -> bool {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_movemask_ps(m) == 0b1111 }
+    }
+    #[inline(always)]
+    fn select_f32(self, mask: __m128, when_true: __m128, when_false: __m128) -> __m128 {
+        // SAFETY: `Sse41Token` proves SSE4.1 support.
+        unsafe { _mm_blendv_ps(when_false, when_true, mask) }
+    }
+    #[inline(always)]
     fn prepare_lut16_f32(self, table: &[f32; 16]) -> [f32; 16] {
         *table
     }
@@ -210,28 +362,27 @@ impl private::Sealed for Avx2Token {}
 impl Avx2Token {
     #[inline]
     pub fn try_new() -> Option<Self> {
-        // Require x86-64-v3 bit-manipulation baseline (`popcnt`, `bmi1`, `bmi2`) alongside AVX2
-        // so bitmask loops (`count_ones`, `trailing_zeros`, `x & (x - 1)`) compile to single
-        // hardware instructions rather than ~12-instruction software popcount fallbacks.
-        // Deliberately excludes `fma` to preserve strict IEEE-754 bit-exactness.
+        // Require `bmi1` and `bmi2` alongside AVX2 so bitmask loops (`trailing_zeros`,
+        // `x & (x - 1)`) compile cleanly. Deliberately excludes `fma` (strict IEEE-754
+        // bit-exactness) and `popcnt` / `lzcnt` (`tools/check_cpu_baseline.py` forbids both
+        // anywhere in x86-64 release binaries because Windows binaries have no symbols to
+        // separate guarded from unguarded uses).
         (is_x86_feature_detected!("avx")
             && is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("popcnt")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2"))
         .then_some(Self { _private: () })
     }
 }
 
-#[target_feature(enable = "avx2,popcnt,bmi1,bmi2")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
 unsafe fn run_avx2_inner<Op: WithSimd>(tok: Avx2Token, op: Op) -> Op::Output {
     op.with_simd(tok)
 }
 
 #[inline]
 pub(crate) fn run_avx2<Op: WithSimd>(tok: Avx2Token, op: Op) -> Op::Output {
-    // SAFETY: `Avx2Token` can only be constructed when AVX, AVX2, POPCNT, BMI1, and BMI2 are
-    // supported.
+    // SAFETY: `Avx2Token` can only be constructed when AVX, AVX2, BMI1, and BMI2 are supported.
     unsafe { run_avx2_inner(tok, op) }
 }
 
@@ -241,6 +392,7 @@ impl Simd for Avx2Token {
     const HAS_FAST_LUT16: bool = true;
 
     type F32 = __m256;
+    type Mask32 = __m256;
     /// Two 256-bit YMM registers holding entries `0..8` and `8..16` (Google Highway's
     /// `TwoTablesLookupLanes` idiom in `hwy/ops/x86_256-inl.h`).
     type Lut16F32 = (__m256, __m256);
@@ -276,6 +428,88 @@ impl Simd for Avx2Token {
     fn mul_f32(self, a: __m256, b: __m256) -> __m256 {
         // SAFETY: `Avx2Token` proves AVX + AVX2 support.
         unsafe { _mm256_mul_ps(a, b) }
+    }
+    #[inline(always)]
+    fn div_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_div_ps(a, b) }
+    }
+    #[inline(always)]
+    fn abs_f32(self, a: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_andnot_ps(_mm256_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn neg_f32(self, a: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_xor_ps(_mm256_set1_ps(-0.0), a) }
+    }
+    #[inline(always)]
+    fn cmp_lt_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_cmp_ps::<_CMP_LT_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_le_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_cmp_ps::<_CMP_LE_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_gt_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_cmp_ps::<_CMP_GT_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_ge_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_cmp_ps::<_CMP_GE_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_eq_f32(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_cmp_ps::<_CMP_EQ_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn mask_and(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_and_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_or(self, a: __m256, b: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_or_ps(a, b) }
+    }
+    #[inline(always)]
+    fn mask_not(self, a: __m256) -> __m256 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_xor_ps(a, _mm256_castsi256_ps(_mm256_set1_epi32(-1))) }
+    }
+    #[inline(always)]
+    fn mask_bitmask(self, m: __m256) -> u32 {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_movemask_ps(m) as u32 }
+    }
+    #[inline(always)]
+    fn mask_any(self, m: __m256) -> bool {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_movemask_ps(m) != 0 }
+    }
+    #[inline(always)]
+    fn mask_all(self, m: __m256) -> bool {
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe { _mm256_movemask_ps(m) == 0xFF }
+    }
+    #[inline(always)]
+    fn select_f32(self, mask: __m256, when_true: __m256, when_false: __m256) -> __m256 {
+        // Avoid LLVM folding `(store ptr, (vselect mask, new, (load ptr)))` into `vmaskmovps`,
+        // which is microcoded and ~10x slower on AMD Zen 2/3/4 CPUs: compute the blend via
+        // `_mm256_blendv_ps` on the mask's sign bits after preserving the exact 256-bit value.
+        // SAFETY: `Avx2Token` proves AVX + AVX2 support.
+        unsafe {
+            let t = _mm256_and_ps(mask, when_true);
+            let f = _mm256_andnot_ps(mask, when_false);
+            _mm256_or_ps(t, f)
+        }
     }
     #[inline(always)]
     fn prepare_lut16_f32(self, table: &[f32; 16]) -> (__m256, __m256) {
@@ -320,25 +554,25 @@ impl private::Sealed for Avx512FToken {}
 impl Avx512FToken {
     #[inline]
     pub fn try_new() -> Option<Self> {
-        // Deliberately excludes `fma` to preserve strict IEEE-754 bit-exactness.
+        // Deliberately excludes `fma` (strict IEEE-754 bit-exactness) and `popcnt` / `lzcnt`
+        // (`tools/check_cpu_baseline.py` forbids both anywhere in x86-64 release binaries).
         (is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("popcnt")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2"))
         .then_some(Self { _private: () })
     }
 }
 
-#[target_feature(enable = "avx512f,avx2,popcnt,bmi1,bmi2")]
+#[target_feature(enable = "avx512f,avx2,bmi1,bmi2")]
 unsafe fn run_avx512f_inner<Op: WithSimd>(tok: Avx512FToken, op: Op) -> Op::Output {
     op.with_simd(tok)
 }
 
 #[inline]
 pub(crate) fn run_avx512f<Op: WithSimd>(tok: Avx512FToken, op: Op) -> Op::Output {
-    // SAFETY: `Avx512FToken` can only be constructed when AVX-512F, AVX2, POPCNT, BMI1, and BMI2
-    // are supported.
+    // SAFETY: `Avx512FToken` can only be constructed when AVX-512F, AVX2, BMI1, and BMI2 are
+    // supported.
     unsafe { run_avx512f_inner(tok, op) }
 }
 
@@ -348,6 +582,7 @@ impl Simd for Avx512FToken {
     const HAS_FAST_LUT16: bool = true;
 
     type F32 = __m512;
+    type Mask32 = __mmask16;
     /// Entire 16-entry `f32` table fits inside one ZMM register (`vpermps`).
     type Lut16F32 = __m512;
 
@@ -382,6 +617,87 @@ impl Simd for Avx512FToken {
     fn mul_f32(self, a: __m512, b: __m512) -> __m512 {
         // SAFETY: `Avx512FToken` proves AVX-512F support.
         unsafe { _mm512_mul_ps(a, b) }
+    }
+    #[inline(always)]
+    fn div_f32(self, a: __m512, b: __m512) -> __m512 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_div_ps(a, b) }
+    }
+    #[inline(always)]
+    fn abs_f32(self, a: __m512) -> __m512 {
+        // Use integer `vpandd` rather than `vandps` so this stays pure AVX-512F (no AVX-512DQ).
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe {
+            _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(a),
+                _mm512_set1_epi32(0x7fff_ffff),
+            ))
+        }
+    }
+    #[inline(always)]
+    fn neg_f32(self, a: __m512) -> __m512 {
+        // Use integer `vpxord` rather than `vxorps` so this stays pure AVX-512F (no AVX-512DQ).
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe {
+            _mm512_castsi512_ps(_mm512_xor_si512(
+                _mm512_castps_si512(a),
+                _mm512_set1_epi32(i32::MIN),
+            ))
+        }
+    }
+    #[inline(always)]
+    fn cmp_lt_f32(self, a: __m512, b: __m512) -> __mmask16 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_le_f32(self, a: __m512, b: __m512) -> __mmask16 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_LE_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_gt_f32(self, a: __m512, b: __m512) -> __mmask16 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_ge_f32(self, a: __m512, b: __m512) -> __mmask16 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_GE_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn cmp_eq_f32(self, a: __m512, b: __m512) -> __mmask16 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(a, b) }
+    }
+    #[inline(always)]
+    fn mask_and(self, a: __mmask16, b: __mmask16) -> __mmask16 {
+        a & b
+    }
+    #[inline(always)]
+    fn mask_or(self, a: __mmask16, b: __mmask16) -> __mmask16 {
+        a | b
+    }
+    #[inline(always)]
+    fn mask_not(self, a: __mmask16) -> __mmask16 {
+        !a
+    }
+    #[inline(always)]
+    fn mask_bitmask(self, m: __mmask16) -> u32 {
+        u32::from(m)
+    }
+    #[inline(always)]
+    fn mask_any(self, m: __mmask16) -> bool {
+        m != 0
+    }
+    #[inline(always)]
+    fn mask_all(self, m: __mmask16) -> bool {
+        m == u16::MAX
+    }
+    #[inline(always)]
+    fn select_f32(self, mask: __mmask16, when_true: __m512, when_false: __m512) -> __m512 {
+        // SAFETY: `Avx512FToken` proves AVX-512F support.
+        unsafe { _mm512_mask_blend_ps(mask, when_false, when_true) }
     }
     #[inline(always)]
     fn prepare_lut16_f32(self, table: &[f32; 16]) -> __m512 {

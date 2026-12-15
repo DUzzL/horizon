@@ -14,13 +14,17 @@ pub(crate) fn chat_px(caption: &str, px: f32) -> Text {
         &[tr(caption), Text::literal((px as i32).to_string())],
     )
 }
-pub(crate) fn percent(caption: &str, value: f32) -> Text {
+/// `Options.percentValueLabel`: the caption and the value as a whole
+/// percent, the double widened from the stored option (`(int)(value * 100)`).
+/// Narrowing to `f32` first would truncate some doubles a whole percent low
+/// (0.7 reads 69%).
+pub(crate) fn percent(caption: &str, value: f64) -> Text {
     Text::translate_with_fallback(
         "options.percent_value",
         "%s: %s%%",
         &[
             tr(caption),
-            Text::literal(((f64::from(value) * 100.0) as i32).to_string()),
+            Text::literal(((value * 100.0) as i32).to_string()),
         ],
     )
 }
@@ -46,10 +50,16 @@ pub(crate) fn kind(value: f64) -> Kind {
 /// `IntRange(0, 60).fromSliderValue` then `xmap`'s `/ 10.0`:
 /// floor(map(v, 0, 1, 0, 61)), the last step capped at 60, in tenths.
 pub(crate) fn from_slider(v: f32) -> f64 {
-    f64::from((v.clamp(0.0, 1.0) * 61.0).floor().min(60.0) / 10.0)
+    // The step becomes f64 before the division: `9 / 10` in f32 is
+    // `0.8999…`, which the file validator then truncates to `0.8`.
+    let step = (v.clamp(0.0, 1.0) * 61.0).floor().min(60.0);
+    f64::from(step) / 10.0
 }
-/// `Options.chatDelay.set`: the slider's value as the stored seconds.
+/// `Options.chatDelay.set`: the slider's value as the stored seconds. The
+/// typed field moves with it: gameplay reads `chat_delay`, and `to_file`
+/// would otherwise overwrite the slider's value with the stale typed one.
 pub(crate) fn set(s: &mut Settings, v: f32) {
+    s.chat_delay = from_slider(v);
     s.file
-        .set("chatDelay", crate::options_file::V::Double(from_slider(v)));
+        .set("chatDelay", crate::options_file::V::Double(s.chat_delay));
 }

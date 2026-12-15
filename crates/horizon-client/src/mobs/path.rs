@@ -22,16 +22,19 @@ pub use mod_api::PathType;
 pub const PATH_TYPES: usize = PathType::COUNT;
 const _: () = assert!(PathType::COUNT <= u32::BITS as usize);
 
-/// Pre-checked view of the `#minecraft:fire` block tag so `check_neighbours`
-/// avoids 24 HashMap + HashSet string lookups per node on the vanilla tag.
-#[derive(Clone, Copy)]
+/// Borrowed for one search (or one standalone neighbour scan). A new tag map
+/// or state table always starts with fresh membership answers.
 enum FireTag<'a> {
     /// Exact vanilla tag: `{"minecraft:fire", "minecraft:soul_fire"}`.
     Vanilla,
     /// Tag is absent or empty.
     Empty,
-    /// Custom datapack or fixture tag; checked directly per block name.
-    Custom(&'a HashSet<String>),
+    /// A few states (e.g. air and the floor) recur across most of the 24
+    /// neighbour reads. Cache both hits and misses without a registry-sized table.
+    Custom {
+        names: &'a HashSet<String>,
+        slots: [Cell<u64>; 8],
+    },
 }
 impl<'a> FireTag<'a> {
     #[inline]
@@ -46,7 +49,31 @@ impl<'a> FireTag<'a> {
             {
                 Self::Vanilla
             }
-            Some(set) => Self::Custom(set),
+            Some(names) => Self::Custom {
+                names,
+                slots: [const { Cell::new(u64::MAX) }; 8],
+            },
+        }
+    }
+
+    #[inline]
+    fn contains(&self, w: &MobWorld<'_>, state: BlockStateId, flags: u8) -> bool {
+        match self {
+            Self::Vanilla => flags & data::ADJ_VANILLA_FIRE != 0,
+            Self::Empty => false,
+            Self::Custom { names, slots } => {
+                // Full u32 id above the membership bit. Even u32::MAX cannot
+                // match an empty slot; a collision just replaces the old entry.
+                let slot = &slots[state.0 as usize % slots.len()];
+                let entry = slot.get();
+                let id = u64::from(state.0);
+                if entry >> 1 == id {
+                    return entry & 1 != 0;
+                }
+                let member = names.contains(&*w.facts.get(state).name);
+                slot.set((id << 1) | u64::from(member));
+                member
+            }
         }
     }
 }
@@ -156,7 +183,7 @@ impl MobWorld<'_> {
     pub fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
         let resolved = self.data.resolved_states(self.facts);
         let fire_tag = FireTag::of(self.block_tags);
-        self.check_neighbours_with([x, y, z], t, resolved, fire_tag, |bx, by, bz| {
+        self.check_neighbours_with([x, y, z], t, resolved, &fire_tag, |bx, by, bz| {
             self.world.block(bx, by, bz)
         })
     }
@@ -166,7 +193,7 @@ impl MobWorld<'_> {
         origin: [i32; 3],
         t: PathType,
         resolved: &[ResolvedState],
-        fire_tag: FireTag<'_>,
+        fire_tag: &FireTag<'_>,
         mut block_at: impl FnMut(i32, i32, i32) -> BlockStateId,
     ) -> PathType {
         for dx in -1..=1 {
@@ -185,68 +212,38 @@ impl MobWorld<'_> {
                         || data::adjacent_flags_for_facts(self.facts.get(state)),
                         ResolvedState::adjacent_flags,
                     );
-                    if let Some(hooks) = self.mob_hooks {
+                    let default = if flags == 0 && !matches!(fire_tag, FireTag::Custom { .. }) {
+                        None
+                    } else if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
+                        Some(PathType::DamagingInNeighbor)
+                    } else if flags & data::ADJ_ALWAYS_BURNING != 0
+                        || fire_tag.contains(self, state, flags)
+                    {
+                        Some(PathType::FireInNeighbor)
+                    } else {
+                        None
+                    };
+                    let own = if let Some(hooks) = self.mob_hooks {
                         let own = self.path_type_from_loaded_state(pos, state, resolved);
-                        let default = if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
-                            Some(PathType::DamagingInNeighbor)
-                        } else if flags & data::ADJ_ALWAYS_BURNING != 0
-                            || match fire_tag {
-                                FireTag::Vanilla => flags & data::ADJ_VANILLA_FIRE != 0,
-                                FireTag::Empty => false,
-                                FireTag::Custom(set) => set.contains(&*self.facts.get(state).name),
-                            }
-                        {
-                            Some(PathType::FireInNeighbor)
-                        } else {
-                            None
-                        };
                         if let Some(adjacent) =
                             hooks.adjacent_block_path_type(state, pos, own, default)
                         {
                             return adjacent;
                         }
-                        // A declined block answer keeps this neighbour's fluid
-                        // contribution before the vanilla type mappings.
-                        if flags & data::ADJ_WATER_FLUID != 0 && self.fluid_water_border(state, own)
-                        {
-                            return PathType::WaterBorder;
-                        }
-                        if let Some(adjacent) = data::vanilla_adjacent(own) {
-                            return adjacent;
-                        }
+                        own
                     } else {
-                        if flags != 0 {
-                            if flags & data::ADJ_SWEET_BERRY_BUSH != 0 {
-                                return PathType::DamagingInNeighbor;
-                            }
-                            if flags & data::ADJ_ALWAYS_BURNING != 0
-                                || (matches!(fire_tag, FireTag::Vanilla)
-                                    && flags & data::ADJ_VANILLA_FIRE != 0)
-                            {
-                                return PathType::FireInNeighbor;
-                            }
-                            if let FireTag::Custom(set) = fire_tag
-                                && set.contains(&*self.facts.get(state).name)
-                            {
-                                return PathType::FireInNeighbor;
-                            }
-                            if flags & data::ADJ_WATER_FLUID != 0
-                                && self.fluid_water_border(
-                                    state,
-                                    self.path_type_from_loaded_state(pos, state, resolved),
-                                )
-                            {
-                                return PathType::WaterBorder;
-                            }
-                        } else if let FireTag::Custom(set) = fire_tag
-                            && set.contains(&*self.facts.get(state).name)
-                        {
-                            return PathType::FireInNeighbor;
-                        }
-                        let own = self.path_type_from_loaded_state(pos, state, resolved);
-                        if let Some(adjacent) = data::vanilla_adjacent(own) {
+                        if let Some(adjacent) = default {
                             return adjacent;
                         }
+                        self.path_type_from_loaded_state(pos, state, resolved)
+                    };
+                    // A declined block answer keeps this neighbour's fluid
+                    // contribution before the vanilla type mappings.
+                    if flags & data::ADJ_WATER_FLUID != 0 && self.fluid_water_border(state, own) {
+                        return PathType::WaterBorder;
+                    }
+                    if let Some(adjacent) = data::vanilla_adjacent(own) {
+                        return adjacent;
                     }
                 }
             }
@@ -460,12 +457,31 @@ struct Target {
     pos: [i32; 3],
 }
 
+#[path = "path_heap.rs"]
+mod path_heap;
+pub use path_heap::{BinaryHeap, HeapNode};
+
+impl HeapNode for Node {
+    fn heap_idx(&self) -> i32 {
+        self.heap
+    }
+    fn set_heap_idx(&mut self, idx: i32) {
+        self.heap = idx;
+    }
+    fn f_cost(&self) -> f32 {
+        self.f
+    }
+    fn set_f_cost(&mut self, cost: f32) {
+        self.f = cost;
+    }
+}
+
 /// Reusable allocation buffers for pathfinding queries.
 #[derive(Default)]
 pub struct FinderBuffers {
     pub nodes: Vec<Node>,
     pub index: FxHashMap<(i32, i32, i32), u32>,
-    pub heap: Vec<u32>,
+    pub heap: BinaryHeap,
     pub types: FxHashMap<(i32, i32, i32), PathType>,
     pub statics: std::cell::RefCell<FxHashMap<(i32, i32, i32), PathType>>,
     pub collisions: FxHashMap<[u64; 6], bool>,
@@ -476,7 +492,7 @@ impl FinderBuffers {
         Self {
             nodes: Vec::with_capacity(256),
             index: FxHashMap::default(),
-            heap: Vec::with_capacity(256),
+            heap: BinaryHeap::with_capacity(256),
             types: FxHashMap::default(),
             statics: std::cell::RefCell::new(FxHashMap::default()),
             collisions: FxHashMap::default(),
@@ -504,7 +520,7 @@ pub struct Finder<'a, 'w> {
     eval: Evaluator,
     nodes: Vec<Node>,
     index: FxHashMap<(i32, i32, i32), u32>,
-    heap: Vec<u32>,
+    heap: BinaryHeap,
     types: FxHashMap<(i32, i32, i32), PathType>,
     /// `path_type` of each position asked during this query: it reads up to
     /// 26 blocks, and overlapping mob boxes ask for the same positions.
@@ -632,7 +648,7 @@ impl<'a, 'w> Finder<'a, 'w> {
                 (
                     Vec::with_capacity(128),
                     FxHashMap::default(),
-                    Vec::with_capacity(128),
+                    BinaryHeap::with_capacity(128),
                     FxHashMap::default(),
                     std::cell::RefCell::new(FxHashMap::default()),
                     FxHashMap::default(),
@@ -847,7 +863,7 @@ impl<'a, 'w> Finder<'a, 'w> {
     }
     fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
         self.w
-            .check_neighbours_with([x, y, z], t, self.resolved, self.fire_tag, |bx, by, bz| {
+            .check_neighbours_with([x, y, z], t, self.resolved, &self.fire_tag, |bx, by, bz| {
                 self.block(bx, by, bz)
             })
     }
@@ -1631,89 +1647,6 @@ impl<'a, 'w> Finder<'a, 'w> {
             && m(self, west_down);
         push(self, swd, ok, out);
     }
-    // --- binary heap (vanilla BinaryHeap) --------------------------------
-    fn heap_insert(&mut self, n: u32) {
-        let i = self.heap.len();
-        self.heap.push(n);
-        self.nodes[n as usize].heap = i as i32;
-        self.up_heap(i);
-    }
-    fn heap_pop(&mut self) -> u32 {
-        let popped = self.heap[0];
-        let last = self.heap.pop().unwrap_or(popped);
-        if !self.heap.is_empty() {
-            self.heap[0] = last;
-            self.nodes[last as usize].heap = 0;
-            self.down_heap(0);
-        }
-        self.nodes[popped as usize].heap = -1;
-        popped
-    }
-    fn change_cost(&mut self, n: u32, cost: f32) {
-        let old = self.nodes[n as usize].f;
-        self.nodes[n as usize].f = cost;
-        let i = self.nodes[n as usize].heap as usize;
-        if cost < old {
-            self.up_heap(i);
-        } else {
-            self.down_heap(i);
-        }
-    }
-    fn up_heap(&mut self, mut i: usize) {
-        let node = self.heap[i];
-        let cost = self.nodes[node as usize].f;
-        while i > 0 {
-            let parent_i = (i - 1) >> 1;
-            let parent = self.heap[parent_i];
-            if cost >= self.nodes[parent as usize].f {
-                break;
-            }
-            self.heap[i] = parent;
-            self.nodes[parent as usize].heap = i as i32;
-            i = parent_i;
-        }
-        self.heap[i] = node;
-        self.nodes[node as usize].heap = i as i32;
-    }
-    fn down_heap(&mut self, mut i: usize) {
-        let node = self.heap[i];
-        let cost = self.nodes[node as usize].f;
-        let size = self.heap.len();
-        loop {
-            let left_i = 1 + (i << 1);
-            let right_i = left_i + 1;
-            if left_i >= size {
-                break;
-            }
-            let left = self.heap[left_i];
-            let left_cost = self.nodes[left as usize].f;
-            let (right, right_cost) = if right_i >= size {
-                (u32::MAX, f32::INFINITY)
-            } else {
-                (
-                    self.heap[right_i],
-                    self.nodes[self.heap[right_i] as usize].f,
-                )
-            };
-            if left_cost < right_cost {
-                if left_cost >= cost {
-                    break;
-                }
-                self.heap[i] = left;
-                self.nodes[left as usize].heap = i as i32;
-                i = left_i;
-            } else {
-                if right_cost >= cost {
-                    break;
-                }
-                self.heap[i] = right;
-                self.nodes[right as usize].heap = i as i32;
-                i = right_i;
-            }
-        }
-        self.heap[i] = node;
-        self.nodes[node as usize].heap = i as i32;
-    }
     // --- PathFinder.findPath ------------------------------------------------
     fn best_h(&self, n: u32, targets: &mut [Target]) -> f32 {
         let mut best = f32::MAX;
@@ -1759,7 +1692,7 @@ impl<'a, 'w> Finder<'a, 'w> {
         self.nodes[from as usize].h = h;
         self.nodes[from as usize].f = h;
         self.heap.clear();
-        self.heap_insert(from);
+        self.heap.insert(&mut self.nodes, from);
         let mut count = 0;
         let mut neighbors = Neighbors::new();
         let (fx, fy, fz) = {
@@ -1771,7 +1704,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             if count >= max_visited {
                 break;
             }
-            let current = self.heap_pop();
+            let current = self.heap.pop(&mut self.nodes);
             self.nodes[current as usize].closed = true;
             let mut any = false;
             for t in targets.iter_mut() {
@@ -1817,10 +1750,11 @@ impl<'a, 'w> Finder<'a, 'w> {
                     let h = self.best_h(neighbor, &mut targets) * 1.5;
                     self.nodes[neighbor as usize].h = h;
                     if in_open {
-                        self.change_cost(neighbor, tentative + h);
+                        self.heap
+                            .change_cost(&mut self.nodes, neighbor, tentative + h);
                     } else {
                         self.nodes[neighbor as usize].f = tentative + h;
-                        self.heap_insert(neighbor);
+                        self.heap.insert(&mut self.nodes, neighbor);
                     }
                 }
             }
@@ -2176,7 +2110,7 @@ mod tests {
 
         let partial: HashSet<String> = ["minecraft:fire"].into_iter().map(str::to_owned).collect();
         tags.insert("minecraft:fire".to_owned(), partial);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
 
         let superset: HashSet<String> =
             ["minecraft:fire", "minecraft:soul_fire", "minecraft:stone"]
@@ -2184,14 +2118,14 @@ mod tests {
                 .map(str::to_owned)
                 .collect();
         tags.insert("minecraft:fire".to_owned(), superset);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
 
         let replaced: HashSet<String> = ["minecraft:fire", "minecraft:stone"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         tags.insert("minecraft:fire".to_owned(), replaced);
-        assert!(matches!(FireTag::of(&tags), FireTag::Custom(_)));
+        assert!(matches!(FireTag::of(&tags), FireTag::Custom { .. }));
     }
 
     #[test]
@@ -2247,7 +2181,9 @@ mod tests {
                     if let Some(adjacent) = default {
                         return adjacent;
                     }
-                    if matches!(facts.fluid, Fluid::Water | Fluid::Modded) {
+                    // With no positional hooks vanilla uses the neighbour's
+                    // WATER path type below, not water in a waterlogged solid.
+                    if facts.fluid == Fluid::Modded {
                         return PathType::WaterBorder;
                     }
                     if let Some(adjacent) = data::vanilla_adjacent(own) {
@@ -2595,6 +2531,37 @@ mod tests {
                             w_custom.check_neighbours(x, 65, z, PathType::Walkable),
                             reference_check_neighbours(&w_custom, x, 65, z, PathType::Walkable)
                         );
+                    }
+
+                    // Replace a tag in place, keeping its size and the same
+                    // block facts. Each search must see only the current set.
+                    for name in ["minecraft:oak_fence", "minecraft:air", "minecraft:stone"] {
+                        let names = custom_tags.get_mut("minecraft:fire").unwrap();
+                        names.clear();
+                        names.insert(name.to_owned());
+                        let mut view = w.clone();
+                        view.block_tags = &custom_tags;
+                        let finder = Finder::new(&view, &probe_mob, Evaluator::Walk);
+                        for (x, z) in [(15, 2), (10, 10), (15, 2)] {
+                            assert_eq!(
+                                finder.walk_path_type(x, 65, z),
+                                reference_check_neighbours(&view, x, 65, z, PathType::Walkable)
+                            );
+                        }
+                        // All property variants, colliding IDs and unknown
+                        // states (which have air's facts) use the name oracle.
+                        let ids =
+                            (0..view.facts.states.len() as u32).chain([u32::MAX, 0, u32::MAX]);
+                        for id in ids {
+                            let state = BlockStateId(id);
+                            let facts = view.facts.get(state);
+                            let flags = data::adjacent_flags_for_facts(facts);
+                            assert_eq!(
+                                finder.fire_tag.contains(&view, state, flags),
+                                view.has_tag("minecraft:fire", &facts.name),
+                                "state {id} under fire tag [{name}]"
+                            );
+                        }
                     }
 
                     // 3. Multi-evaluator A* paths (including big mob, rail-on/off, door-open, and >4 targets).

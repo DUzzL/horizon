@@ -310,7 +310,11 @@ selects a separately prepared pin. `--only VERSION...` selects releases while
 still checking pinned constants. `--check` writes no tracked files and fails if
 any output differs; regeneration itself downloads nothing. This checks
 report-derived IDs; gameplay still needs its parity harnesses. When bumping the
-pin, regenerate these files and review the mappings with its reports.
+pin, regenerate these files and review the mappings with its reports. That
+regeneration also rewrites the data component table: `item::component` is the
+generated `data_component_type` module of `pinned_ids.rs` (every component in
+report order, with its `NAMES` table), so a bump that registers, renames or
+renumbers components shows up there rather than in a hand-typed list.
 
 ### Agent control (`horizon-ctl` and MCP)
 
@@ -502,5 +506,5 @@ private.
 ## How it fits together
 
 Where each subsystem lives (game loop, rendering, streaming, light, meshing, saves) is in
-[AGENTS.md](../AGENTS.md#horizon-client-where-things-live) and [architecture.md](architecture.md). Every vanilla
+[architecture.md](architecture.md#horizon-client-where-things-live). Every vanilla
 comparison is a harness in `tools/` ([parity-workflow.md](parity-workflow.md)).

@@ -15,41 +15,16 @@ use std::sync::Arc;
 /// The cushion's position: `Vec3.atCenterOfWithY(4 199 4, 200.0)`.
 const AT: [f64; 3] = [4.5, 200.0, 4.5];
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.build_registries();
     game.set_allow_commands(true);
     game.world
@@ -104,7 +79,8 @@ fn events() -> Vec<(&'static str, [f64; 3], Option<Who>)> {
 #[test]
 #[ignore = "daily"]
 fn a_placed_cushion_keeps_its_stacks_custom_name() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     game.creative = true;
     assert!(game.place_cushion(&top_hit(), &named_stack()));
     assert_eq!(game.cushions.len(), 1);
@@ -129,6 +105,125 @@ fn a_placed_cushion_keeps_its_stacks_custom_name() {
     assert_eq!(game.cushions[0].custom_name, None);
 }
 
+/// `CushionItem.useOn`'s `createDefaultStackConfig`: besides `CUSTOM_NAME`, the
+/// stack's `minecraft:entity_data` is merged over the placed cushion
+/// (`TypedEntityData.loadInto`), so a command cushion's data — a `CustomName`
+/// over the component's, a `color`, `Tags` — is on the entity it places. Data
+/// naming another entity type merges nothing.
+#[test]
+#[ignore = "daily"]
+fn a_placed_cushion_keeps_its_stacks_entity_data() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.creative = true;
+    game.yaw = 100.0;
+    let mut stack = named_stack();
+    stack.data_mut().set_other(
+        "minecraft:entity_data",
+        Some(Tag::compound([
+            ("id", Tag::String("minecraft:cushion".into())),
+            ("CustomName", Tag::String("DataSeat".into())),
+            ("color", Tag::String("red".into())),
+            ("Tags", Tag::List(vec![Tag::String("spawned".into())])),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(100.5f64.to_bits()),
+                    Tag::Double(64.0f64.to_bits()),
+                    Tag::Double(100.5f64.to_bits()),
+                ]),
+            ),
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(75.0f32.to_bits()),
+                    Tag::Float(20.0f32.to_bits()),
+                ]),
+            ),
+            ("block_pos", Tag::IntArray(vec![100, 64, 100])),
+        ])),
+    );
+    assert!(game.place_cushion(&top_hit(), &stack));
+    let cushion = &game.cushions[0];
+    // `CushionItem.useOn` snaps to the clicked placement after configuring:
+    // the entity_data Pos/Rotation/block_pos do not move it.
+    assert_eq!(cushion.position, Vec3::new(AT[0], AT[1], AT[2]));
+    assert_eq!(cushion.pos, [4, 200, 4]);
+    assert_eq!(cushion.yaw, 90.0, "yaw 100 snaps to the nearest 90");
+    assert_eq!(
+        game.persist
+            .raw
+            .get(&cushion.id)
+            .and_then(|raw| raw.get("Rotation")),
+        Some(&Tag::List(vec![
+            Tag::Float(90.0f32.to_bits()),
+            Tag::Float(0.0f32.to_bits())
+        ])),
+        "and the snap yaw with pitch 0 is what a save writes"
+    );
+    assert_eq!(
+        cushion.custom_name,
+        Some(Tag::String("DataSeat".into())),
+        "the entity_data CustomName wins over the custom_name component"
+    );
+    assert_eq!(cushion.color_name(), "red", "and its color applies");
+    let raw = game
+        .persist
+        .raw
+        .get(&cushion.id)
+        .expect("the placed cushion keeps its loaded tag");
+    assert_eq!(
+        raw.get("Tags"),
+        Some(&Tag::List(vec![Tag::String("spawned".into())])),
+        "its Tags stay on the entity"
+    );
+
+    // Data naming another type merges nothing: the component name stands.
+    let mut stack = named_stack();
+    stack.data_mut().set_other(
+        "minecraft:entity_data",
+        Some(Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("CustomName", Tag::String("Wrong".into())),
+        ])),
+    );
+    game.cushions.clear();
+    assert!(game.place_cushion(&top_hit(), &stack));
+    assert_eq!(
+        game.cushions[0].custom_name,
+        Some(Tag::String("Seat".into())),
+        "a pig's entity_data does not land on a cushion"
+    );
+}
+
+/// `createDefaultStackConfig`'s first half for cushions too: the stack's
+/// `minecraft:custom_data` is stored as the entity's `data`
+/// (`Entity.applyImplicitComponents`), kept on the placed cushion's tag.
+#[test]
+#[ignore = "daily"]
+fn a_placed_cushion_keeps_its_stacks_custom_data() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.creative = true;
+    let mut stack = ItemStack::new("minecraft:white_cushion", 1);
+    stack.data_mut().set_other(
+        "minecraft:custom_data",
+        Some(Tag::compound([("keep", Tag::Byte(1))])),
+    );
+    assert!(game.place_cushion(&top_hit(), &stack));
+    let cushion = &game.cushions[0];
+    let raw = game
+        .persist
+        .raw
+        .get(&cushion.id)
+        .expect("the placed cushion keeps its loaded tag");
+    assert_eq!(
+        raw.get("data"),
+        Some(&Tag::compound([("keep", Tag::Byte(1))])),
+        "the stack's custom_data is the cushion's data"
+    );
+}
+
 /// `Cushion.dropItem` drops nothing when the cause is a player with infinite
 /// materials (`hasInfiniteMaterials`, the TNT's owner for a blast), and the
 /// item otherwise. `BlockAttachedEntity.hurtServer` passes the damage source's
@@ -136,7 +231,8 @@ fn a_placed_cushion_keeps_its_stacks_custom_name() {
 #[test]
 #[ignore = "daily"]
 fn a_creative_blast_leaves_no_cushion_item() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     // (creative, the TNT's owner is a player, the guest behind it, drops)
     for (creative, owner_player, guest, dropped) in [
         // A creative player's TNT: no item.
@@ -195,7 +291,8 @@ fn a_creative_blast_leaves_no_cushion_item() {
 #[test]
 #[ignore = "daily"]
 fn a_cushion_that_loses_its_support_is_discarded_silently() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     game.creative = true;
     assert!(game.place_cushion(&top_hit(), &named_stack()));
     capture();

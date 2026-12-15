@@ -11,10 +11,7 @@ use super::{
 };
 use crate::health::{Attack, DamageLevel, mob_source};
 use crate::sculk::{self, Context, Info};
-use horizon_core::{
-    geometry::{Vec3, trig::Mth},
-    random::RandomSource,
-};
+use horizon_core::geometry::{Vec3, trig::Mth};
 use horizon_protocol::entity_data::PositionSource;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -406,10 +403,6 @@ fn sound(m: &Mob, name: &'static str, volume: f32, pitch: f32, events: &mut Vec<
         events.push(MobEvent::Sound(name, at(m), volume, pitch));
     }
 }
-/// `LivingEntity.getVoicePitch` for an adult.
-fn voice_pitch(m: &mut Mob) -> f32 {
-    (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0
-}
 fn closer_than(m: &Mob, p: Vec3, horizontal: f64, vertical: f64) -> bool {
     let (dx, dy, dz) = (p.x - m.position.x, p.y - m.position.y, p.z - m.position.z);
     dx * dx + dz * dz < horizontal * horizontal && dy * dy < vertical * vertical
@@ -473,10 +466,11 @@ pub(super) fn increase_anger(
         return;
     }
     warden_brain::set_dig_cooldown(m);
+    // `getTarget() instanceof Player` in vanilla: the validated target.
+    let maybe_switch = valid_brain_target(m, w) != Some(Who::Player);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
-    let maybe_switch = st.target() != Some(Who::Player);
     let new = st.anger.increase(who, amount);
     if who == Who::Player
         && maybe_switch
@@ -487,15 +481,15 @@ pub(super) fn increase_anger(
         warden_brain::mem(m).attack_target.set_opt(target);
     }
     if play_sound && pose(m) != Pose::Roaring {
-        let level = anger_level(m);
-        let pitch = voice_pitch(m);
+        let level = anger_level_in(m, w);
+        let pitch = m.voice_pitch();
         sound(m, level.listening_sound(), 10.0, pitch, events);
     }
 }
 /// `Warden.getEntityAngryAt`.
 pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
     let st = m.extra.warden.as_ref()?;
-    if anger_level(m).is_angry() {
+    if anger_level_in(m, w).is_angry() {
         st.anger.active_entity(|e| can_target(w, m.id, e))
     } else {
         None
@@ -505,6 +499,17 @@ pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
 pub fn anger_level(m: &Mob) -> AngerLevel {
     m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
         AngerLevel::by_anger(s.anger.active_anger(s.target()))
+    })
+}
+
+/// `Warden.getAngerLevel` where the world can answer validity:
+/// `getActiveAnger(getTarget())` takes the validated target, so a stored
+/// target `canTargetEntity` refuses falls back to the highest anger
+/// (`active_anger(None)`) instead of its own. [`anger_level`] stays for
+/// readers with no world view (the control-socket description).
+pub fn anger_level_in(m: &Mob, w: &MobWorld) -> AngerLevel {
+    m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
+        AngerLevel::by_anger(s.anger.active_anger(valid_brain_target(m, w)))
     })
 }
 
@@ -587,7 +592,7 @@ pub(super) fn do_hurt_target(
         event: 4,
         at: at(m),
     });
-    let pitch = voice_pitch(m);
+    let pitch = m.voice_pitch();
     sound(m, "entity.warden.attack_impact", 10.0, pitch, events);
     warden_brain::mem(m).sonic_boom_cooldown.set_ttl((), 40);
     let mut cx = warden_brain::cx(w, level, events);
@@ -597,6 +602,19 @@ pub(super) fn do_hurt_target(
 /// The brain's attack target (`Warden.getTarget` before `asValidTarget`).
 pub fn brain_target(m: &Mob) -> Option<Who> {
     warden_brain::mem_ref(m).and_then(|mem| mem.attack_target.value())
+}
+
+/// `Warden.getTarget`: `Mob.getTargetFromBrain` runs the stored
+/// `ATTACK_TARGET` memory through `asValidTarget`, which for a warden is
+/// [`can_target`] (`Warden.canTargetEntity`: creative/spectator players,
+/// wardens, allies, invulnerable and dead entities are refused; an armor
+/// stand never arrives as a `Who`). A refused target reads as `None` and
+/// the memory slot is left untouched, as in vanilla: only
+/// `StopAttackingIfTargetInvalid` erases it. Behaviors that read the
+/// memory raw in vanilla (the sonic boom's start, melee, the walk/look
+/// setters) keep using [`brain_target`].
+pub fn valid_brain_target(m: &Mob, w: &MobWorld) -> Option<Who> {
+    brain_target(m).filter(|who| can_target(w, m.id, *who))
 }
 
 // ---- vibrations ----
@@ -727,7 +745,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
         event: 61,
         at: at(m),
     });
-    let pitch = voice_pitch(m);
+    let pitch = m.voice_pitch();
     sound(m, "entity.warden.tendril_clicks", 5.0, pitch, events);
     let origin = [
         info.pos[0].floor() as i32,
@@ -765,7 +783,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
             events,
         );
     }
-    if !anger_level(m).is_angry() {
+    if !anger_level_in(m, w).is_angry() {
         let active = m
             .extra
             .warden
@@ -833,14 +851,19 @@ pub fn server_ai_step(
         events.push(MobEvent::Darkness {
             at: at(m),
             radius: DARKNESS_RADIUS,
+            source: Some(m.id),
         });
     }
-    if m.age.is_multiple_of(20)
-        && let Some(st) = m.extra.warden.as_mut()
-    {
-        st.anger
-            .tick(|who| can_target(w, m.id, who), |uuid| w.who_by_uuid(uuid));
-        st.client_anger = st.anger.active_anger(st.target());
+    if m.age.is_multiple_of(20) {
+        // `syncClientAngerLevel` reads `getActiveAnger`, which asks the
+        // validated `getTarget`; computing it cannot borrow the state the
+        // anger tick mutates, and `can_target` does not read anger.
+        let target = valid_brain_target(m, w);
+        if let Some(st) = m.extra.warden.as_mut() {
+            st.anger
+                .tick(|who| can_target(w, m.id, who), |uuid| w.who_by_uuid(uuid));
+            st.client_anger = st.anger.active_anger(target);
+        }
     }
     let target_change = m.extra.warden.as_ref().and_then(|st| {
         st.brain
@@ -872,7 +895,9 @@ pub(super) fn tick_sonic_boom(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEve
         return;
     }
     mm.sonic_boom_sound_cooldown.set_ttl((), 60 - 34);
-    if !can_target(w, m.id, target) {
+    // `SonicBoom.tick` filters the stored target through `canTargetEntity`
+    // for the beam (the look above reads the memory raw, as vanilla does).
+    if valid_brain_target(m, w) != Some(target) {
         return;
     }
     let Some(t) = w.target_info(target) else {
@@ -947,7 +972,7 @@ fn heartbeat(m: &mut Mob) -> bool {
 pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.anim.vo = m.anim.v;
     if heartbeat(m) && !m.silent {
-        let pitch = voice_pitch(m);
+        let pitch = m.voice_pitch();
         events.push(MobEvent::LocalSound(
             "entity.warden.heartbeat",
             at(m),
@@ -1039,11 +1064,11 @@ pub fn heart_beat_delay(client_anger: i32) -> i32 {
     40 - (anger.clamp(0.0, 1.0) * 30.0).floor() as i32
 }
 /// `Warden.getAmbientSound`: none while roaring, digging or emerging.
-pub fn ambient_sound(m: &Mob) -> Option<&'static str> {
+pub fn ambient_sound(m: &Mob, w: &MobWorld) -> Option<&'static str> {
     if pose(m) == Pose::Roaring || digging_or_emerging(m) {
         None
     } else {
-        Some(anger_level(m).ambient_sound())
+        Some(anger_level_in(m, w).ambient_sound())
     }
 }
 /// `getTendrilAnimation` / `getHeartAnimation` at the partial tick.
@@ -1228,6 +1253,7 @@ mod tests {
             from: Some(at),
             attacker_species: None,
             direct: false,
+            direct_on_fire: false,
         };
         let spit = Damage {
             kind: DamageKind::Spit,

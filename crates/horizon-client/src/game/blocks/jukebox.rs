@@ -41,7 +41,10 @@ fn jukebox_playable(
 }
 
 /// `JukeboxSong.fromStack`: the song the disc names, by its id.
-fn song_of_record(record: &ItemStack, items: &horizon_client::items::Items) -> Option<String> {
+pub(in crate::game) fn song_of_record(
+    record: &ItemStack,
+    items: &horizon_client::items::Items,
+) -> Option<String> {
     jukebox_playable(record, items).flatten()
 }
 
@@ -116,7 +119,7 @@ impl Game<'_> {
             b.update_neighbors_at(level, ticks, p, block);
         });
         self.container_changed((pos[0], pos[1], pos[2]));
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `JukeboxBlockEntity.setTheItem` from a container (a hopper or a dropper
     /// feeding the slot): a disc that lands in a jukebox that is not playing

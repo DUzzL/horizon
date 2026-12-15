@@ -205,6 +205,8 @@ pub(super) enum PendingWorldEntry {
     },
     Server {
         address: String,
+        /// The joined saved row's name, for the resource-pack answer's entry.
+        server_name: Option<String>,
         name: String,
         lan: bool,
         realm: bool,
@@ -317,7 +319,7 @@ pub(super) fn run_loading(
         App::Ready(mut split) => {
             write_report(split.game())?;
             if let Some(e) = split.game().error.take() {
-                return Err(e);
+                return Err(e.boxed());
             }
         }
         App::Loading(loading) => {

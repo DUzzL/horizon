@@ -8,23 +8,54 @@
 //! An event 1.21.4 has no action for, or does not accept from a server (`open_file`), is left out.
 //!
 //! The item components of a `show_item` are not converted.
+use crate::buf::{Reader, Writer};
 use horizon_core::nbt::{JavaString, Tag};
+use horizon_world::datafix::json::{self, Json};
 
 /// Rewrites the events of `tag` (a text component in NBT form) and of its `extra`, `with` and `separator`
 /// components, and of the `show_text` and `show_entity` components of its hover events.
 ///
-/// A tag the rewrite leaves too deep for the writer (it would go out as "no tag") is kept as it was.
-pub(super) fn component_down(tag: &mut Tag) {
+/// A tag the rewrite leaves too deep for the writer (it would go out as "no tag") falls
+/// back per event: only its click events (which gain no depth) are converted, its hovers
+/// stay as they were; a tag still unwritable then is kept as it was.
+pub(crate) fn component_down(tag: &mut Tag) {
+    let writable = |tag: &Tag| {
+        horizon_core::nbt::write_network_into(
+            tag,
+            horizon_core::nbt::Limits::default(),
+            &mut Vec::new(),
+        )
+        .is_ok()
+    };
     let original = tag.clone();
     events_down(tag);
-    if horizon_core::nbt::write_network_into(
-        tag,
-        horizon_core::nbt::Limits::default(),
-        &mut Vec::new(),
-    )
-    .is_err()
-    {
+    if writable(tag) {
+        return;
+    }
+    *tag = original.clone();
+    clicks_down(tag);
+    if !writable(tag) {
         *tag = original;
+    }
+}
+
+/// Click events only, in place (the depth-neutral half of `events_down`).
+fn clicks_down(tag: &mut Tag) {
+    match tag {
+        Tag::List(items) => items.iter_mut().for_each(clicks_down),
+        Tag::Compound(c) => {
+            if let Some(click) = c.remove(&JavaString::from("click_event"))
+                && let Some(click) = click_down(&click)
+            {
+                c.insert(JavaString::from("clickEvent"), click);
+            }
+            for key in ["extra", "with", "separator", ""] {
+                if let Some(child) = c.get_mut(&JavaString::from(key)) {
+                    clicks_down(child);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -117,6 +148,109 @@ fn hover_down(mut hover: Tag) -> Option<Tag> {
     ]))
 }
 
+/// Until 1.21.4 a block entity's text components are JSON strings in its NBT (`SignText` and `CustomName` read
+/// `ComponentSerialization.FLAT_CODEC`); 1.21.5 made them NBT components, a bare string for plain text. A sign's
+/// four `messages` and `filtered_messages` per side, and `CustomName`, become JSON text (the lines of a sign
+/// that mixes plain and styled text arrive wrapped as `{"": line}`, which goes first).
+///
+/// Their click and hover events take 1.21.4's spelling first (`component_down`).
+pub(crate) fn block_entity_text_down(tag: &mut Tag) {
+    let Tag::Compound(root) = tag else {
+        return;
+    };
+    for side in ["front_text", "back_text"] {
+        let Some(Tag::Compound(text)) = root.get_mut(&JavaString::from(side)) else {
+            continue;
+        };
+        for list in ["messages", "filtered_messages"] {
+            if let Some(Tag::List(lines)) = text.get_mut(&JavaString::from(list)) {
+                lines.iter_mut().for_each(|line| *line = json_text(line));
+            }
+        }
+    }
+    if let Some(name) = root.get_mut(&JavaString::from("CustomName")) {
+        *name = json_text(name);
+    }
+}
+
+/// A text component in NBT form as a string of its JSON.
+fn json_text(tag: &Tag) -> Tag {
+    let mut tag = tag.clone();
+    component_down(&mut tag);
+    Tag::String(JavaString(json::to_stable_string(&text_json(&tag))))
+}
+
+fn text_json(tag: &Tag) -> Json {
+    match tag {
+        Tag::String(s) => Json::Str(s.0.clone()),
+        Tag::List(items) => Json::Arr(items.iter().map(text_json).collect()),
+        Tag::Compound(c) => {
+            // A list of mixed elements wraps each of them: `{"": element}`.
+            if let (1, Some(wrapped)) = (c.len(), c.get(&JavaString::from(""))) {
+                return text_json(wrapped);
+            }
+            Json::Obj(
+                c.iter()
+                    .map(|(key, value)| {
+                        let flag = [
+                            "bold",
+                            "italic",
+                            "underlined",
+                            "strikethrough",
+                            "obfuscated",
+                        ]
+                        .contains(&key.to_string_lossy().as_str());
+                        let value = match value {
+                            Tag::Byte(b) if flag => Json::Bool(*b != 0),
+                            value => text_json(value),
+                        };
+                        (key.0.clone(), value)
+                    })
+                    .collect(),
+            )
+        }
+        other => json::from_nbt(other),
+    }
+}
+
+/// The JSON string `s` as a component tag, through the legacy component reader; `None`
+/// when it does not parse as one (the string then stays as it is).
+fn component_from_json(s: &str) -> Option<Tag> {
+    let mut w = Writer::new();
+    w.string(s);
+    crate::adapter::translate::v1_20_2::text::read_component(&mut Reader::new(&w.data)).ok()
+}
+
+/// A pre-1.21.5 block entity tag's sign lines and `CustomName`, from JSON strings to
+/// components (the mirror of `block_entity_text_down`).
+pub(crate) fn sign_text_up(tag: &mut Tag) {
+    let Tag::Compound(root) = tag else {
+        return;
+    };
+    for side in ["front_text", "back_text"] {
+        let Some(Tag::Compound(text)) = root.get_mut(&JavaString::from(side)) else {
+            continue;
+        };
+        for list in ["messages", "filtered_messages"] {
+            if let Some(Tag::List(lines)) = text.get_mut(&JavaString::from(list)) {
+                for line in lines.iter_mut() {
+                    if let Tag::String(s) = &*line
+                        && let Some(tag) = component_from_json(&s.to_string_lossy())
+                    {
+                        *line = tag;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(name) = root.get_mut(&JavaString::from("CustomName"))
+        && let Tag::String(s) = &*name
+        && let Some(tag) = component_from_json(&s.to_string_lossy())
+    {
+        *name = tag;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +291,55 @@ mod tests {
             kept |= tag == original;
         }
         assert!(kept);
+    }
+
+    /// Past the writer's depth limit a hover that no longer fits stays unconverted, but
+    /// the depth-neutral click conversion still lands.
+    #[test]
+    fn a_too_deep_hover_keeps_its_click_converted() {
+        use horizon_core::nbt::{Limits, write_network_into};
+        let writable =
+            |tag: &Tag| write_network_into(tag, Limits::default(), &mut Vec::new()).is_ok();
+        let leaf = Tag::compound([
+            ("text", string("x")),
+            ("click_event", click("run_command", "command", string("/a"))),
+            (
+                "hover_event",
+                Tag::compound([
+                    ("action", string("show_item")),
+                    ("id", string("minecraft:stone")),
+                ]),
+            ),
+        ]);
+        let mut found = false;
+        for levels in 0..Limits::default().max_depth + 2 {
+            let mut tag = leaf.clone();
+            for _ in 0..levels {
+                tag = Tag::compound([("extra", tag)]);
+            }
+            if !writable(&tag) {
+                break;
+            }
+            component_down(&mut tag);
+            assert!(writable(&tag), "{levels} levels");
+            fn has_key(tag: &Tag, key: &str) -> bool {
+                match tag {
+                    Tag::List(items) => items.iter().any(|item| has_key(item, key)),
+                    Tag::Compound(c) => {
+                        c.keys().any(|k| k.to_string_lossy() == key)
+                            || c.values().any(|v| has_key(v, key))
+                    }
+                    _ => false,
+                }
+            }
+            if has_key(&tag, "clickEvent") && has_key(&tag, "hover_event") {
+                found = true;
+            }
+        }
+        assert!(
+            found,
+            "some level keeps the click converted with its hover original"
+        );
     }
 
     #[test]

@@ -228,7 +228,7 @@ shape. It selects a list of boxes by one template state property:
 ```
 
 Each box is `[min_x, min_y, min_z, max_x, max_y, max_z]` in block units.
-Each value of the template property needs an entry. Up to 16 boxes form a union;
+Each value of the template property needs an entry. Multiple boxes form a union;
 an empty list is an empty shape. Invalid bounds or values reject the content root.
 Without `shapes`, both shapes remain the template's. Other properties such as
 occlusion, light, and support still come from the template.
@@ -504,8 +504,13 @@ whose shapes, sounds, set type and wood type match best, with the mod's own hard
 resistance, light, tool need, friction, map colour and sounds as overrides. `--resources
 <prepared>` limits templates to blocks Horizon's tables have. `carry-report.json` lists, per
 block, what the template does not reproduce (other shapes, sounds no vanilla block has, a class
-of its own), and the blocks left out: those whose vanilla class has no vanilla block with the
-same states (Macaw's garage doors, multi-part gates). An item of a vanilla tool or armour class
+of its own), and the blocks left out. When no vanilla block of the class has the block's states,
+the one sharing the most of its properties is the template and the block declares the rest
+(`state_properties`, with its defaults in `default_state`): an ore with a `lit` flag, a pillar with a
+growth stage. Only a block with a property name or value the content format cannot spell (upper
+case, say) is left out for its states. An ore's template drops the experience the oracle exports for it
+(`xp_range`, a `DropExperienceBlock`'s `xpRange`): iron ore for none, diamond ore for 3–7; with facts exported before
+that, a template dropping none. An item of a vanilla tool or armour class
 (`SwordItem`, `PickaxeItem`, `ArmorItem`, ...) gets the iron item of that class and slot as its
 template, and the oracle's durability, attribute modifiers, tool rules, enchantability and repair
 items as a component patch over it, minus what the template already has (`--resources` gives the

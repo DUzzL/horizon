@@ -97,7 +97,7 @@ pub(super) enum Outcome {
 }
 
 /// One edit screen's widgets and rules.
-pub(super) trait Editor {
+pub(super) trait Editor: Send {
     /// The text boxes, in tab order.
     fn edits(&mut self) -> &mut [EditBox];
     /// The widgets for the block entity as it is now, in a `w`×`h` screen.
@@ -378,7 +378,8 @@ impl Game<'_> {
                 Item::Edit { index, x, y, w: ew } => {
                     if let Some(edit) = screen.editor.edits().get_mut(*index) {
                         (edit.x, edit.y, edit.width, edit.height) = (*x, *y, *ew, 20.0);
-                        edit.draw(batch, atlas, None);
+                        let hovered = edit.hovered_at(cursor);
+                        edit.draw_hovered(batch, atlas, None, hovered);
                     }
                 }
                 Item::Button { .. } => {}

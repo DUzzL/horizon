@@ -21,6 +21,7 @@ use horizon_release_sign::{
     dist::{self, Releases},
     dist_store::{self, Anchor},
 };
+use mod_surface::Surface;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
@@ -46,8 +47,163 @@ const SMALL: u64 = 16 << 20;
 const MAX_SUMS: u64 = 1 << 20;
 /// The most the API source may unpack to.
 const API_LIMIT: u64 = 512 << 20;
+/// The most a compiled SDK slice (`runtime`, `api`, `engine`) may unpack to.
+const SLICE_LIMIT: u64 = 8 << 30;
 /// The most the build data may unpack to: its four files at the tool's bound for one.
 const BUILD_DATA_LIMIT: u64 = 4 * crate::bounded::MAX_CATALOG;
+
+/// Unpacked, verified prebuilt SDK slices for compiling and running a native mod.
+#[derive(Debug, Clone)]
+pub(crate) struct PrebuiltSdk {
+    /// The Rust toolchain version required by the SDK (from `sdk.json`, if fetched from an index).
+    pub(crate) rustc_version: Option<String>,
+    pub(crate) runtime: PathBuf,
+    pub(crate) api: PathBuf,
+    pub(crate) engine: Option<PathBuf>,
+}
+
+/// Shared user-level cache directory for unpacked prebuilt SDK slices across projects.
+pub(crate) fn prebuilt_cache_dir() -> PathBuf {
+    crate::jar::default_jar_store().with_file_name("cargo-horizon-mod/prebuilt")
+}
+
+/// Fetch (or reuse from the user cache) the verified prebuilt SDK slices required by `route`
+/// (`"api"` or `"engine"`) for `build` on `target` and `side`.
+///
+/// If `HORIZON_PREBUILT_SDK` (or `HORIZON_LAUNCHER_DEVELOPER_SDK`) is set, uses that local
+/// prebuilt directory directly without network access.
+pub(crate) fn ensure_slices(
+    build: &str,
+    route: &str,
+    target: &str,
+    side: sdk::Side,
+) -> Result<PrebuiltSdk, String> {
+    for var in ["HORIZON_PREBUILT_SDK", "HORIZON_LAUNCHER_DEVELOPER_SDK"] {
+        if let Some(local) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(local);
+            return local_prebuilt(&root, route);
+        }
+    }
+    let base = Base::from_env();
+    let trust = Trust::read(&base, false)?;
+    ensure_slices_from(
+        &base,
+        &trust,
+        &prebuilt_cache_dir(),
+        build,
+        route,
+        target,
+        side,
+    )
+}
+
+fn local_prebuilt(root: &Path, route: &str) -> Result<PrebuiltSdk, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "local prebuilt SDK folder does not exist: {}",
+            root.display()
+        ));
+    }
+    let (runtime, api, engine) = if root.join("runtime").is_dir() && root.join("api").is_dir() {
+        let eng = root.join("engine");
+        (
+            root.join("runtime"),
+            root.join("api"),
+            (route == "engine" || eng.is_dir()).then_some(eng),
+        )
+    } else {
+        (
+            root.to_path_buf(),
+            root.to_path_buf(),
+            (route == "engine").then(|| root.to_path_buf()),
+        )
+    };
+    Ok(PrebuiltSdk {
+        rustc_version: None,
+        runtime,
+        api,
+        engine,
+    })
+}
+
+pub(crate) fn ensure_slices_from(
+    base: &Base,
+    trust: &Trust,
+    cache_root: &Path,
+    build: &str,
+    route: &str,
+    target: &str,
+    side: sdk::Side,
+) -> Result<PrebuiltSdk, String> {
+    let meta_dir = cache_root.join("meta").join(build);
+    let index = match kept(trust, build, &meta_dir, false) {
+        Some((index, _surface)) => index,
+        None => {
+            fresh(base, trust, build, &meta_dir, false)
+                .map_err(String::from)?
+                .0
+        }
+    };
+    let index_bytes = fs::read(meta_dir.join(sdk::INDEX))
+        .map_err(|e| format!("{}: {e}", meta_dir.join(sdk::INDEX).display()))?;
+    let suffix = if side == sdk::Side::Server {
+        "-server"
+    } else {
+        ""
+    };
+    let unit = cache_root.join(format!("{build}-{target}{suffix}"));
+    fs::create_dir_all(&unit).map_err(|e| format!("{}: {e}", unit.display()))?;
+    let assets = index
+        .route_assets(route, target, side)
+        .map_err(|e| format!("sdk-{build}: {e}"))?;
+    let listed = trust
+        .list
+        .as_ref()
+        .and_then(|list| list.tag(&format!("sdk-{build}")));
+    let hosts = base.hosts(trust);
+    for asset_name in &assets {
+        let (kind, _, _, _) = sdk::Asset::parts_of(asset_name)
+            .ok_or_else(|| format!("sdk-{build}: unexpected slice name {asset_name}"))?;
+        agrees(listed, &index, asset_name)?;
+        let expected_sha = &index
+            .asset(asset_name)
+            .map_err(|e| format!("sdk-{build}: {e}"))?
+            .sha256;
+        let slice_name = kind.name();
+        let slice_dir = unit.join(slice_name);
+        let stamp_path = unit.join(format!("{slice_name}.stamp"));
+        let already_ok = slice_dir.is_dir()
+            && fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s.trim() == expected_sha);
+        if already_ok {
+            continue;
+        }
+        // New download: verify index is still authorized for fresh downloads.
+        still_trusted(trust, false, build, &meta_dir, &index_bytes)?;
+        if slice_dir.exists() {
+            fs::remove_dir_all(&slice_dir).map_err(|e| format!("{}: {e}", slice_dir.display()))?;
+        }
+        let _ = fs::remove_file(&stamp_path);
+        println!("Fetching SDK slice {asset_name}...");
+        unpack(&hosts, &index, asset_name, &unit, slice_name, SLICE_LIMIT).map_err(String::from)?;
+        fs::write(&stamp_path, expected_sha)
+            .map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+    }
+    Ok(PrebuiltSdk {
+        rustc_version: Some(index.toolchain.rust),
+        runtime: unit.join("runtime"),
+        api: unit.join("api"),
+        engine: (route == "engine").then(|| unit.join("engine")),
+    })
+}
+
+/// Read the required Rust version from an already-fetched `.horizon/sdk/sdk.json`, if present.
+pub(crate) fn cached_rustc_version(project: &Path) -> Option<String> {
+    let bytes = fs::read(project.join(DIR).join(sdk::INDEX)).ok()?;
+    let build = pin(project).ok()?;
+    Index::read(&bytes, &build).ok().map(|i| i.toolchain.rust)
+}
 
 /// A fetched, verified SDK.
 #[derive(Debug)]
@@ -57,8 +213,14 @@ pub(crate) struct PinnedSdk {
     /// The form people read: `nightly-2026-11-13 (afe471c)`, or the short sha.
     pub(crate) name: String,
     pub(crate) dir: PathBuf,
-    /// The build's surface export, `surface.json` in `dir`.
+    /// The build's surface export, `surface.json` in `dir`: named for diagnostics; the surface
+    /// itself is read from `surface_bytes`, never reopened after verification.
     pub(crate) surface: PathBuf,
+    /// The verified `surface.json` bytes retained from the fetch (or the kept entry's check),
+    /// bounded by the size the signed index lists for it.
+    pub(crate) surface_bytes: Vec<u8>,
+    /// The surface parsed from `surface_bytes` on first use, and its parse error if it has one.
+    pub(crate) surface_parsed: std::sync::OnceLock<Result<Surface, String>>,
 }
 
 /// The SDK the project at `project` pins, in its `.horizon/sdk/`, fetched first when the folder is
@@ -71,6 +233,64 @@ fn ensure_sdk_from(base: &Base, project: &Path) -> Result<PinnedSdk, String> {
     let build = pin(project)?;
     let dir = project.join(DIR);
     fetch(base, &Trust::read(base, false)?, &build, &dir, true)
+}
+
+/// The SDK the project at `project` pins, already prepared in its `.horizon/sdk/`: verified
+/// against stored trust records without network requests or filesystem writes.
+pub(crate) fn prepared_sdk(project: &Path) -> Result<PinnedSdk, String> {
+    let base = Base::from_env();
+    let trust = Trust::read_stored(&base)?;
+    prepared_sdk_with(&trust, project)
+}
+
+pub(crate) fn prepared_sdk_with(trust: &Trust, project: &Path) -> Result<PinnedSdk, String> {
+    let build = pin(project)?;
+    let dir = project.join(DIR);
+    let prepare = "Run `cargo horizon-mod check` or `cargo horizon-mod build` to prepare it.";
+    for ancestor in [project.join(".horizon"), dir.clone()] {
+        match fs::symlink_metadata(&ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symbolic link, not a prepared SDK folder for build {build}. {prepare}",
+                    ancestor.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{} is not a prepared SDK folder for build {build}. {prepare}",
+                    ancestor.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "no prepared SDK for build {build} in {}. {prepare}",
+                    dir.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("{}: {e}. {prepare}", ancestor.display()));
+            }
+        }
+    }
+    for name in [STAMP, sdk::INDEX, SURFACE] {
+        let path = dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "{} is a symbolic link, not a prepared SDK file for build {build}. {prepare}",
+                path.display()
+            ));
+        }
+    }
+    let (index, surface) = verify_kept(trust, &build, &dir, true).map_err(|why| {
+        format!(
+            "prepared SDK for build {build} in {} is not ready ({why}). {prepare}",
+            dir.display()
+        )
+    })?;
+    Ok(pinned(&index, &dir, surface))
 }
 
 /// The game checkout the project at `project` builds against, when its `horizon-mod-api`
@@ -335,6 +555,18 @@ impl Trust {
             let fetch = |url: &str, cap: usize| get(url, cap as u64);
             snapshot = dist_store::refresh(&records, &anchor, bases, fetch)?.snapshot;
         }
+        if let Some(dist::Record::Damaged(_)) = snapshot.releases {
+            return Err(snapshot.releases().expect_err("a damaged record"));
+        }
+        Ok(Self::from_snapshot(&snapshot))
+    }
+
+    /// From the records already stored for Horizon's hosts, without creating directories,
+    /// writing anything, or contacting the network.
+    pub(crate) fn read_stored(base: &Base) -> Result<Self, String> {
+        let records = records_of(base);
+        let anchor = Anchor::built_in();
+        let snapshot = dist_store::snapshot(&records, &anchor)?;
         if let Some(dist::Record::Damaged(_)) = snapshot.releases {
             return Err(snapshot.releases().expect_err("a damaged record"));
         }
@@ -632,22 +864,56 @@ fn first<T>(
     Err(why)
 }
 
-/// `dir`'s index when its stamp names `build` and the entry still checks under `trust`: its
-/// `sdk.json` still trusted, its surface the one that index lists, and the releases list's pins
-/// for the surface (and, with `api`, the API source) that index's own. The API source in `dir` is
-/// the one that index lists: a fetch swaps the whole entry in.
-fn kept(trust: &Trust, build: &str, dir: &Path, api: bool) -> Option<Index> {
-    let read = |name: &str| fs::read(dir.join(name)).ok();
-    if read(STAMP)? != build.as_bytes() {
-        return None;
+/// `dir`'s index and verified surface bytes when its stamp names `build` and the entry still
+/// checks under `trust`: its `sdk.json` still trusted, its surface the one that index lists
+/// (read no larger than the size that index lists), and the releases list's pins for the surface
+/// (and, with `api`, the API source) that index's own. The API source in `dir` is the one that
+/// index lists: a fetch swaps the whole entry in.
+fn verify_kept(
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<(Index, Vec<u8>), String> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let stamp = read(STAMP)?;
+    if stamp != build.as_bytes() {
+        return Err(format!(
+            "{} is for build {}, not {build}",
+            dir.display(),
+            String::from_utf8_lossy(&stamp)
+        ));
     }
     let bytes = read(sdk::INDEX)?;
-    still_trusted(trust, true, build, dir, &bytes).ok()?;
-    let index = Index::read(&bytes, build).ok()?;
+    still_trusted(trust, true, build, dir, &bytes)?;
+    let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
     let listed = (trust.list.as_ref()).and_then(|list| list.tag(&format!("sdk-{build}")));
-    agrees(listed, &index, SURFACE).ok()?;
-    index.verify(SURFACE, read(SURFACE)?.as_slice()).ok()?;
-    (!api || agrees(listed, &index, API_SOURCE).is_ok()).then_some(index)
+    agrees(listed, &index, SURFACE)?;
+    let surface_path = dir.join(SURFACE);
+    let surface_file =
+        fs::File::open(&surface_path).map_err(|e| format!("{}: {e}", surface_path.display()))?;
+    let surface = capped(
+        surface_file,
+        &surface_path.display().to_string(),
+        index
+            .asset(SURFACE)
+            .map_err(|e| format!("sdk-{build}: {e}"))?
+            .size,
+    )?;
+    index
+        .verify(SURFACE, surface.as_slice())
+        .map_err(|e| format!("sdk-{build}: {e}"))?;
+    if api {
+        agrees(listed, &index, API_SOURCE)?;
+    }
+    Ok((index, surface))
+}
+
+fn kept(trust: &Trust, build: &str, dir: &Path, api: bool) -> Option<(Index, Vec<u8>)> {
+    verify_kept(trust, build, dir, api).ok()
 }
 
 /// `build`'s verified SDK in `dir`: reused while the entry there still checks under `trust`
@@ -660,35 +926,43 @@ pub(crate) fn fetch(
     dir: &Path,
     api: bool,
 ) -> Result<PinnedSdk, String> {
-    if let Some(index) = kept(trust, build, dir, api) {
-        return Ok(pinned(&index, dir));
+    if let Some((index, surface)) = kept(trust, build, dir, api) {
+        return Ok(pinned(&index, dir, surface));
     }
-    Ok(pinned(&fresh(base, trust, build, dir, api)?, dir))
+    let (index, surface) = fresh(base, trust, build, dir, api)?;
+    Ok(pinned(&index, dir, surface))
 }
 
 /// `build`'s SDK fetched whole into a staging folder of this call's own, checked there, and only
-/// then swapped in for the entry `dir`: the index it verified. Every SDK fetch takes this one path,
-/// and nothing else writes or deletes a cache entry.
-fn fresh(base: &Base, trust: &Trust, build: &str, dir: &Path, api: bool) -> Result<Index, Unread> {
+/// then swapped in for the entry `dir`: the index it verified and its verified surface bytes.
+/// Every SDK fetch takes this one path, and nothing else writes or deletes a cache entry.
+fn fresh(
+    base: &Base,
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<(Index, Vec<u8>), Unread> {
     let staging = claim_staging(dir, build)?;
-    let fetched = fetch_into(base, trust, build, &staging, api).and_then(|index| {
+    let fetched = fetch_into(base, trust, build, &staging, api).and_then(|verified| {
         publish(&staging, dir)?;
-        Ok(index)
+        Ok(verified)
     });
     let _ = fs::remove_dir_all(&staging);
     fetched
 }
 
-/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index. `missing` when
-/// every host answered it has no such release: no `sdk.json` where the releases list pins one, else
-/// no `SHA256SUMS` to fetch it by name.
+/// `build`'s SDK verified into the empty folder `dir`, stamped last: its index and the verified
+/// surface bytes (read no larger than the size that index lists). `missing` when every host
+/// answered it has no such release: no `sdk.json` where the releases list pins one, else no
+/// `SHA256SUMS` to fetch it by name.
 fn fetch_into(
     base: &Base,
     trust: &Trust,
     build: &str,
     dir: &Path,
     api: bool,
-) -> Result<Index, Unread> {
+) -> Result<(Index, Vec<u8>), Unread> {
     let tag = format!("sdk-{build}");
     let hosts = base.hosts(trust);
     let listed = trust.list.as_ref().and_then(|list| list.tag(&tag));
@@ -735,7 +1009,7 @@ fn fetch_into(
     }
     write(sdk::INDEX, &bytes)?;
     write(STAMP, build.as_bytes())?;
-    Ok(index)
+    Ok((index, surface))
 }
 
 /// An unlisted SDK's `sdk.json` from `host`, with the `SHA256SUMS` and signature that vouch for it.
@@ -872,7 +1146,7 @@ fn unpack(
     })
 }
 
-fn pinned(index: &Index, dir: &Path) -> PinnedSdk {
+fn pinned(index: &Index, dir: &Path, surface_bytes: Vec<u8>) -> PinnedSdk {
     let build = index.build.commit.clone();
     let short = &build[..7];
     PinnedSdk {
@@ -883,6 +1157,8 @@ fn pinned(index: &Index, dir: &Path) -> PinnedSdk {
         build,
         dir: dir.to_owned(),
         surface: dir.join(SURFACE),
+        surface_bytes,
+        surface_parsed: std::sync::OnceLock::new(),
     }
 }
 
@@ -1011,8 +1287,8 @@ fn build_data_from(
     // checks under today's roles or releases list ([`kept`]). Otherwise the SDK is fetched again,
     // as any miss is, and the index that fetch verified is the one used.
     let index = match kept(trust, build, &dir, false) {
-        Some(index) => index,
-        None => fresh(base, trust, build, &dir, false).map_err(refused)?,
+        Some((index, _surface)) => index,
+        None => fresh(base, trust, build, &dir, false).map_err(refused)?.0,
     };
     agrees(
         trust
@@ -1166,4 +1442,4 @@ fn set_aside(dir: &Path, aside: &Path) -> Result<Option<String>, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

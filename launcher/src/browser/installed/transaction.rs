@@ -6,11 +6,40 @@ use super::{in_folders, Installed, MANIFEST};
 use crate::i18n::trf;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub(super) const PENDING: &str = "mod-browser/pending";
 const LIST: &str = "horizon-mods.txt";
+/// Upper bound on a transaction journal (`moves.json`): real journals hold 1..=2 entries.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Writes `bytes` to a private temporary file in `dir`, syncs it to disk,
+/// atomically replaces `target`, and syncs `dir` where supported.
+pub(in crate::browser) fn write_atomic(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    target: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let mut part = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(suffix)
+        .tempfile_in(dir)?;
+    part.write_all(bytes)?;
+    part.as_file().sync_all()?;
+    part.persist(target).map_err(|e| e.error)?;
+    // Target is now committed: failure to sync the directory must not report rollback.
+    let _ = crate::data_location::sync_dir(dir);
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Change {
@@ -69,6 +98,10 @@ pub(in crate::browser) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(result) = move_new_linux(from, to) {
         return result;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(result) = move_new_macos(from, to) {
+        return result;
+    }
     #[cfg(windows)]
     return move_new_windows(from, to);
     #[cfg(not(windows))]
@@ -99,6 +132,26 @@ fn move_new_linux(from: &Path, to: &Path) -> Option<io::Result<()>> {
     (e.raw_os_error() != Some(libc::ENOSYS)).then_some(Err(e))
 }
 
+#[cfg(target_os = "macos")]
+fn move_new_macos(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (Ok(from), Ok(to)) = (c(from), c(to)) else {
+        return Some(Err(ErrorKind::InvalidInput.into()));
+    };
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    // Filesystems without RENAME_EXCL (e.g. FAT, SMB): the caller claims the name.
+    (!matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS)
+    ))
+    .then_some(Err(e))
+}
+
 #[cfg(windows)]
 fn move_new_windows(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -124,19 +177,36 @@ fn move_new_windows(from: &Path, to: &Path) -> io::Result<()> {
 /// folder), so a late arrival there is never overwritten. The fallback
 /// where no atomic no-replace rename is used.
 #[allow(dead_code)]
-fn claim_move(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn claim_move(from: &Path, to: &Path) -> io::Result<()> {
     let meta = from.symlink_metadata()?;
     if meta.is_dir() {
         fs::create_dir(to)?;
-        fs::set_permissions(to, meta.permissions())?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            claim_move(&entry.path(), &to.join(entry.file_name()))?;
+        let mut moved = Vec::new();
+        let result = (|| -> io::Result<()> {
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                claim_move(&entry.path(), &to.join(&name))?;
+                moved.push(name);
+            }
+            fs::remove_dir(from)
+        })();
+        if let Err(e) = result {
+            for name in moved.into_iter().rev() {
+                let _ = claim_move(&to.join(&name), &from.join(&name));
+            }
+            let _ = fs::remove_dir(to);
+            return Err(e);
         }
-        fs::remove_dir(from)
+        let _ = fs::set_permissions(to, meta.permissions());
+        Ok(())
     } else if meta.is_file() {
         fs::hard_link(from, to)?;
-        fs::remove_file(from)
+        if let Err(e) = fs::remove_file(from) {
+            let _ = fs::remove_file(to);
+            return Err(e);
+        }
+        Ok(())
     } else {
         Err(ErrorKind::InvalidData.into())
     }
@@ -232,12 +302,28 @@ fn recover(home: &Path) -> io::Result<()> {
         return Err(ErrorKind::InvalidData.into());
     }
     let journal = dir.join("moves.json");
-    if !journal.symlink_metadata()?.is_file() {
+    let journal_meta = journal.symlink_metadata()?;
+    if !journal_meta.is_file() || journal_meta.len() > MAX_JOURNAL_BYTES {
         return Err(ErrorKind::InvalidData.into());
     }
-    let changes: Vec<Change> = serde_json::from_slice(&fs::read(journal)?)?;
+    let mut journal_bytes = Vec::with_capacity(journal_meta.len() as usize);
+    fs::File::open(&journal)?
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut journal_bytes)?;
+    if journal_bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let changes: Vec<Change> = serde_json::from_slice(&journal_bytes)?;
     if !(1..=2).contains(&changes.len()) {
         return Err(ErrorKind::InvalidData.into());
+    }
+    for change in &changes {
+        if let Some(file) = &change.old {
+            checked(home, file)?;
+        }
+        if let Some(file) = &change.new {
+            checked(home, file)?;
+        }
     }
     if exists(&dir.join(MANIFEST))? {
         for (i, change) in changes.iter().enumerate().rev() {
@@ -386,11 +472,12 @@ impl Installed {
             prepare(old, new, directory)?;
             if let Some(text) = settings {
                 let path = temp.path().join("settings");
-                fs::write(&path, text)?;
+                write_synced(&path, text.as_bytes())?;
                 prepare(Some(LIST), Some((LIST, &path)), false)?;
             }
-            fs::write(dir.join("moves.json"), serde_json::to_vec(&changes)?)?;
-            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(self)?)?;
+            write_synced(&dir.join("moves.json"), &serde_json::to_vec(&changes)?)?;
+            write_synced(&dir.join(MANIFEST), &serde_json::to_vec_pretty(self)?)?;
+            let _ = crate::data_location::sync_dir(&dir);
             // A leftover slot (committed cleanup or a rolled-back journal
             // detach that failed) is retried here, before the slot is reused.
             if exists(&pending)? {
@@ -398,6 +485,7 @@ impl Installed {
             }
             vacant(&pending)?;
             fs::rename(&dir, &pending)?;
+            let _ = crate::data_location::sync_dir(&home.join("mod-browser"));
             for (i, change) in changes.iter().enumerate() {
                 if let Some(file) = &change.old {
                     // Re-checked here, not just at prepare: the file, or its
@@ -424,19 +512,26 @@ impl Installed {
                         return Err(ErrorKind::PermissionDenied.into());
                     }
                     move_new(&pending.join(format!("new-{i}")), &path)?;
+                    if let Some(parent) = path.parent() {
+                        let _ = crate::data_location::sync_dir(parent);
+                    }
                 }
             }
+            let _ = crate::data_location::sync_dir(&pending);
             #[cfg(test)]
             match FAULT.take() {
                 Some("save") => return Err(ErrorKind::PermissionDenied.into()),
                 Some("crash") => panic!("interrupted before manifest publication"),
                 Some("cleanup") => {
                     fs::rename(pending.join(MANIFEST), home.join(MANIFEST))?;
+                    let _ = crate::data_location::sync_dir(home);
                     panic!("interrupted after manifest publication");
                 }
                 _ => {}
             }
-            fs::rename(pending.join(MANIFEST), home.join(MANIFEST))
+            fs::rename(pending.join(MANIFEST), home.join(MANIFEST))?;
+            let _ = crate::data_location::sync_dir(home);
+            Ok(())
         };
         let result = apply().map_err(|e| error(home, e));
         if let Err(e) = finish(home) {

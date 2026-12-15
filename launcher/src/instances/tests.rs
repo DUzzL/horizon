@@ -320,6 +320,47 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A failure after the folder was made (here: the store cannot be saved into
+/// a read-only data folder) removes it again, instead of leaving an instance
+/// the listing picks up as real.
+#[cfg(unix)]
+#[test]
+fn a_failed_create_removes_the_folder_it_made() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores the read-only mode below, so the save would succeed and
+    // this case would test nothing (pattern as in data_location tests).
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == 0 {
+        eprintln!(
+            "SKIP a_failed_create_removes_the_folder_it_made: root bypasses chmod;              run as an unprivileged user"
+        );
+        return;
+    }
+    let root = scratch("create-cleanup");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    fs::create_dir_all(&data).unwrap();
+    let writable = data.clone();
+    let result = create_checked_in(&home, &data, "Copy", None, None, |_| {
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o555))
+            .expect("data folder made read-only");
+        Ok(())
+    });
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "the store save fails: {result:?}");
+    assert!(
+        !home.join("instances/copy").exists(),
+        "the folder made for the failed instance is gone"
+    );
+    assert!(
+        !list_in(&home, &data).iter().any(|i| i.id == "copy"),
+        "and no instance is listed for it"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn an_instance_keeps_its_own_version_until_it_follows_updates_again() {
     let root = scratch("version");
@@ -847,6 +888,99 @@ fn a_java_instance_plays_one_minecraft_version_in_its_own_folder() {
 
 /// Delete moves an instance's folder to the Trash and forgets it; one deleted outside the
 /// launcher is forgotten when the list is next read (#horizon-bugs: an instance that stayed).
+/// Groups order case-insensitively (names already did): case variants of
+/// one group sit together instead of ASCII capitals splitting them apart.
+#[test]
+fn groups_sort_case_insensitively_with_their_names() {
+    let root = scratch("group-case");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    for (name, group) in [
+        ("one", "Beta"),
+        ("two", "alpha"),
+        ("three", "Alpha"),
+        ("four", "beta"),
+    ] {
+        create_in(&home, &data, name, None, None).unwrap();
+        edit_in(&home, &data, name, |m| m.group = Some(group.into())).unwrap();
+    }
+    let groups: Vec<String> = list_in(&home, &data)
+        .into_iter()
+        .filter_map(|i| i.group)
+        .collect();
+    assert_eq!(groups, ["Alpha", "alpha", "beta", "Beta"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Accented names fold Unicode case for duplicates and lookup, as they do
+/// in the lists' ordering: `CAFÉ` cannot be created beside `Café`, finds
+/// it, and cannot be renamed onto it.
+#[test]
+fn accented_names_match_case_insensitively_for_duplicates_and_lookup() {
+    let root = scratch("accent-name");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    create_in(&home, &data, "Café", None, None).unwrap();
+    assert!(
+        create_in(&home, &data, "CAFÉ", None, None).is_err(),
+        "the accented duplicate is refused"
+    );
+    assert_eq!(
+        find_in(&list_in(&home, &data), "CAFÉ").unwrap().name,
+        "Café"
+    );
+    create_in(&home, &data, "Other", None, None).unwrap();
+    assert!(
+        edit_in(&home, &data, "Other", |m| m.name = Some("CAFÉ".into())).is_err(),
+        "renaming onto the folded name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    let other = store
+        .instances
+        .iter()
+        .find(|(_, meta)| meta.name.as_deref() == Some("Other"))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    // A case-only rename of `Café` onto `café`, held by another instance in
+    // the store, still validates: the check runs on exact inequality.
+    store.instances.entry(other.clone()).or_default().name = Some("café".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_err(),
+        "a case-only rename onto an existing folded name is refused"
+    );
+    // Without the collision the same case-only rename succeeds.
+    store.instances.entry(other.clone()).or_default().name = Some("Else".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_ok(),
+        "a case-only rename without a collision works"
+    );
+    // An ASCII case-only rename has the same hazard: the old predicate
+    // (`eq_ignore_ascii_case`) treated `Cafe` -> `cafe` as no rename at all
+    // and skipped validation, letting it collide with another `cafe`.
+    create_in(&home, &data, "Cafe", None, None).unwrap();
+    let mut store = Store::load(&data).unwrap();
+    store.instances.entry(other).or_default().name = Some("cafe".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_err(),
+        "an ASCII case-only rename onto an existing name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    store
+        .instances
+        .iter_mut()
+        .filter(|(_, meta)| meta.name.as_deref() == Some("cafe"))
+        .for_each(|(_, meta)| meta.name = Some("Else".into()));
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_ok(),
+        "an ASCII case-only rename without a collision works"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn deleted_instances_go_to_the_trash_and_are_forgotten() {
     let root = scratch("delete");
@@ -1128,4 +1262,132 @@ fn a_file_over_the_cap_is_not_read() {
     sparse(&file, MAX_TEXT_FILE + 1);
     assert!(read_text_capped(&file, MAX_TEXT_FILE).is_err());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_server_folder_at_or_inside_an_instance_is_refused_by_name() {
+    let root = scratch("server-folder");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    fs::create_dir_all(&alpha).unwrap();
+    let refuse = |path: &Path| refuse_server_path_in(path, &game, &data).unwrap_err();
+    // The default instance is the game home itself, and a folder inside it.
+    assert!(refuse(&game).contains("Horizon"));
+    assert!(refuse(&game.join("saves/World/server")).contains("Horizon"));
+    // An own instance, the folder itself and one not made yet inside it.
+    assert!(refuse(&alpha).contains("alpha"));
+    assert!(refuse(&alpha.join("mine")).contains("alpha"));
+    // Pack profiles play from `<work>/home`.
+    assert!(refuse(&game.join("ports/small-pack/home")).contains("Small Pack"));
+    assert!(refuse(&game.join("horizon-packs/cozy/home")).contains("Cozy"));
+    // An instance folder that does not exist yet is still an instance folder.
+    assert!(refuse(&game.join("instances/future/mine")).contains("future"));
+    // Siblings are not inside: a folder beside the game home, and the launcher's own
+    // servers folder beside it, are ordinary server folders.
+    for folder in [root.join("horizon-server"), data.join("servers/mine")] {
+        assert!(
+            refuse_server_path_in(&folder, &game, &data).is_ok(),
+            "{folder:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_folder_through_a_link_to_an_instance_is_refused() {
+    let root = scratch("server-folder-link");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    put(&alpha.join("options.txt"), "fov:90\n");
+    let before = files(&alpha);
+    std::os::unix::fs::symlink(&alpha, root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&game, root.join("game-alias")).unwrap();
+    let refuse = |path: &Path| refuse_server_path_in(path, &game, &data).unwrap_err();
+    assert!(refuse(&root.join("alias")).contains("alpha"));
+    // The leaf does not exist yet: the link in its existing parent gives it away.
+    assert!(refuse(&root.join("alias/mine")).contains("alpha"));
+    assert!(refuse(&root.join("game-alias/mine")).contains("Horizon"));
+    assert_eq!(
+        files(&alpha),
+        before,
+        "nothing was written into the instance"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_segment_before_dotdot_does_not_hide_a_link_to_an_instance() {
+    let root = scratch("server-folder-dotdot-link");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    put(&alpha.join("options.txt"), "fov:90\n");
+    let before = files(&alpha);
+    let safe = root.join("safe");
+    fs::create_dir_all(&safe).unwrap();
+    std::os::unix::fs::symlink(&alpha, safe.join("alias")).unwrap();
+    // `missing` does not exist, so resolving stops at `safe`; folding `..` lexically would
+    // land on the link without following it, and creating `missing` later would reach the
+    // instance through it. The resolved path must follow the link and be refused.
+    let via = safe.join("missing/../alias");
+    let refused = refuse_server_path_in(&via, &game, &data).unwrap_err();
+    assert!(refused.contains("alpha"), "{refused}");
+    assert_eq!(resolved_path(&via), resolved_path(&alpha));
+    assert_eq!(
+        files(&alpha),
+        before,
+        "nothing was written into the instance"
+    );
+    assert!(!safe.join("missing").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_server_program_or_resources_inside_an_instance_is_refused() {
+    let root = scratch("server-paths");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    fs::create_dir_all(&alpha).unwrap();
+    let folder = root.join("servers/mine");
+    let program = alpha.join("versions/nightly/horizon-client");
+    let refused = refuse_server_paths_in(&[&folder, &program], &game, &data).unwrap_err();
+    assert!(refused.contains("alpha"), "{refused}");
+    let resources = game.join("horizon-packs/cozy/home/resources");
+    let refused = refuse_server_paths_in(&[&folder, &resources], &game, &data).unwrap_err();
+    assert!(refused.contains("Cozy"), "{refused}");
+    assert!(refuse_server_paths_in(&[&folder], &game, &data).is_ok());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn component_prefix_matching_is_componentwise_and_folds_case_only_on_windows() {
+    assert!(is_within(Path::new("/a/b/c"), Path::new("/a/b")));
+    assert!(is_within(Path::new("/a/b"), Path::new("/a/b")));
+    assert!(!is_within(Path::new("/a/bc"), Path::new("/a/b")));
+    assert!(!is_within(Path::new("/a"), Path::new("/a/b")));
+    #[cfg(windows)]
+    {
+        assert!(is_within(Path::new(r"C:\A\B\c"), Path::new(r"C:\a\b")));
+        assert_eq!(
+            structural_instance(Path::new("INSTANCES/Future/mine")).as_deref(),
+            Some("Future")
+        );
+        assert_eq!(
+            structural_instance(Path::new("Ports/Pack/HOME")).as_deref(),
+            Some("Pack")
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(!is_within(Path::new("/A/B/c"), Path::new("/a/b")));
+        assert_eq!(
+            structural_instance(Path::new("INSTANCES/Future/mine")),
+            None
+        );
+    }
 }

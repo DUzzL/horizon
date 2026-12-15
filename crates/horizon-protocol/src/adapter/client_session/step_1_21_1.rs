@@ -22,8 +22,10 @@
 //! - recipe_book_add, recipe_book_remove, recipe_book_settings, update_recipes, place_ghost_recipe, and the
 //!   1.21.1 `recipe` packet which 1.21.2 dropped: the recipe book was reworked. 1.21.2 sends recipe displays, not
 //!   the ids 1.21.1 knows. Needs a drop (`Out::Dropped`-style) answer and the recipe data.
-//! - set_cursor_item and set_player_inventory (1.21.2): no 1.21.1 packet, so the id tables drop them. The client's
-//!   cursor and inventory slots are not updated for it until they are sent as container_set_slot.
+//! - cooldown: 1.21.1 reads the cooldown's item as a registry id (`ByteBufCodecs.registry(Registries.ITEM)`), 1.21.2
+//!   an identifier: [`cooldown`] writes the group as the client's item id, and drops one that is no item.
+//! - set_cursor_item and set_player_inventory (1.21.2): no 1.21.1 packet; [`slot_sync`] sends them as 1.21.1's
+//!   container_set_slot, window -1 (the carried stack) and window -2 (a slot of the player's own inventory).
 //! - entity_position_sync (1.21.2's position sync): no 1.21.1 packet; 1.21.1's teleport_entity is its equal, but the
 //!   id tables drop it and client_session's id mapping would have to point it at teleport_entity.
 //! - Entity data: the serializer list of 1.21.1 is 1.21.4's (checked on the wiki's 1.21.4 metadata page: the same
@@ -138,6 +140,7 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
         cb::PLAYER_POSITION => player_position(payload)?,
         cb::PLAYER_INFO_UPDATE => player_info(payload, false)?,
         cb::EXPLODE => explode(payload)?,
+
         _ => return Ok(None),
     }))
 }
@@ -173,7 +176,15 @@ fn set_time(payload: &[u8]) -> Result<Vec<u8>> {
     let time = day_time.saturating_abs();
     let mut w = Writer::new();
     w.i64(game_time);
-    w.i64(if ticking { time } else { -time });
+    // ClientboundSetTimePacket of 1.21.1: a stopped clock at 0 is sent as -1, since -0 would
+    // read as running.
+    w.i64(if ticking {
+        time
+    } else if time == 0 {
+        -1
+    } else {
+        -time
+    });
     Ok(w.data)
 }
 
@@ -336,7 +347,7 @@ pub(super) fn player_info(payload: &[u8], list_order: bool) -> Result<Vec<u8>> {
 fn explode(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     // The knockback is three doubles, as it is in every release from 1.21.2 on.
-    let (center, knockback, particle, sound) = super::read_in_client_ids(|| {
+    let (center, knockback, mut particle, mut sound) = super::read_in_client_ids(|| {
         let center = Vec3d::read(&mut r)?;
         let knockback = if r.bool()? {
             Some([r.f64()?, r.f64()?, r.f64()?])
@@ -350,6 +361,11 @@ fn explode(payload: &[u8]) -> Result<Vec<u8>> {
             play::SoundHolder::read(&mut r)?,
         ))
     })?;
+    // The particle and sound were read back as pinned ids; the client reads its own. Unmapped
+    // ids keep the pinned ones here: in production `world::explode` drops/silences those first.
+    if let Some(ids) = super::CLIENT_IDS.get() {
+        let _ = super::explode_renumber(ids, &mut particle, &mut sound);
+    }
     Ok(super::write_in_client_ids(|w| {
         Vec3d::write(&center, w);
         w.f32(EXPLODE_STRENGTH);
@@ -492,11 +508,83 @@ pub(super) fn entity_position_sync(
     Ok(Some(w.data))
 }
 
+/// 1.21.2's set_cursor_item and set_player_inventory as the container_set_slot 1.21.1 sent for them (still 1.21.2's
+/// layout, which `window_down` then writes as 1.21.1's): window -1, slot -1 for the carried stack
+/// (`ServerPlayer`'s synchroniser, `ClientboundContainerSetSlotPacket(-1, stateId, -1, stack)`), and window -2 for
+/// a slot of the player's inventory by its index (`Inventory`, `ClientboundContainerSetSlotPacket(-2, 0, slot,
+/// stack)`). The client ignores the state id of both. The stack's bytes pass unchanged: `down` renumbers the stack
+/// when it rewrites this packet, so writing it here under the synchronised map would renumber its enchantments
+/// twice (mending, the client's 1, sent as the pinned 1 it is not).
+pub(super) fn slot_sync(state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    use packet_ids::play::clientbound as cb;
+    if state != State::Play {
+        return Ok(None);
+    }
+    let mut r = Reader::new(payload);
+    let (container, slot) = match id {
+        cb::SET_CURSOR_ITEM => (-1, -1),
+        cb::SET_PLAYER_INVENTORY => {
+            let slot = i16::try_from(r.varint()?)
+                .map_err(|_| Error::new("set_player_inventory slot out of range"))?;
+            (-2, slot)
+        }
+        _ => return Ok(None),
+    };
+    let stack = r.position();
+    crate::item::Slot::read(&mut r)?;
+    let mut w = Writer::new();
+    w.varint(container);
+    w.varint(0);
+    w.i16(slot);
+    w.bytes(&payload[stack..r.position()]);
+    Ok(Some(w.data))
+}
+
+/// 1.21.2's cooldown (the group as an identifier) as 1.21.1's: the item's registry id of the client's release. A
+/// group that is no item of that release has no id to be sent as: `None`, and the packet is not sent.
+pub(super) fn cooldown(
+    version: crate::adapter::ServerVersion,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    use crate::adapter::{v1_20_6_ids, v1_21_1_ids};
+    let cooldown = play::Cooldown::read(&mut Reader::new(payload))?;
+    let names = if version.at_most(crate::adapter::ServerVersion::V1_20_6) {
+        v1_20_6_ids::ITEM_NAMES
+    } else {
+        v1_21_1_ids::ITEM_NAMES
+    };
+    let Some(item) = names.iter().position(|name| *name == cooldown.group) else {
+        return Ok(None);
+    };
+    let mut w = Writer::new();
+    w.varint(item as i32);
+    w.varint(cooldown.duration);
+    Ok(Some(w.data))
+}
+
 #[cfg(test)]
 mod tests {
     //! Each change written here is read back with `translate`'s 1.21.1 reader: 1.21.1's layout, 1.21.2's and back.
     use super::*;
     use crate::adapter::{ServerVersion, session::Session, translate};
+
+    #[test]
+    fn a_clock_stopped_at_zero_is_sent_as_minus_one() {
+        let time = |day: i64, ticking: bool| {
+            let mut w = Writer::new();
+            w.i64(5);
+            w.i64(day);
+            w.bool(ticking);
+            let out = set_time(&w.data).unwrap();
+            let mut r = Reader::new(&out);
+            r.i64().unwrap();
+            r.i64().unwrap()
+        };
+        assert_eq!(time(0, false), -1);
+        assert_eq!(time(0, true), 0);
+        assert_eq!(time(6000, false), -6000);
+        assert_eq!(time(6000, true), 6000);
+    }
 
     /// 1.21.4's `set_entity_data` payload (literal bytes) through `step`, as the bytes written back.
     fn through(
@@ -613,6 +701,41 @@ mod tests {
             .unwrap()
             .expect("the writer changes it");
         assert_eq!(down, payload, "packet {id}");
+    }
+
+    #[test]
+    fn a_cooldown_group_takes_the_clients_item_id() {
+        let _ids =
+            super::super::ClientIds(super::super::CLIENT_IDS.replace(ServerVersion::V1_21_1.ids()));
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:ender_pearl".into(),
+                duration: 20,
+            },
+            &mut body,
+        );
+        let down = cooldown(ServerVersion::V1_21_1, &body.data)
+            .unwrap()
+            .unwrap();
+        let mut want = Writer::new();
+        want.varint(993);
+        want.varint(20);
+        assert_eq!(down, want.data);
+        // A group the client has no item for is not sent.
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:no_such_item".into(),
+                duration: 5,
+            },
+            &mut body,
+        );
+        assert!(
+            cooldown(ServerVersion::V1_21_1, &body.data)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

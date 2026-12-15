@@ -623,12 +623,29 @@ fn refresh_ms(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens
 
 /// The XSTS `XErr` codes, as the official launcher explains them.
 fn xsts_error(code: u64) -> String {
+    let code_str = code.to_string();
+    let args = [("code", code_str.as_str())];
     match code {
-        2148916233 => "This Microsoft account has no Xbox profile yet. Sign in once at xbox.com to create one, then try again.".into(),
-        2148916235 => "Xbox Live is not available in your country or region.".into(),
-        2148916236 | 2148916237 => "This account needs adult verification on xbox.com before it can play.".into(),
-        2148916238 => "This is a child account: an adult has to add it to a Microsoft family first.".into(),
-        other => format!("Xbox Live refused the sign-in (error {other})."),
+        2148916233 => crate::i18n::trf(
+            "This Microsoft account has no Xbox profile yet (error {code}). Sign in once at xbox.com to create one, then try again.",
+            &args,
+        ),
+        2148916235 => crate::i18n::trf(
+            "Xbox Live is not available in your country or region (error {code}).",
+            &args,
+        ),
+        2148916236 | 2148916237 => crate::i18n::trf(
+            "This account needs adult verification on xbox.com before it can play (error {code}).",
+            &args,
+        ),
+        2148916238 => crate::i18n::trf(
+            "This is a child account (error {code}): an adult needs to add this account to a Microsoft family in Microsoft family settings ({url}).",
+            &[
+                ("code", code_str.as_str()),
+                ("url", horizon_addresses::MICROSOFT_FAMILY),
+            ],
+        ),
+        _ => crate::i18n::trf("Xbox Live refused the sign-in (error {code}).", &args),
     }
 }
 
@@ -671,6 +688,7 @@ fn minecraft_login(
         "Xbox Live",
     )?;
     if let Some(code) = xsts.get("XErr").and_then(Value::as_u64) {
+        log_line(format_args!("Horizon: XSTS refused sign-in: XErr={code}"));
         return Err(xsts_error(code));
     }
     let claims = xsts.pointer("/DisplayClaims/xui/0");
@@ -1040,14 +1058,22 @@ pub trait SecretStore: Send + Sync {
 pub struct MemoryStore(Mutex<HashMap<String, String>>, Mutex<()>);
 impl SecretStore for MemoryStore {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        Ok(self.0.lock().unwrap().get(key).cloned())
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned())
     }
     fn set(&self, key: &str, secret: &str) -> Result<(), String> {
-        self.0.lock().unwrap().insert(key.into(), secret.into());
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.into(), secret.into());
         Ok(())
     }
     fn delete(&self, key: &str) -> Result<(), String> {
-        self.0.lock().unwrap().remove(key);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         Ok(())
     }
     fn persistent(&self) -> bool {
@@ -1901,7 +1927,11 @@ impl Layered {
             .collect();
         // Seen before the hand-over starts: whatever another process hands over meanwhile, this
         // run asks the keychain for it again.
-        layered.parked.lock().unwrap().extend(keys.iter().cloned());
+        layered
+            .parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(keys.iter().cloned());
         for key in keys {
             let handed = layered.keychain_writes(|| {
                 let Some(secret) = layered.file.entry(&key)? else {
@@ -1947,7 +1977,10 @@ impl Layered {
     /// Puts `value` in the file for `key`, the keychain being away.
     fn park(&self, key: &str, value: &str) -> Result<(), String> {
         self.file.put(key, value)?;
-        self.parked.lock().unwrap().insert(key.into());
+        self.parked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.into());
         Ok(())
     }
 
@@ -1956,7 +1989,7 @@ impl Layered {
     /// noticed.
     fn unpark(&self, key: &str, before: Option<String>) -> Result<(), String> {
         let still_there = self.file.settle(key, before.as_deref())?;
-        let mut parked = self.parked.lock().unwrap();
+        let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
         if still_there {
             parked.insert(key.into());
         } else {
@@ -1971,14 +2004,23 @@ impl SecretStore for Layered {
         match self.file.entry(key)? {
             Some(secret) if secret == SIGNED_OUT => return Ok(None),
             Some(secret) => {
-                self.parked.lock().unwrap().insert(key.into());
+                self.parked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.into());
                 return Ok(Some(secret));
             }
             None => {}
         }
         // Seen in the file and gone from it: another process handed it to the keychain, which
         // answers again.
-        if self.is_away() && self.parked.lock().unwrap().remove(key) {
+        if self.is_away()
+            && self
+                .parked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key)
+        {
             self.away.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         self.ask(|keychain| keychain.get(key))
@@ -2305,12 +2347,31 @@ pub struct Launch {
     pub unsaved: Option<String>,
 }
 
-/// The last [`Launch::unsaved`], for the window or the terminal to show once.
-static UNSAVED: Mutex<Option<String>> = Mutex::new(None);
+/// Renewed sign-ins the keychain refused to keep since the last showing, for
+/// the window or the terminal to show once. Accumulated, not replaced: one
+/// launch can fail to save several accounts (the selected, then partners).
+static UNSAVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What the last launch couldn't save in the keychain, once.
+/// What launches since the last showing couldn't save in the keychain, once each.
 pub fn take_unsaved() -> Option<String> {
-    UNSAVED.lock().ok()?.take()
+    let mut held = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(&mut *held).join("\n"))
+    }
+}
+
+fn note_unsaved(said: String) {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).push(said);
+}
+
+fn unsaved_notice(name: &str, error: &str) -> String {
+    crate::i18n::trf(
+        "{account}'s renewed sign-in couldn't be saved in the keychain ({error}): you may \
+         have to sign in again next time.",
+        &[("account", name), ("error", error)],
+    )
 }
 
 /// The owner gate: the game starts only while an account in the launcher owns Minecraft: Java
@@ -2388,14 +2449,8 @@ pub fn launch(
             if let Some(text) = after {
                 // The game still starts; the player hears why the next launch may ask again.
                 if let Err(e) = store.set(&account.uuid, &text) {
-                    let said = format!(
-                        "{}'s renewed sign-in couldn't be saved in the keychain ({e}): you may \
-                         have to sign in again next time.",
-                        account.name
-                    );
-                    if let Ok(mut last) = UNSAVED.lock() {
-                        *last = Some(said.clone());
-                    }
+                    let said = unsaved_notice(&account.name, &e.to_string());
+                    note_unsaved(said.clone());
                     pass.unsaved = Some(said);
                 }
             }
@@ -2502,9 +2557,7 @@ fn write_launch_session_file(
     secrets: &Secrets,
 ) -> Result<PathBuf, String> {
     let path = write_session_file(dir, account, secrets)?;
-    let Ok(mut unread) = UNREAD.lock() else {
-        return Ok(path);
-    };
+    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
     if unread.is_empty() {
         // One reaper while files wait; it ends with the list (under its lock, so a file added
         // as it ends starts the next).
@@ -2512,9 +2565,7 @@ fn write_launch_session_file(
             .name("Session files".into())
             .spawn(|| loop {
                 std::thread::sleep(Duration::from_secs(5));
-                let Ok(mut unread) = UNREAD.lock() else {
-                    return;
-                };
+                let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
                 reap(&mut unread, SESSION_FILE_LIFE);
                 if unread.is_empty() {
                     return;
@@ -2542,10 +2593,7 @@ fn reap(unread: &mut Vec<PathBuf>, life: Duration) {
 /// Deletes the session files written for a launch whose game didn't start, or has ended: any it
 /// didn't read is left over (a game deletes those it reads).
 pub fn discard_unread_sessions() {
-    let files = UNREAD
-        .lock()
-        .map(|mut unread| std::mem::take(&mut *unread))
-        .unwrap_or_default();
+    let files = std::mem::take(&mut *UNREAD.lock().unwrap_or_else(|e| e.into_inner()));
     for path in files {
         let _ = std::fs::remove_file(path);
     }
@@ -2617,7 +2665,7 @@ impl SignIn {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (thread_state, thread_cancel) = (state.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let set = |s| *thread_state.lock().unwrap() = s;
+            let set = |s| *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = s;
             let result = (|| {
                 let ep = Endpoints::live();
                 let client_id = client_id().ok_or(NOT_CONFIGURED)?;
@@ -2650,7 +2698,7 @@ impl SignIn {
         Self { state, cancel }
     }
     pub fn state(&self) -> SignInState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn cancel(&self) {
         self.cancel
@@ -2845,6 +2893,7 @@ fn account_sessions_until(
         };
         let known = holds(&secrets, RENEW_BEFORE);
         let late = operation.is_err() || Instant::now() >= deadline;
+        let partner_name = account.name.clone();
         let (account, secrets) = match known {
             true => (Some(account), secrets),
             // Out of time: its token while it holds, else Sign in again.
@@ -2867,9 +2916,16 @@ fn account_sessions_until(
             },
         };
         // A renewed token, or the services' answer, kept for the next launch.
+        // A failed keep is said, as `launch` says it for the selected account:
+        // the rotated refresh token is otherwise lost, and this partner would
+        // silently stop being offered next launch.
         let after = serde_json::to_string(&secrets).ok();
         if let (true, Some(text)) = (after != before, after) {
-            let _ = store.set(&uuid, &text);
+            if let Err(e) = store.set(&uuid, &text) {
+                let said = unsaved_notice(&partner_name, &e.to_string());
+                log_line(format_args!("Horizon: {said}"));
+                note_unsaved(said);
+            }
         }
         drop(operation);
         let Some(account) = account else {

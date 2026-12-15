@@ -119,7 +119,52 @@ fn home(name: &str) -> PathBuf {
     dir
 }
 
+/// Manifest staging does not use predictable names that a planted link can occupy.
+#[cfg(unix)]
+#[test]
+fn manifest_save_does_not_write_through_predictable_part_names() {
+    let home = home("manifest-links");
+    let outside = home.join("outside");
+    fs::write(&outside, b"keep").unwrap();
+    for id in 0..1024 {
+        std::os::unix::fs::symlink(
+            &outside,
+            home.join(format!(".{MANIFEST}.{}-{id}.part", std::process::id())),
+        )
+        .unwrap();
+    }
+
+    Installed::default().save(&home).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert!(home.join(MANIFEST).is_file());
+    fs::remove_dir_all(&home).unwrap();
+}
+
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
+
+/// A recorded version whose file was deleted is installed again instead of
+/// being reported as already there.
+#[test]
+fn a_missing_file_is_installed_again_at_the_same_version() {
+    let home = home("missing-file");
+    let mut fake = Fake::default();
+    fake.add(project("pack", Kind::ResourcePack));
+    fake.release("pack", "1", &[], b"pack body", false);
+    let pack = fake.project("pack").unwrap();
+    let done = install(&fake, &pack, false, &home, NONE).unwrap();
+    let file = home.join(&done[0].file);
+    assert!(file.is_file());
+    fs::remove_file(&file).unwrap();
+    let again = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert!(file.is_file(), "the deleted file comes back");
+    assert_eq!(again[0].version, done[0].version);
+    // Still there: the second call keeps the file as it is.
+    fs::write(&file, b"the player's own bytes").unwrap();
+    let kept = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert_eq!(kept[0].file, done[0].file);
+    assert_eq!(fs::read(&file).unwrap(), b"the player's own bytes");
+    fs::remove_dir_all(&home).unwrap();
+}
 
 #[test]
 fn installs_with_dependencies_then_updates_and_removes() {
@@ -145,10 +190,11 @@ fn installs_with_dependencies_then_updates_and_removes() {
     );
     assert_eq!(Installed::load(&home).unwrap().entries.len(), 2);
 
-    // Installing again with nothing new downloads nothing.
+    // A dependency whose file went missing is fetched again; one still there
+    // is left alone (checked by the test above).
     fs::remove_file(home.join("resourcepacks/base-1.zip")).unwrap();
     install(&fake, &addon, false, &home, NONE).unwrap();
-    assert!(!home.join("resourcepacks/base-1.zip").exists());
+    assert!(home.join("resourcepacks/base-1.zip").is_file());
 
     // An update replaces the old file.
     fake.release("addon", "2", &["base"], b"addon pack v2", false);
@@ -803,11 +849,48 @@ fn data_packs_go_into_a_world_when_something_in_them_runs() {
     fake.release("bad", "1", &[], &runs, true);
     let bad = fake.project("bad").unwrap();
     assert!(install_datapack(&fake, &bad, false, &world, off).is_err());
+    // A combined version (mod jar primary, data-pack zip beside it)
+    // installs the zip, not the jar.
+    let mut combined = project("combined", Kind::Mod);
+    combined.loaders = vec!["datapack".into(), "fabric".into()];
+    fake.add(combined);
+    fake.release("combined", "1", &[], &runs, false);
+    let jar_url = "https://cdn.modrinth.com/data/combined/versions/1/combined-1.jar";
+    let jar_bytes = b"jar-bytes".to_vec();
+    fake.bytes
+        .lock()
+        .unwrap()
+        .insert(jar_url.into(), jar_bytes.clone());
+    {
+        use sha2::Digest;
+        let mut versions = fake.versions.lock().unwrap();
+        let files = &mut versions.get_mut("combined").unwrap()[0].files;
+        files[0].primary = false;
+        files.push(FileRef {
+            url: jar_url.into(),
+            name: "combined-1.jar".into(),
+            size: jar_bytes.len() as u64,
+            sha512: Some(
+                sha2::Sha512::digest(&jar_bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ),
+            sha256: None,
+            sha1: None,
+            primary: true,
+        });
+    }
+    let combined = fake.project("combined").unwrap();
+    let done = install_datapack(&fake, &combined, false, &world, off).unwrap();
+    assert_eq!(done.pack.file, "combined-1.zip");
+    assert!(world.join("datapacks/combined-1.zip").is_file());
+    assert!(!world.join("datapacks/combined-1.jar").exists());
     let names: Vec<String> = fs::read_dir(world.join("datapacks"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.len(), 5, "{names:?}");
     fs::remove_dir_all(world.parent().unwrap().parent().unwrap()).unwrap();
 }
 
@@ -937,6 +1020,58 @@ fn moves_never_replace_what_arrived_late() {
     assert_eq!(fs::read(to_dir.join("sub/file")).unwrap(), b"payload");
 }
 
+#[cfg(unix)]
+#[test]
+fn claim_move_cleans_up_destination_when_source_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro = dir.path().join("readonly");
+    let dst = dir.path().join("writable");
+    fs::create_dir_all(&ro).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let file_from = ro.join("file.txt");
+    let file_to = dst.join("file.txt");
+    fs::write(&file_from, b"keep").unwrap();
+
+    let dir_from = ro.join("folder");
+    let dir_to = dst.join("folder");
+    fs::create_dir_all(dir_from.join("sub")).unwrap();
+    fs::write(dir_from.join("sub/data"), b"nested").unwrap();
+
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("probe"), "").is_ok() {
+        eprintln!("skipped: permissions don't stop this user (root?)");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let file_err = transaction::claim_move(&file_from, &file_to);
+    let dir_err = transaction::claim_move(&dir_from, &dir_to);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        file_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !file_to.exists(),
+        "failed claim_move must not leave destination file"
+    );
+    assert_eq!(fs::read(&file_from).unwrap(), b"keep");
+
+    assert_eq!(
+        dir_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(
+        !dir_to.exists(),
+        "failed claim_move must not leave destination dir"
+    );
+    assert_eq!(fs::read(dir_from.join("sub/data")).unwrap(), b"nested");
+}
+
 #[test]
 fn recovery_reclaims_abandoned_staging_and_detached_journals() {
     let dir = tempfile::tempdir().unwrap();
@@ -1055,4 +1190,54 @@ fn a_damaged_cached_port_cannot_replace_a_working_mod() {
     assert!(install(&fake, &project, false, home, NONE).is_err());
     assert_eq!(fs::read(path).unwrap(), before);
     assert_eq!(Installed::load(home).unwrap().entries, entries);
+}
+
+#[test]
+fn tampered_or_oversized_journal_is_refused_without_touching_outside_files() {
+    let outer = tempfile::tempdir().unwrap();
+    let home = outer.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let outside = outer.path().join("escape.txt");
+    fs::write(&outside, b"keep").unwrap();
+
+    let pending = home.join(transaction::PENDING);
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join(MANIFEST), r#"{"entries":[]}"#).unwrap();
+
+    // Oversized journal is rejected before parsing.
+    let huge = vec![b' '; 70 * 1024];
+    fs::write(pending.join("moves.json"), &huge).unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+    // Path-escaping journal entry is rejected before any move runs, even when paired
+    // with an otherwise valid entry.
+    fs::create_dir_all(home.join("resourcepacks")).unwrap();
+    fs::write(home.join("resourcepacks/pack-1.zip"), b"existing").unwrap();
+    fs::write(pending.join("old-0"), b"tampered").unwrap();
+    fs::write(
+        pending.join("moves.json"),
+        serde_json::json!([
+            {
+                "old": "../escape.txt",
+                "new": null,
+                "digest": null,
+                "old_digest": null
+            },
+            {
+                "old": null,
+                "new": "resourcepacks/pack-1.zip",
+                "digest": format!("{:x}", sha2::Sha256::digest(b"existing")),
+                "old_digest": null
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert!(Installed::load(&home).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(home.join("resourcepacks/pack-1.zip")).unwrap(),
+        b"existing"
+    );
 }

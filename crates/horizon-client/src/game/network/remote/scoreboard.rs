@@ -7,9 +7,7 @@ impl Game<'_> {
     /// past the objective count/byte caps (`MAX_OBJECTIVES`,
     /// `MAX_SCOREBOARD_BYTES`) ends the connection.
     pub(super) fn remote_objective_body(&mut self, p: play::SetObjective) -> Result<()> {
-        use horizon_client::scoreboard::{
-            MAX_SCOREBOARD_BYTES, RenderType, tag_to_json,
-        };
+        use horizon_client::scoreboard::{MAX_SCOREBOARD_BYTES, RenderType, tag_to_json};
         let board = &mut self.score.board;
         match (p.method, p.display) {
             (1, _) => board.remove_objective(&p.name),
@@ -31,9 +29,7 @@ impl Game<'_> {
                         format,
                     ) && !existed
                     {
-                        return Err(
-                            "server exceeded the scoreboard objective limits".into()
-                        );
+                        return Err("server exceeded the scoreboard objective limits".into());
                     }
                 } else if let Some(o) = board.objective_mut(&p.name) {
                     o.display_name = tag_to_json(&name);
@@ -48,8 +44,9 @@ impl Game<'_> {
         }
         Ok(())
     }
-    /// `handleSetPlayerTeamPacket`. A server past the team count/byte caps
-    /// (`MAX_TEAMS`, `MAX_SCOREBOARD_BYTES`) ends the connection.
+    /// `handleSetPlayerTeamPacket`. A server past the byte cap
+    /// (`MAX_SCOREBOARD_BYTES`) ends the connection; team count is uncapped,
+    /// as in vanilla.
     pub(super) fn remote_team_body(&mut self, p: play::SetPlayerTeam) -> Result<()> {
         use horizon_client::scoreboard::{
             CollisionRule, MAX_SCOREBOARD_BYTES, Visibility, tag_to_json,

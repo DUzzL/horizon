@@ -18,6 +18,12 @@ pub trait ConfigHost {
     /// player turned off in Options > Mods (`on`) stays in the list.
     #[access(Metadata)]
     fn loaded_mod_ids(&self) -> Vec<String>;
+    /// The packages enabled and admitted at startup, in dispatch order: the same view
+    /// registration reads through [`RegistrationContext::mods`]. Shared, so cloning it
+    /// copies no package.
+    #[access(Metadata)]
+    #[published(loaded_mods)]
+    fn mods(&self) -> LoadedMods;
     /// The engine's `DataVersion` written into level data and chunks.
     /// Constant on both sides, including before a world is open; this describes this
     /// game build, not the version of a remote server or an older save.
@@ -257,6 +263,22 @@ pub trait ConfigClientHost {
     /// when no language layer defines it.
     #[access(ClientSetup)]
     fn translate(&self, key: &str) -> Option<String>;
+    /// Side: client.
+    /// Replaces the calling mod's runtime translation entries for language `code`. The mod's
+    /// entries overlay resource-pack values, survive resource reloads and language switches, and
+    /// fall back to the mod's `en_us` entries for other languages as pack files do. An empty
+    /// slice drops the mod's entries for `code`. Mods apply in id order.
+    ///
+    /// Returns `None` without changing anything if called outside a mod's call, if `code` is not
+    /// 1 to 16 ASCII characters of `[a-z0-9_]`, if `entries` has more than 65,536 items, if any
+    /// key is empty or longer than 256 bytes, or if any text is longer than 32,767 bytes.
+    #[access(ClientSetup)]
+    fn set_translations(&self, code: &str, entries: &[(String, String)]) -> Option<()>;
+    /// Side: client.
+    /// Removes all runtime translation entries registered by the calling mod, restoring any
+    /// resource-pack values they overlaid. Returns `None` outside a mod's call.
+    #[access(ClientSetup)]
+    fn clear_translations(&self) -> Option<()>;
     /// Side: client.
     /// The calling mod's toggle `key` (`Registrar::register_setting`): the player's choice, else
     /// its default. None when the mod registered no toggle by that key.

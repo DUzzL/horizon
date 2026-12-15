@@ -114,7 +114,7 @@ pub fn start<G>(
     horizon_chat_filter::install();
     // OptiFine's and Polytone's pack formats (platform, docs/layers.md), before any pack loads.
     horizon_client::pack_formats::install();
-    // The controller glyphs' pictures: Horizon's own art, until a platform crate registers its own.
+    // The controller glyphs' provider: Horizon's own, until a platform crate registers its own.
     horizon_client::pad_glyph::install();
     // Splitscreen's app, until its crate registers it (spec #14206).
     game::split::register();
@@ -232,6 +232,9 @@ pub fn start<G>(
     {
         log::warn!("The enchantment level hook is already installed; keeping the first");
     }
+    // Tank-only fluids a mod declared are in no registry export; the
+    // engine's fluid tag check asks here for the ids it may name (#22352).
+    horizon_items::items::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
     if let Err(error) = game::run_with(options, native, packages) {

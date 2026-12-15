@@ -24,6 +24,12 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Whether the debug overlay will draw this frame (`DebugScreenOverlay.showDebugScreen`):
+    /// true when any debug entry is enabled (including always-on entries while F3 is off) and
+    /// either the HUD is not hidden or a screen is open.
+    #[access(ClientSetup)]
+    fn debug_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]
@@ -98,6 +104,12 @@ pub trait ClientViewClientHost {
     /// local player.
     #[access(ClientSetup)]
     fn local_attack_strength_delay(&self) -> Option<f32>;
+    /// Side: client.
+    /// How far the local player has charged its mount's jump (`LocalPlayer.getJumpRidingScale`),
+    /// in `0.0..=1.0`, matching the built-in jump bar. Returns `0.0` when not controlling a
+    /// jumpable mount or outside a client world.
+    #[access(ClientSetup)]
+    fn jump_riding_scale(&self) -> f32;
     /// Side: client.
     /// The local player's sleep timer (`Player.getSleepTimer`): 0 when awake, up to 100
     /// while sleeping, and 100 through 109 during the wake fade. None without a logged-in
@@ -238,4 +250,11 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// Ticks remaining before the local player's next block begins breaking
+    /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks (or creative's
+    /// instant break), counting down by one per continued-destroy tick, and 0
+    /// outside a world.
+    #[access(ClientSetup)]
+    fn mining_destroy_delay(&self) -> u32;
 }

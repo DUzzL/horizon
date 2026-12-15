@@ -3,7 +3,7 @@
 //! its game time every 20 ticks, its clocks when they jump or change rate and its weather as it
 //! changes, the chunks no area covered for [`super::view::LINGER`] ticks forgotten, and `close`
 //! once nothing of it is left. Its entities go in the tracking pass (`entities`).
-use super::super::hub::{Hub, TickCtx, game_event, terrain::Bodies};
+use super::super::hub::{Hub, TickCtx, game_event, level_is_raining, terrain::Bodies};
 use super::view::View;
 use crate::{chunk::Chunk, streaming::Streaming, world::World};
 use horizon_protocol::{
@@ -25,12 +25,15 @@ const RUN_HEAD: usize = 1 + 1 + viewed_levels::CHANNEL.len() + 1 + 5;
 
 /// The clocks a view's client was last told, as `sync_world` keeps them for a level's players:
 /// the Overworld clock's total and rate, and the total and rate of the clock the level follows
-/// when it is not the Overworld's.
+/// when it is not the Overworld's. `revision` is the hub's `/time` mutation revision last
+/// told to this view, so a mutation under the jump threshold republishes to the view once,
+/// whenever its level's pass next runs.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Clock {
     day: i64,
     rate: f32,
     level: Option<(i64, f32)>,
+    revision: u64,
 }
 
 impl Clock {
@@ -39,7 +42,8 @@ impl Clock {
         Self {
             day: hub.overworld_day.unwrap_or(world.day_time),
             rate,
-            level: (hub.level_clock.as_ref()).map(|&(_, rate)| (world.day_time, rate)),
+            level: (hub.level_clock.as_ref()).map(|&(_, rate, _)| (world.day_time, rate)),
+            revision: hub.clock_revision,
         }
     }
 
@@ -56,7 +60,10 @@ impl Clock {
             (None, None) => false,
             _ => true,
         };
-        jumped(self.day, now.day, now.rate) || self.rate != now.rate || level
+        self.revision != now.revision
+            || jumped(self.day, now.day, now.rate)
+            || self.rate != now.rate
+            || level
     }
 }
 
@@ -260,7 +267,9 @@ impl Hub {
         let mut runs = Runs::new(level);
         runs.push(&self.time_packet(ctx.world, ctx.clock_rate).encode());
         let w = &ctx.world.weather;
-        if w.raining {
+        // `Level.isRaining`, as a joiner's level info carries it: the level
+        // can have weather and its rain level is above 0.2, not the flag.
+        if level_is_raining(&self.config.dimension, ctx.world) {
             for (event, param) in [
                 (game_event::START_RAINING, 0.0),
                 (game_event::RAIN_LEVEL, w.rain_level.1),

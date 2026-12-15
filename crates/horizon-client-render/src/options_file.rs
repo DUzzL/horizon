@@ -249,7 +249,6 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         pb("startedCleanly", true),
         n("musicToast", MUSIC_TOAST, 0),
         n("musicFrequency", MUSIC_FREQUENCY, 0),
-        n("horizonBetterGrass", &["auto", "off", "fast", "fancy"], 0),
     ];
     for (name, key, _) in crate::keybinds::MAPPINGS {
         t.push(def(
@@ -672,6 +671,12 @@ impl OptionsFile {
             out.push('\n');
         }
         for (d, v) in TABLE.iter().zip(&self.values) {
+            // Horizon-only options (`horizon*`) stay out of a default file, so
+            // `options.txt` matches vanilla's exactly unless the player changed
+            // one; a non-default value is written (vanilla ignores unknown keys).
+            if d.key.starts_with("horizon") && v == &d.default {
+                continue;
+            }
             let rendered = match (d.kind, v) {
                 (Kind::Option(spec), v) => match spec.encode(v) {
                     Some(s) => s,
@@ -895,6 +900,24 @@ mod control_tests {
                 .contains("unknown option")
         );
     }
+    #[test]
+    fn horizon_only_options_stay_out_of_a_default_file() {
+        let saved = OptionsFile::default().serialize();
+        assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        // Better Grass lives in horizon-extras.txt now, so the vanilla file
+        // never carries it, whatever value is asked for here.
+        let mut f = OptionsFile::default();
+        f.set_name("horizonBetterGrass", "off");
+        let saved = f.serialize();
+        assert!(!saved.contains("horizonBetterGrass"), "{saved}");
+        assert_eq!(OptionsFile::parse(&saved).name("horizonBetterGrass"), "");
+        assert!(
+            !OptionsFile::parse("horizonBetterGrass:\"off\"\n")
+                .serialize()
+                .contains("horizonBetterGrass")
+        );
+    }
+
     #[test]
     fn preserves_startup_compile_setting_without_adding_an_unset_value() {
         for value in ["120", "0", "not-numeric"] {

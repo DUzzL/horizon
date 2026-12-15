@@ -123,10 +123,16 @@ impl Game<'_> {
         let p = self.player.as_ref()?;
         let using = self.using.and_then(|(slot, ticks)| {
             let stack = self.stack_in(slot)?;
-            let item = match &*stack.item {
-                "minecraft:bow" => UseItem::Bow,
-                "minecraft:spyglass" => UseItem::Spyglass,
-                _ => UseItem::Other,
+            let item = if self
+                .items()
+                .get(&stack.item)
+                .is_some_and(|i| i.is("minecraft:bow"))
+            {
+                UseItem::Bow
+            } else if &*stack.item == "minecraft:spyglass" {
+                UseItem::Spyglass
+            } else {
+                UseItem::Other
             };
             Some((item, ticks as i32))
         });
@@ -154,12 +160,32 @@ impl Game<'_> {
         // `AbstractClientPlayer` branch), else 1; the zoom extra still
         // narrows it.
         if let Some(e) = self.spectated_camera_snapshot() {
-            let target = self
-                .camera_mob()
-                .and_then(spectated_player_fov)
-                .map_or(1.0, |player| {
-                    field_of_view_modifier(&player, first_person, effect)
-                });
+            let player = self.camera_mob().and_then(|m| {
+                spectated_player_fov(m).map(|mut player| {
+                    // A content mod's bow (templated on `minecraft:bow`) narrows
+                    // the spectated view like a vanilla bow's draw.
+                    if m.extra.using_item > 0
+                        && m.extra
+                            .slot_stack(if m.extra.using_off_hand {
+                                horizon_items::equipment::OFFHAND
+                            } else {
+                                horizon_items::equipment::MAINHAND
+                            })
+                            .is_some_and(|s| {
+                                self.items()
+                                    .get(&s.item)
+                                    .is_some_and(|i| i.is("minecraft:bow"))
+                            })
+                        && let Some((item, _)) = &mut player.using
+                    {
+                        *item = UseItem::Bow;
+                    }
+                    player
+                })
+            });
+            let target = player.map_or(1.0, |player| {
+                field_of_view_modifier(&player, first_person, effect)
+            });
             self.view
                 .tick(Some(e.eye_height), self.zoomed_fov_target(target));
             return;
@@ -362,10 +388,11 @@ impl Game<'_> {
             .play("minecraft:item.spyglass.stop_using", at, 1.0, 1.0);
     }
     /// `Hud.extractCameraOverlays`: the spyglass scope, its size easing
-    /// towards 1.125 by half the frame's game ticks and reset to 0.5 while
-    /// not scoping in first person.
+    /// towards 1.125 by half the frame's `DeltaTracker.getGameTimeDeltaTicks`
+    /// (the clock's tickrate-aware advance, not the frame's raw length) and
+    /// reset to 0.5 while not scoping in first person.
     pub(super) fn draw_spyglass(&mut self, batch: &mut HudBatch) {
-        self.scope_scale += 0.5 * self.frame_ticks * (1.125 - self.scope_scale);
+        self.scope_scale += 0.5 * self.clock.game_time_delta_ticks() * (1.125 - self.scope_scale);
         if !self.camera_type.is_first_person() {
             return;
         }
@@ -532,6 +559,32 @@ mod tests {
         game.view.fov_modifier = 1.0;
         game.tick_fov();
         assert_eq!(game.view.fov_modifier, 1.0);
+    }
+
+    /// `Hud.extractCameraOverlays`: the spyglass scope eases by
+    /// `DeltaTracker.getGameTimeDeltaTicks`, so at `/tick rate 10` a 100 ms
+    /// frame eases by one game tick (100 ms over the 100 ms tick target),
+    /// whatever the frame's raw length in twentieths was.
+    #[test]
+    #[ignore = "daily"]
+    fn spyglass_easing_uses_game_time_delta_ticks() {
+        use horizon_client::{hud::HudBatch, items::ItemStack};
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:spyglass", 1));
+            game.using = Some((game.selected, 0));
+            assert!(game.scoping(), "holding the use button on a spyglass");
+            game.clock.set_rate(10.0);
+            let target = game.tick_target_millis();
+            game.clock
+                .advance(std::time::Duration::from_millis(100), target);
+            assert_eq!(game.clock.game_time_delta_ticks(), 1.0);
+            game.frame_ticks = 999.0;
+            game.scope_scale = 0.5;
+            let mut batch = HudBatch::scratch([640, 480]);
+            game.draw_spyglass(&mut batch);
+            // 0.5 + 0.5 * 1.0 * (1.125 - 0.5), as `Mth.lerp(0.5 * delta, ...)`.
+            assert_eq!(game.scope_scale, 0.8125);
+        });
     }
 
     #[test]

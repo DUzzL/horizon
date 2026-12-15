@@ -259,6 +259,9 @@ pub struct Settings {
     /// The name of the Horizon shader pack the renderer has loaded, from its manifest (set by
     /// the game, not saved): `shader_packs` holds no titles until its page was opened.
     pub running_pack: Option<String>,
+    /// Whether the currently loaded resource packs override or filter leaf assets (set by the
+    /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
+    pub packs_override_leaves: Option<bool>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -346,12 +349,23 @@ impl Default for Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
+            packs_override_leaves: None,
         }
     }
 }
 fn put_f(f: &mut OptionsFile, key: &str, v: f32) {
     if v != f.double(key) as f32 {
         f.set(key, V::Double(f64::from(v)));
+    }
+}
+/// A `Scaled` option's `f32` typed value, snapped to its step in `f64` before
+/// writing: writing the raw `f32` conversion lets the validator's truncation
+/// drop a step whenever the `f32` sits just below the exact decimal
+/// (`0.35f32 * 20` is `6.9999…`, saved back as `0.30`).
+fn put_scaled(f: &mut OptionsFile, key: &str, v: f32, k: f64) {
+    let snapped = (f64::from(v) * k).round() / k;
+    if snapped != f.double(key) {
+        f.set(key, V::Double(snapped));
     }
 }
 fn put_i(f: &mut OptionsFile, key: &str, v: i32) {
@@ -375,6 +389,14 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    /// `PackSelectionModel.commit`: the High Contrast option is that pack
+    /// (vanilla has no separate switch), so this keeps the two from
+    /// disagreeing when the pack list is changed elsewhere.
+    pub fn set_resource_packs(&mut self, ids: Vec<String>) {
+        self.high_contrast = ids.iter().any(|id| id == "high_contrast");
+        self.resource_packs = ids;
+    }
+
     /// The saved preference; the active pack determines whether `Auto` enables Better Grass.
     pub fn better_grass_mode(&self) -> BetterGrassMode {
         self.better_grass
@@ -458,6 +480,7 @@ impl Settings {
                 ..Self::default()
             },
         };
+        settings.better_grass = settings.extras.better_grass;
         // Horizon's own key bindings live in horizon-extras.txt, not in options.txt.
         let emote = settings.extras.emote_key.clone();
         settings.keys.set("key.emote", &emote);
@@ -546,12 +569,7 @@ impl Settings {
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
-            better_grass: match f.name("horizonBetterGrass").as_str() {
-                "off" => BetterGrassMode::Off,
-                "fast" => BetterGrassMode::Fast,
-                "fancy" => BetterGrassMode::Fancy,
-                _ => BetterGrassMode::Auto,
-            },
+            better_grass: BetterGrassMode::Auto,
             biome_blend: f.int("biomeBlendRadius"),
             graphics_preset: f.name("graphicsPreset"),
             mipmap_levels: f.int("mipmapLevels"),
@@ -599,6 +617,7 @@ impl Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
+            packs_override_leaves: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -666,18 +685,8 @@ impl Settings {
         put_name(&mut f, "renderClouds", &self.clouds);
         put_i(&mut f, "cloudRange", self.cloud_range);
         put_i(&mut f, "particles", i32::from(self.particles));
-        put_f(&mut f, "entityDistanceScaling", self.entity_distance);
+        put_scaled(&mut f, "entityDistanceScaling", self.entity_distance, 4.0);
         put_b(&mut f, "entityShadows", self.entity_shadows);
-        put_name(
-            &mut f,
-            "horizonBetterGrass",
-            match self.better_grass {
-                BetterGrassMode::Auto => "auto",
-                BetterGrassMode::Off => "off",
-                BetterGrassMode::Fast => "fast",
-                BetterGrassMode::Fancy => "fancy",
-            },
-        );
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
         put_name(&mut f, "graphicsPreset", &self.graphics_preset);
         put_name(
@@ -691,7 +700,7 @@ impl Settings {
         );
         put_i(&mut f, "mipmapLevels", self.mipmap_levels);
         put_i(&mut f, "weatherRadius", self.weather_radius);
-        put_f(&mut f, "chunkSectionFadeInTime", self.chunk_fade);
+        put_scaled(&mut f, "chunkSectionFadeInTime", self.chunk_fade, 20.0);
         put_b(&mut f, "vignette", self.vignette);
         put_b(&mut f, "showAutosaveIndicator", self.autosave_indicator);
         put_b(&mut f, "cutoutLeaves", self.cutout_leaves);
@@ -751,10 +760,11 @@ impl Settings {
         put_b(&mut f, "reducedDebugInfo", self.reduced_debug_info);
         put_b(&mut f, "highContrast", self.high_contrast);
         put_b(&mut f, "showSubtitles", self.show_subtitles);
-        put_f(
+        put_scaled(
             &mut f,
             "notificationDisplayTime",
             self.notification_display_time,
+            10.0,
         );
         put_name(
             &mut f,
@@ -785,6 +795,7 @@ impl Settings {
             horizon,
             controller: self.controller.clone(),
             extras: self.extras.clone(),
+            better_grass: self.better_grass,
             mods: self.mods.clone(),
             video_modes: self.video_modes.clone(),
             ..parsed
@@ -813,17 +824,23 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
-        if let Err(e) = fs::write(path, self.serialize()) {
-            log::warn!("Horizon: options.txt is not saved: {e}");
-        }
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
             // Written by its store below, with the other stores' own files.
             crate::gamepad::store::keep(&self.controller);
             let mut extras = self.extras.clone();
+            extras.better_grass = self.better_grass;
             extras.emote_key = self.keys.get("key.emote").to_owned();
             extras.fullbright_key = self.keys.get("key.fullbright").to_owned();
-            extras.save(dir);
+            if let Err(e) = extras.save(dir) {
+                log::warn!("Horizon: {} is not saved: {e}", crate::extras::FILE);
+                return;
+            }
+        }
+        if let Err(e) = fs::write(path, self.serialize()) {
+            log::warn!("Horizon: options.txt is not saved: {e}");
+        }
+        if let Some(dir) = path.parent() {
             horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE]);
             self.mods.save(&crate::logging::shared_dir(dir));
         }
@@ -1007,6 +1024,9 @@ pub enum Opt {
     Page(usize, usize),
     /// 3D skin layers: the player's outer layer as extruded slabs.
     SkinLayers3d,
+    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429):
+    /// the value lives in `extras`, shown on Controls on macOS only.
+    MacosShiftHotbarScrollFix,
     MainHand,
     AllowServerListing,
     RealmsNotifications,
@@ -1042,7 +1062,7 @@ mod tests {
 
     #[test]
     fn better_grass_keeps_explicit_off_distinct_from_pack_default() {
-        let mut s = Settings::parse("");
+        let mut s = Settings::default();
         assert_eq!(s.better_grass_mode(), BetterGrassMode::Auto);
         for mode in [
             BetterGrassMode::Off,
@@ -1051,9 +1071,11 @@ mod tests {
             BetterGrassMode::Auto,
         ] {
             s.better_grass = mode;
-            s = Settings::parse(&s.serialize());
-            assert_eq!(s.better_grass_mode(), mode);
+            s.extras.better_grass = mode;
+            let extras = crate::extras::Extras::parse(&s.extras.serialize());
+            assert_eq!(extras.better_grass, mode);
         }
+        assert!(!s.serialize().contains("horizonBetterGrass"));
     }
 
     #[test]
@@ -1208,6 +1230,53 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn quoted_better_grass_moves_from_options_txt_to_extras() {
+        let dir = scratch("better-grass-migration");
+        let options = dir.join("options.txt");
+        fs::write(&options, "horizonBetterGrass:\"fast\"\nfov:0.5\n").unwrap();
+
+        let loaded = Settings::load(&options);
+        assert_eq!(loaded.better_grass_mode(), BetterGrassMode::Fast);
+        assert_eq!(
+            loaded.with_option("fov", "90").unwrap().better_grass_mode(),
+            BetterGrassMode::Fast
+        );
+
+        loaded.save(&options);
+        assert!(
+            !fs::read_to_string(&options)
+                .unwrap()
+                .contains("horizonBetterGrass")
+        );
+        assert_eq!(
+            crate::extras::Extras::parse(
+                &fs::read_to_string(dir.join(crate::extras::FILE)).unwrap()
+            )
+            .better_grass,
+            BetterGrassMode::Fast
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_extras_save_keeps_legacy_better_grass_option() {
+        let dir = scratch("better-grass-save-failure");
+        let options = dir.join("options.txt");
+        fs::write(&options, "horizonBetterGrass:\"off\"\n").unwrap();
+        fs::create_dir(dir.join(crate::extras::FILE)).unwrap();
+
+        let loaded = Settings::load(&options);
+        loaded.save(&options);
+
+        assert!(
+            fs::read_to_string(&options)
+                .unwrap()
+                .contains("horizonBetterGrass:\"off\"")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "horizon-{name}-{}-{:?}",
@@ -1358,6 +1427,63 @@ mod tests {
                 let saved = Settings::parse(&settings.serialize());
                 assert_eq!(saved.gui_scale, requested);
             }
+        }
+    }
+
+    /// The High Contrast option is the pack: the Resource Packs screen's commit
+    /// keeps the two in step in both directions, so Accessibility never reads
+    /// on while the pack's textures are not loaded (or the other way round).
+    #[test]
+    fn the_high_contrast_option_follows_the_pack_list() {
+        let mut s = Settings {
+            high_contrast: true,
+            resource_packs: vec!["vanilla".into(), "high_contrast".into()],
+            ..Settings::default()
+        };
+        s.set_resource_packs(vec!["vanilla".into()]);
+        assert!(!s.high_contrast);
+        assert_eq!(s.resource_packs, ["vanilla"]);
+        s.set_resource_packs(vec!["vanilla".into(), "high_contrast".into()]);
+        assert!(s.high_contrast);
+        let saved = Settings::parse(&s.serialize());
+        assert!(saved.high_contrast);
+    }
+
+    /// A scaled slider's step survives a save: the typed `f32` (`step / k`) must
+    /// be snapped before writing, or the validator's truncation drops a step
+    /// whenever the `f32` sits just below the exact decimal (`0.35f32 * 20` is
+    /// `6.9999…` and used to save back as `0.30`).
+    #[test]
+    fn scaled_slider_steps_survive_a_save() {
+        for step in 0..=40 {
+            let s = Settings {
+                chunk_fade: step as f32 / 20.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(back.chunk_fade, s.chunk_fade, "chunk fade step {step}");
+        }
+        for step in 5..=100 {
+            let s = Settings {
+                notification_display_time: step as f32 / 10.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(
+                back.notification_display_time, s.notification_display_time,
+                "notification step {step}"
+            );
+        }
+        for step in 2..=20 {
+            let s = Settings {
+                entity_distance: step as f32 / 4.0,
+                ..Settings::default()
+            };
+            let back = Settings::parse(&s.serialize());
+            assert_eq!(
+                back.entity_distance, s.entity_distance,
+                "entity step {step}"
+            );
         }
     }
 

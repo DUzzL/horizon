@@ -279,7 +279,21 @@ impl Uploads {
         offset: u64,
         bytes: &[u8],
     ) {
-        let Some(size) = NonZeroU64::new(bytes.len() as u64) else {
+        self.write_buffer(encoder, target, offset, bytes.len() as u64, |mut view| {
+            view.slice(..).copy_from_slice(bytes);
+        });
+    }
+
+    /// Generate an upload directly in mapped staging memory.
+    pub(super) fn write_buffer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+        write: impl FnOnce(wgpu::BufferViewMut),
+    ) {
+        let Some(size) = NonZeroU64::new(size) else {
             return;
         };
         assert!(
@@ -290,11 +304,11 @@ impl Uploads {
         let alignment = NonZeroU64::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("non-zero alignment");
         let slice = self.allocate(size, alignment);
         encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, size.get());
-        slice
-            .get_mapped_range_mut()
-            .expect("staging belt slices are mapped")
-            .slice(..)
-            .copy_from_slice(bytes);
+        write(
+            slice
+                .get_mapped_range_mut()
+                .expect("staging belt slices are mapped"),
+        );
     }
     /// Close this frame's staging buffers: they come back for reuse once the
     /// encoder's submission finishes on the GPU, and stale burst chunks are
@@ -321,6 +335,30 @@ impl Uploads {
         self.epoch = self.epoch.saturating_add(1);
         self.receive_chunks();
         self.trim_idle(now);
+    }
+
+    /// A world was closed (`Renderer::release_world_memory`): every staging buffer goes,
+    /// as a pool made anew has none and makes one at its next write (#19332). `trim_idle`
+    /// would wait out `IDLE_OVERSIZED_FINISHES` for a burst chunk a world's load made, and
+    /// the title never writes again, so nothing would ever release it. A chunk a
+    /// submission still copies from is freed when that submission finishes.
+    pub fn release_world(&mut self) {
+        self.receive_chunks();
+        // A chunk `finish` has not closed yet is still mapped: it is undone first, as it
+        // would be there.
+        let mut freed = Vec::with_capacity(self.active_chunks.len() + self.free_chunks.len());
+        for chunk in self.active_chunks.drain(..) {
+            chunk.buffer.unmap();
+            freed.push(chunk.buffer);
+        }
+        freed.extend(self.free_chunks.drain(..).map(|chunk| chunk.buffer));
+        if !freed.is_empty() {
+            super::arena::free_later(freed);
+        }
+        // A made-anew pool's counters, so chunks still on their way back are not taken
+        // for long-idle ones; `chunk` stays what this pool was made with.
+        self.epoch = 0;
+        self.last_finish_at = Instant::now();
     }
 }
 

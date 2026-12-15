@@ -3,6 +3,7 @@
 //! stays exactly vanilla's, and the logic behind them. Every extra is off by
 //! default; see `docs/extras.md`. Horizon's own switches outside the Extras page
 //! (No AI, Agent Control) are kept here too.
+use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::{collections::VecDeque, fs, path::Path};
 
 pub const FILE: &str = "horizon-extras.txt";
@@ -14,6 +15,7 @@ const SKIN_LAYERS_KEY: &str = "threeDSkinLayers";
 const EMOTE_KEY: &str = "emoteKey";
 /// The fullbright toggle's key (`key.fullbright`), which vanilla has no line for at all.
 const FULLBRIGHT_KEY: &str = "fullbrightKey";
+const BETTER_GRASS_KEY: &str = "betterGrass";
 const OLD_EMOTE_LINE: &str = "key_key.emote";
 
 /// The minimap's sizes in GUI pixels, and its zooms in blocks per pixel.
@@ -62,6 +64,8 @@ pub struct Extras {
     /// Modrinth. Off by default: it is Horizon's own and the screen is
     /// otherwise vanilla's (tools/test_pack_screen_parity.py).
     pub pack_browser: bool,
+    /// Better Grass rendering mode, kept outside vanilla's options.txt.
+    pub better_grass: BetterGrassMode,
     pub fullbright: bool,
     /// Held, dropped and burning light sources light their surroundings (`dynamic_light`).
     pub dynamic_lights: bool,
@@ -159,6 +163,10 @@ pub struct Extras {
     /// The wheel over a cycle button in the settings changes it (`CycleButton.mouseScrolled`,
     /// on by default as vanilla); off, the wheel only scrolls the list.
     pub wheel_cycles_settings: bool,
+    /// After a minute idle on the title screen, the 3D `"RUST EDITION"` banner smoothly tilts
+    /// toward the cursor (`titleBannerParallax`). Off by default: vanilla's title banner is
+    /// static.
+    pub title_banner_parallax: bool,
     /// The built-in music tracks the Music page turned off (sound ids): they
     /// leave every pool they play in (`musicOff`, empty by default: vanilla's
     /// random selection).
@@ -171,6 +179,12 @@ pub struct Extras {
     /// painted texel of a player's outer layer drawn as a slab
     /// (`horizon_client::mobs::skin_layers`).
     pub three_d_skin_layers: bool,
+    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429,
+    /// `macosShiftHotbarScrollFix`, Options, Controls): macOS turns a Shift
+    /// wheel scroll horizontal and vanilla negates that axis, so the hotbar
+    /// runs backwards (`mouse::hotbar_wheel`). Off by default, the scroll is
+    /// vanilla's.
+    pub macos_shift_hotbar_scroll_fix: bool,
     /// The PvP & HUD page's options (`pvp`).
     pub pvp: crate::pvp::Pvp,
 }
@@ -178,6 +192,7 @@ impl Default for Extras {
     fn default() -> Self {
         Self {
             pack_browser: false,
+            better_grass: BetterGrassMode::Auto,
             fullbright: false,
             dynamic_lights: false,
             zoom: false,
@@ -220,9 +235,11 @@ impl Default for Extras {
             splitscreen_three: 0,
             splitscreen_names: true,
             wheel_cycles_settings: false,
+            title_banner_parallax: false,
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
+            macos_shift_hotbar_scroll_fix: false,
             pvp: Default::default(),
         }
     }
@@ -310,6 +327,14 @@ impl Extras {
             };
             match key.trim() {
                 "packBrowser" => e.pack_browser = flag(e.pack_browser),
+                BETTER_GRASS_KEY => {
+                    e.better_grass = match value {
+                        "off" => BetterGrassMode::Off,
+                        "fast" => BetterGrassMode::Fast,
+                        "fancy" => BetterGrassMode::Fancy,
+                        _ => BetterGrassMode::Auto,
+                    }
+                }
                 "fullbright" => e.fullbright = flag(e.fullbright),
                 "dynamicLights" => e.dynamic_lights = flag(e.dynamic_lights),
                 "zoom" => e.zoom = flag(e.zoom),
@@ -380,6 +405,7 @@ impl Extras {
                 "wheelCyclesListSettings" => {
                     e.wheel_cycles_settings = flag(e.wheel_cycles_settings)
                 }
+                "titleBannerParallax" => e.title_banner_parallax = flag(e.title_banner_parallax),
                 "musicOff" => {
                     e.music_off = value
                         .split(',')
@@ -390,6 +416,9 @@ impl Extras {
                 }
                 "musicPage" => e.music_page = flag(e.music_page),
                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
+                "macosShiftHotbarScrollFix" => {
+                    e.macos_shift_hotbar_scroll_fix = flag(e.macos_shift_hotbar_scroll_fix)
+                }
                 key => {
                     e.pvp.parse_line(key, value);
                 }
@@ -399,8 +428,15 @@ impl Extras {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "packBrowser:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\n",
+            "packBrowser:{}\n{}:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerParallax:{}\n",
             bool_text(self.pack_browser),
+            BETTER_GRASS_KEY,
+            match self.better_grass {
+                BetterGrassMode::Auto => "auto",
+                BetterGrassMode::Off => "off",
+                BetterGrassMode::Fast => "fast",
+                BetterGrassMode::Fancy => "fancy",
+            },
             bool_text(self.fullbright),
             bool_text(self.dynamic_lights),
             bool_text(self.zoom),
@@ -450,6 +486,8 @@ impl Extras {
             SKIN_LAYERS_KEY,
             bool_text(self.three_d_skin_layers),
             bool_text(self.spyglass_polar_look),
+            bool_text(self.macos_shift_hotbar_scroll_fix),
+            bool_text(self.title_banner_parallax),
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
@@ -462,9 +500,9 @@ impl Extras {
     /// know, so it is read there once, the first start after the update.
     pub fn read_old_options(&mut self, own: &str, options_txt: &str) {
         fn line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-            text.lines().find_map(|l| {
+            text.lines().rev().find_map(|l| {
                 l.split_once(':')
-                    .filter(|(key, _)| *key == name)
+                    .filter(|(key, _)| key.trim() == name)
                     .map(|(_, value)| value)
             })
         }
@@ -483,6 +521,21 @@ impl Extras {
         {
             self.emote_key = value.to_owned();
         }
+        if line(own, BETTER_GRASS_KEY).is_none()
+            && let Some(value) = line(options_txt, "horizonBetterGrass")
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value);
+            self.better_grass = match value {
+                "off" => BetterGrassMode::Off,
+                "fast" => BetterGrassMode::Fast,
+                "fancy" => BetterGrassMode::Fancy,
+                _ => BetterGrassMode::Auto,
+            };
+        }
     }
     /// Binds the extra key `name` (`SORT_KEY`); false for
     /// another name (a vanilla mapping).
@@ -497,14 +550,14 @@ impl Extras {
     /// Written only once something differs from the defaults, so a vanilla
     /// setup gains no file. The settings stores of this file follow these lines
     /// (`horizon_hooks::settings`).
-    pub fn save(&self, dir: &Path) {
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let path = dir.join(FILE);
         let mut text = self.serialize();
         let stores_default = horizon_hooks::settings::engine::append(FILE, &mut text);
         if *self == Self::default() && stores_default && !path.exists() {
-            return;
+            return Ok(());
         }
-        let _ = fs::write(path, text);
+        fs::write(path, text)
     }
 }
 
@@ -599,10 +652,6 @@ impl Cps {
         self.clicks.len()
     }
 }
-/// Two players sharing a window (`splitscreen_two`): halves this way.
-pub const SPLIT_TWO: [&str; 3] = ["Auto", "Side by side", "Top and bottom"];
-/// Three players sharing a window (`splitscreen_three`).
-pub const SPLIT_THREE: [&str; 3] = ["One wide on top", "One tall on the left", "Side by side"];
 
 /// The settings the Extras page shows, one per row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,6 +684,8 @@ pub enum Item {
     WheelCyclesSettings,
     /// The Select Resource Packs screen's Add button (Modrinth).
     PackBrowser,
+    /// After a minute idle on the title screen, the 3D banner tilts toward the cursor.
+    TitleBannerParallax,
     /// On the PvP & HUD page (`pvp::rows`).
     Pvp(crate::pvp::Opt),
 }
@@ -668,6 +719,7 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Err("horizon.extras.header.menus"),
         Ok(WheelCyclesSettings),
         Ok(PackBrowser),
+        Ok(TitleBannerParallax),
     ]
 }
 impl Item {
@@ -693,6 +745,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
             Item::PackBrowser => "horizon.extras.pack_browser",
+            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax",
             Item::Pvp(o) => o.caption_key(),
         }
     }
@@ -718,6 +771,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator.tooltip",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
             Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
+            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax.tooltip",
             Item::Pvp(o) => o.description_key(),
         }
     }
@@ -752,6 +806,7 @@ impl Item {
             Item::Splitscreen => "Splitscreen",
             Item::WheelCyclesSettings => "Scroll wheel changes settings",
             Item::PackBrowser => "Resource pack browser",
+            Item::TitleBannerParallax => "3D title banner parallax",
             Item::Pvp(o) => o.caption(),
         }
     }
@@ -766,7 +821,8 @@ impl Item {
             Pvp(o) => return o.parent().map(Pvp),
             Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
             | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
-            | WheelCyclesSettings | MusicPage | PackBrowser | SpyglassPolarLook => {
+            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerParallax
+            | SpyglassPolarLook => {
                 return None;
             }
         })
@@ -828,6 +884,9 @@ impl Item {
             Item::PackBrowser => {
                 "Select Resource Packs gets an Add button that searches Modrinth and installs a pack into your packs folder. Off, the game never contacts Modrinth."
             }
+            Item::TitleBannerParallax => {
+                "After a minute idle on the title screen, the 3D \"RUST EDITION\" banner smoothly tilts toward the cursor. Off, the banner stays static."
+            }
         }
     }
     /// The frame-time cost the main switch of an extra shows.
@@ -846,7 +905,8 @@ impl Item {
             | Item::Splitscreen
             | Item::WheelCyclesSettings
             | Item::SpyglassPolarLook
-            | Item::PackBrowser => Some(Cost::None),
+            | Item::PackBrowser
+            | Item::TitleBannerParallax => Some(Cost::None),
             _ => None,
         }
     }
@@ -871,6 +931,7 @@ impl Item {
             Item::Splitscreen => e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser,
+            Item::TitleBannerParallax => e.title_banner_parallax,
             Item::Pvp(o) => return o.switch(&e.pvp),
             _ => return None,
         })
@@ -908,6 +969,7 @@ impl Item {
             Item::Splitscreen => e.splitscreen = !e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser = !e.pack_browser,
+            Item::TitleBannerParallax => e.title_banner_parallax = !e.title_banner_parallax,
             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
             Item::SortKey => {}
         }
@@ -996,6 +1058,8 @@ mod tests {
         assert!(!d.hide_block_particles);
         assert!(!d.music_page && d.music_off.is_empty());
         assert!(!d.wheel_cycles_settings);
+        assert!(!d.macos_shift_hotbar_scroll_fix);
+        assert!(Extras::parse("macosShiftHotbarScrollFix:true\n").macos_shift_hotbar_scroll_fix);
         assert_eq!(Extras::parse(""), d);
         assert_eq!(Extras::parse(&d.serialize()), d);
         let mut e = d.clone();
@@ -1042,6 +1106,11 @@ mod tests {
         assert!(!e.music_page);
         Item::MusicPage.cycle(&mut e, false);
         assert_eq!(Item::MusicPage.switch(&e), Some(true));
+        assert!(!d.title_banner_parallax);
+        assert!(!e.title_banner_parallax);
+        Item::TitleBannerParallax.cycle(&mut e, false);
+        assert_eq!(Item::TitleBannerParallax.switch(&e), Some(true));
+        e.macos_shift_hotbar_scroll_fix = true;
         assert_eq!(Extras::parse(&e.serialize()), e);
     }
 
@@ -1052,6 +1121,36 @@ mod tests {
         assert_eq!(e.zoom_level, 10);
         assert_eq!(e.fps_corner, Corner::TopLeft);
         assert_eq!(e.zoom_key, "key.keyboard.z");
+    }
+
+    #[test]
+    fn old_better_grass_values_accept_vanillas_quoted_options() {
+        for (value, mode) in [
+            ("off", BetterGrassMode::Off),
+            ("fast", BetterGrassMode::Fast),
+            ("fancy", BetterGrassMode::Fancy),
+        ] {
+            let mut extras = Extras::default();
+            extras.read_old_options("", &format!("horizonBetterGrass:\"{value}\"\n"));
+            assert_eq!(extras.better_grass, mode, "{value}");
+        }
+    }
+
+    #[test]
+    fn old_better_grass_migration_matches_saved_options_precedence() {
+        let mut extras = Extras::parse(" betterGrass:off\n");
+        extras.read_old_options(
+            " betterGrass:off\n",
+            "horizonBetterGrass:\"fast\"\nhorizonBetterGrass:\"fancy\"\n",
+        );
+        assert_eq!(extras.better_grass, BetterGrassMode::Off);
+
+        let mut extras = Extras::default();
+        extras.read_old_options(
+            "",
+            "horizonBetterGrass:\"fast\"\nhorizonBetterGrass:\"fancy\"\n",
+        );
+        assert_eq!(extras.better_grass, BetterGrassMode::Fancy);
     }
 
     #[test]

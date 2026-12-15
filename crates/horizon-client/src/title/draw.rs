@@ -127,7 +127,13 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                draw_logo(atlas, batch, w);
+                if self.title_banner_parallax.get()
+                    && crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.draw_main_logo(atlas, batch, w, h, cursor);
+                } else {
+                    draw_logo(atlas, batch, w);
+                }
                 if let Some(splash) = self.splash_text(hide_splash) {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
@@ -200,13 +206,16 @@ impl Title {
                     8.0,
                     u32::MAX,
                 );
-                self.caret.borrow_mut().draw(
+                let rect = [(w / 2.0).floor() - 100.0, 21.0, 200.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                self.caret.borrow_mut().draw_hovered(
                     batch,
                     atlas,
                     (SEARCH, &self.search, 50),
-                    [(w / 2.0).floor() - 100.0, 21.0, 200.0, 20.0],
+                    rect,
                     self.search_focused,
                     self.started,
+                    hovered,
                 );
                 crate::widgets::name_last_edit_box(|| narration_text("selectWorld.search", &[]));
                 if self.search.is_empty() && !self.search_focused {
@@ -376,7 +385,7 @@ impl Title {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
             }
             Mode::Edit { name, focused, .. } => {
-                self.draw_edit(atlas, batch, (w, h), name, *focused, phases)
+                self.draw_edit(atlas, batch, cursor, (w, h), name, *focused, phases)
             }
             Mode::AdoptBiomeRegions { .. } => self.draw_adopt_regions(atlas, batch, (w, h), phases),
             Mode::Delete { world } => {

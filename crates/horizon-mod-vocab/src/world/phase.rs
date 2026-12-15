@@ -684,6 +684,18 @@ impl LoadedMods {
     pub fn get(&self, id: &str) -> Option<&PackageInfo> {
         self.entries.iter().find(|entry| entry.id() == id)
     }
+
+    /// Display name to show for `id`: `"Minecraft"` for `"minecraft"`, the package's
+    /// manifest [`name`](PackageInfo::name) when non-empty, otherwise `id` itself.
+    pub fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == "minecraft" {
+            return "Minecraft";
+        }
+        match self.get(id) {
+            Some(entry) if !entry.name().is_empty() => entry.name(),
+            _ => id,
+        }
+    }
 }
 
 /// Why a registration read was refused.
@@ -1069,6 +1081,14 @@ pub trait WorldgenHost {
         value: &str,
     ) -> Option<crate::BlockState>;
 
+    /// `BlockState.getValue`: the value of property `key` on `state` as the block's state
+    /// definition spells it (`"north"`, `"true"`, `"3"`), or `None` when the block has no such
+    /// property, `state` is unknown, or this worldgen context has no block states at hand.
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        let _ = (state, key);
+        None
+    }
+
     /// `BlockState.is(TagKey)` for `block`: whether it is in the server's merged block tag
     /// `tag` as of its last resource load (start or `/reload`), the tags the live game's
     /// `LevelHost::block_in_tag` answers from. An unknown tag answers false; None before the
@@ -1088,6 +1108,7 @@ pub struct OwningWorldgen<'a> {
     registry: &'a dyn Fn(&str) -> Option<Arc<[String]>>,
     setting: &'a dyn Fn(&str, &str) -> Option<String>,
     state_with_property: &'a StateWithProperty<'a>,
+    state_property: Option<&'a StateProperty<'a>>,
     block_in_tag: Option<&'a BlockInTag<'a>>,
     mods: LoadedMods,
 }
@@ -1095,6 +1116,9 @@ pub struct OwningWorldgen<'a> {
 /// `BlockState.setValue` as the game answers it for [`OwningWorldgen`].
 type StateWithProperty<'a> =
     dyn Fn(crate::BlockState, &str, &str) -> Option<crate::BlockState> + 'a;
+
+/// `BlockState.getValue` as the game answers it for [`OwningWorldgen`].
+type StateProperty<'a> = dyn Fn(crate::BlockState, &str) -> Option<String> + 'a;
 
 /// `BlockState.is(TagKey)` as the game answers it for [`OwningWorldgen`].
 type BlockInTag<'a> = dyn Fn(crate::BlockKey, &str) -> Option<bool> + 'a;
@@ -1111,9 +1135,16 @@ impl<'a> OwningWorldgen<'a> {
             registry,
             setting,
             state_with_property,
+            state_property: None,
             block_in_tag: None,
             mods: LoadedMods::new(),
         }
+    }
+
+    /// The same context, answering `state_property` through `state_property`.
+    pub fn with_state_property(mut self, state_property: &'a StateProperty<'a>) -> Self {
+        self.state_property = Some(state_property);
+        self
     }
 
     /// The same context, answering `block_in_tag` through `block_in_tag`.
@@ -1140,6 +1171,9 @@ impl WorldgenHost for OwningWorldgen<'_> {
         value: &str,
     ) -> Option<crate::BlockState> {
         (self.state_with_property)(state, key, value)
+    }
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        (self.state_property?)(state, key)
     }
     fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
         (self.block_in_tag?)(block, tag)
@@ -1259,5 +1293,89 @@ fn the_registration_context_lists_installed_packages_with_their_details() {
         let base = context.mods().get("base").unwrap();
         assert_eq!(base.runtime(), None);
         assert!(context.mods().get("missing").is_none());
+    });
+}
+
+#[test]
+fn owning_worldgen_reads_state_property_or_returns_none_when_unavailable() {
+    let state = crate::BlockState::from(crate::BlockStateRecord::new(crate::BlockKey(1), 2));
+    let bare = OwningWorldgen::new(&|_| None, &|_, _| None, &|_, _, _| None);
+    assert_eq!(bare.state_property(state, "facing"), None);
+
+    let read = |asked: crate::BlockState, key: &str| {
+        (asked == state && key == "facing").then(|| "south".to_owned())
+    };
+    let with_read = bare.with_state_property(&read);
+    assert_eq!(
+        with_read.state_property(state, "facing").as_deref(),
+        Some("south")
+    );
+    assert_eq!(with_read.state_property(state, "lit"), None);
+}
+
+#[test]
+fn a_host_reads_an_installed_packages_name_and_version() {
+    use crate::prelude::ConfigHost;
+    struct TestHost;
+    impl crate::Host for TestHost {}
+    crate::impl_host_areas!(TestHost);
+
+    let details = crate::PackageDetails {
+        name: "Machines".to_owned(),
+        ..Default::default()
+    };
+    let packages = vec![
+        PackageInfo::new(
+            "machines".to_owned(),
+            "2.1.0".to_owned(),
+            PackageKind::Code,
+            crate::Side::Both,
+            vec!["machines".to_owned()],
+            vec![],
+        )
+        .with_details(details),
+    ];
+    with_test_package_inventory(packages, || {
+        let host: &dyn crate::Host = &TestHost;
+        let mods = ConfigHost::mods(host);
+        let machines = mods.get("machines").expect("installed package");
+        assert_eq!(machines.name(), "Machines");
+        assert_eq!(machines.version(), "2.1.0");
+        assert!(mods.get("minecraft").is_none());
+        assert!(mods.get("missing").is_none());
+    });
+}
+
+#[test]
+fn a_mods_display_name_is_minecraft_for_the_game_and_its_id_without_a_name() {
+    let named = crate::PackageDetails {
+        name: "Machines".to_owned(),
+        ..Default::default()
+    };
+    let packages = vec![
+        PackageInfo::new(
+            "machines".to_owned(),
+            "2.1.0".to_owned(),
+            PackageKind::Code,
+            crate::Side::Both,
+            vec!["machines".to_owned()],
+            vec![],
+        )
+        .with_details(named),
+        PackageInfo::new(
+            "unnamed".to_owned(),
+            "1.0.0".to_owned(),
+            PackageKind::Content,
+            crate::Side::Client,
+            vec!["unnamed".to_owned()],
+            vec![],
+        ),
+    ];
+    with_test_package_inventory(packages, || {
+        let mods = LoadedMods::new();
+        assert_eq!(mods.display_name("minecraft"), "Minecraft");
+        assert_eq!(mods.display_name("machines"), "Machines");
+        assert_eq!(mods.display_name("unnamed"), "unnamed");
+        assert_eq!(mods.display_name("missing"), "missing");
     });
 }

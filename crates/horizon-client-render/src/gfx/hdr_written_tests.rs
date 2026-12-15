@@ -223,7 +223,7 @@ impl<'a> Draw<'a> {
                 })
                 .create_view(&Default::default())
         };
-        let bounds = make(F::Rgba32Float);
+        let bounds = make(super::super::oit::BOUNDS_FORMAT);
         let depth = make(F::Depth32Float);
         let coeff = [make(F::Rgba16Float), make(F::Rgba16Float)];
         let accumulated = make(F::Rgba16Float);
@@ -666,7 +666,8 @@ impl<'a> Draw<'a> {
             Default::default(),
             None,
             false,
-        );
+        )
+        .unwrap();
         self.queue.write_buffer(
             &frame.buffer,
             0,

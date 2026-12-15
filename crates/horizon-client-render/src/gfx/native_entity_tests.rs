@@ -136,7 +136,7 @@ fn the_entries_around_a_stage_horizon_fogs_are_unchanged() {
     let engine = entries("");
     assert_eq!(
         format!("{:x}", Sha256::digest(&engine)),
-        "9b6787f05b322ad2241925203fc8edafa5ac40f2bee6d9269aad3ca258bb0f8d"
+        "bab00159507c522d6858b74315525aeb7040251ef8ceaa5f2b31b941590f7316"
     );
     assert!(!engine.contains("vanilla_fog"));
     let own = entries(OWN_FOG);
@@ -193,7 +193,8 @@ fn a_pack_reads_the_light_source_tier_the_engine_s_look_reads() {
         Default::default(),
         None,
         false,
-    );
+    )
+    .unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -364,6 +365,7 @@ fn a_kind_keeps_clear_of_the_layers_other_bits() {
         EntityKind::Entity,
         EntityKind::BlockEntity,
         EntityKind::Item,
+        EntityKind::Particle,
     ];
     for kind in kinds {
         let bits = kind_bits(kind);
@@ -607,7 +609,8 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
             Default::default(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -858,7 +861,8 @@ fn engine_coverage_discards_before_the_entity_stage_runs() {
         Default::default(),
         None,
         false,
-    );
+    )
+    .unwrap();
     let make_atlas = |alpha: u8| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: None,

@@ -51,7 +51,8 @@ pub struct World {
     /// `icon.png`, the picture the game took of it: drawn only through [`icon_picture`].
     pub icon: Option<PathBuf>,
     /// The ids of the mods it was last saved with: the code mods of `fml.LoadingModList`, then the
-    /// content mods of Horizon's `horizon.ContentModList`, as the game writes them.
+    /// content mods of Horizon's `horizon.ContentModList`, as the game writes them, plus any
+    /// recorded only in the backup `level.dat_old`, deduplicated in first-seen order.
     pub mods: Vec<String>,
 }
 
@@ -167,16 +168,28 @@ fn read(path: &Path) -> Option<World> {
             .filter(|id| !id.is_empty())
             .collect()
     };
-    let mut mods = listed(
-        root.as_ref()
-            .and_then(|r| r.get("fml"))
-            .and_then(|fml| fml.get("LoadingModList")),
-    );
-    mods.extend(listed(
-        root.as_ref()
-            .and_then(|r| r.get("horizon"))
-            .and_then(|horizon| horizon.get("ContentModList")),
-    ));
+    let mods_of = |root: Option<&Tag>| -> Vec<String> {
+        let mut ids = listed(
+            root.and_then(|r| r.get("fml"))
+                .and_then(|fml| fml.get("LoadingModList")),
+        );
+        ids.extend(listed(
+            root.and_then(|r| r.get("horizon"))
+                .and_then(|horizon| horizon.get("ContentModList")),
+        ));
+        ids
+    };
+    let mut mods = mods_of(root.as_ref());
+    // Mods recorded only in the backup level file still count: a world last saved with them was
+    // saved with them however the current save has moved on. Display fields above keep coming
+    // from `level.dat`; a missing or unreadable backup reads as none.
+    if let Some(backup) = level_dat(&path.join("level.dat_old")) {
+        for id in mods_of(Some(&backup)) {
+            if !mods.contains(&id) {
+                mods.push(id);
+            }
+        }
+    }
     Some(World {
         name: text(field("LevelName"))
             .filter(|n| !n.trim().is_empty())
@@ -205,12 +218,20 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Whether two names are the same ignoring case, with Unicode folding (as
+/// the lists sort them): `CAFÉ` matches `café`.
+fn same_name(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 /// The world in `home` a command names: its folder, or its name (any case).
 pub fn find(home: &Path, query: &str) -> Result<World, String> {
     let all = list(home);
     all.iter()
         .find(|w| w.folder == query)
-        .or_else(|| all.iter().find(|w| w.name.eq_ignore_ascii_case(query)))
+        .or_else(|| all.iter().find(|w| same_name(&w.name, query)))
         .cloned()
         .ok_or_else(|| format!("No world {query} in {}", home.join("saves").display()))
 }
@@ -233,7 +254,9 @@ fn free_name(dir: &Path, base: &str, suffix: &str, first: u32) -> String {
             0 => format!("{safe}{suffix}"),
             n => format!("{safe} ({n}){suffix}"),
         })
-        .find(|name| !dir.join(name).exists())
+        // `symlink_metadata`, not `exists`: a dangling symlink is occupied
+        // (creating through it would land outside `dir`).
+        .find(|name| fs::symlink_metadata(dir.join(name)).is_err())
         .unwrap()
 }
 

@@ -588,17 +588,41 @@ pub fn set_up_in(root: &Path, version: &Path, tag: &str, game_version: &str) -> 
     // The game files: a copy (preparing again rewrites files in place), swapped in whole.
     let from = version.join(".local/horizon-client").join(game_version);
     let to = game_files(root, game_version);
-    let fresh = to.with_extension("copying");
+    let fresh = staging(&to, "copying");
     let _ = fs::remove_dir_all(&fresh);
     copy_dir(&from, &fresh).map_err(|e| format!("copying the game files: {e}"))?;
-    let old = to.with_extension("old");
+    let old = staging(&to, "old");
     let _ = fs::remove_dir_all(&old);
-    if to.exists() {
+    let had_old = to.exists();
+    if had_old {
         fs::rename(&to, &old).map_err(|e| e.to_string())?;
     }
-    fs::rename(&fresh, &to).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&fresh, &to) {
+        // Put the previous files back rather than stranding the server without any.
+        if had_old && fs::rename(&old, &to).is_err() {
+            return Err(crate::i18n::trf(
+                "{error} (the previous game files are in {path})",
+                &[
+                    ("error", &e.to_string()),
+                    ("path", &old.display().to_string()),
+                ],
+            ));
+        }
+        return Err(e.to_string());
+    }
     let _ = fs::remove_dir_all(&old);
     Ok(())
+}
+
+/// A sibling staging path that keeps the whole folder name: `26.3.copying`, not
+/// `26.copying`, which `with_extension` makes of a dotted version name and
+/// which another version would then share.
+fn staging(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{suffix}"))
 }
 
 /// The completion marker the game opens in the folder it runs from: an empty ordinary file, as the
@@ -665,6 +689,7 @@ fn point(link: &Path, target: &Path) -> std::io::Result<()> {
 
 /// `horizon-server --dir <dir> <args>`.
 pub fn command(dir: &Path, args: &[&str]) -> Result<Command, String> {
+    crate::instances::refuse_server_path_structural(dir)?;
     let program = program().ok_or(
         "The server programs aren't set up yet: create a server, or press Prepare on its page.",
     )?;
@@ -990,6 +1015,33 @@ pub fn free_port(from: u16, taken: &[u16]) -> u16 {
         .unwrap_or(from)
 }
 
+/// The game and panel ports for a new server: distinct — the panel pick
+/// counts the just-chosen game port as taken (a panel scan that reaches it
+/// must not select it: `free_port` only probes by binding and dropping).
+fn create_ports(taken: &[u16]) -> (u16, u16) {
+    create_ports_with(taken, |p| {
+        let bind =
+            if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1") {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+fn create_ports_with(taken: &[u16], bindable: impl Fn(u16) -> bool) -> (u16, u16) {
+    let pick = |from: u16, taken: &[u16]| {
+        (from..u16::MAX)
+            .find(|p| !taken.contains(p) && bindable(*p))
+            .unwrap_or(from)
+    };
+    let port = pick(25565, taken);
+    let mut taken = taken.to_vec();
+    taken.push(port);
+    (port, pick(8130, &taken))
+}
+
 /// The ports the launcher's other servers use: their game port and their web panel.
 fn ports_taken() -> Vec<u16> {
     let mut out = Vec::new();
@@ -1119,9 +1171,7 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
             world
         }
     };
-    let taken = ports_taken();
-    let port = free_port(25565, &taken);
-    let panel = free_port(8130, &taken);
+    let (port, panel) = create_ports(&ports_taken());
     let undo = |p: Problem| {
         let _ = fs::remove_dir_all(&dir);
         p
@@ -1137,10 +1187,10 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     .map_err(undo)?;
     let entry = Entry {
         name,
-        dir,
+        dir: dir.clone(),
         host: None,
     };
-    add(entry.clone()).map_err(Problem::plain)?;
+    add(entry.clone()).map_err(|e| undo(Problem::plain(e)))?;
     Ok(entry)
 }
 

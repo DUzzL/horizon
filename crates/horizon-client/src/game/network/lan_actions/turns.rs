@@ -42,6 +42,21 @@ impl Game<'_> {
         self.as_guest_at(gi, conn, f).ok()
     }
 
+    /// Run `f` as the guest `conn`, running in place when `conn`'s turn is already
+    /// active (`self.lan_acting == Some(conn)`), and otherwise swapping them in
+    /// through `as_guest`.
+    pub(in crate::game) fn as_guest_here<R>(
+        &mut self,
+        conn: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        if self.lan_acting == Some(conn) {
+            Some(f(self))
+        } else {
+            self.as_guest(conn, f)
+        }
+    }
+
     /// `as_guest` for the guest at `gi` in the hub's list, which a caller that already found it
     /// passes with its `conn`: the turn starts without another scan, and is refused when the
     /// guest there isn't `conn`.
@@ -192,6 +207,9 @@ impl Game<'_> {
                 .get(i)
                 .and_then(|g| self.spawn_protection_for(host, g.uuid))
         });
+        // Its square for the guest's motion body, taken now: the turn's
+        // body is set below while the hub borrow is live.
+        let spawn_protection_area = self.spawn_protection_area(spawn_protection);
         let outer = BuildingPlayer {
             conn: self.lan_acting,
             dimension: outer_dimension,
@@ -430,8 +448,12 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            // `ServerPlayer.wardenSpawnTracker`: the guest's own for the turn.
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
         });
+        // Loaded already: `load_warden_tracker` would read `saved` over it.
+        let warden_loaded = std::mem::replace(&mut self.sculk.tracker_loaded, true);
         let player_save_projection = (
             self.level.player_impulse.take(),
             self.level.player_fall_particles.take(),
@@ -458,6 +480,11 @@ impl Game<'_> {
             self.lan_acting_entity.replace(g.entity_id as u32),
             std::mem::replace(&mut self.lan_acting_spawn_protection, spawn_protection),
         );
+        // The guest body's spawn square for this turn, as its border above:
+        // a landing it makes this turn is held back inside it.
+        if let Some(p) = self.player.as_mut() {
+            p.spawn_protection = spawn_protection_area;
+        }
         let acting_fake = std::mem::replace(&mut self.lan_acting_fake, !g.participates_online());
         g.residency.put_back();
         self.hook.finish_loan();
@@ -519,6 +546,7 @@ impl Game<'_> {
             play,
             player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -678,6 +706,7 @@ impl Game<'_> {
             mut play,
             mut player,
             player_save_projection,
+            warden_loaded,
             eye,
             yaw,
             pitch,
@@ -787,7 +816,7 @@ impl Game<'_> {
                 horizon_client::projectiles::ProjectileKind::EnderPearl => {
                     Some("minecraft:ender_pearl".to_owned())
                 }
-                horizon_client::projectiles::ProjectileKind::Trident => {
+                horizon_client::projectiles::ProjectileKind::Trident { .. } => {
                     Some("minecraft:trident".to_owned())
                 }
                 horizon_client::projectiles::ProjectileKind::Potion(stack, _) => {
@@ -980,6 +1009,8 @@ impl Game<'_> {
             std::mem::swap(&mut self.adv.unlocked, &mut g.recipes_unlocked);
             std::mem::swap(&mut self.level.recipe_book, &mut g.recipe_book);
             std::mem::swap(&mut self.level.player_extra, &mut g.saved);
+            std::mem::swap(&mut self.sculk.tracker, &mut g.warden);
+            self.sculk.tracker_loaded = warden_loaded;
             std::mem::swap(&mut self.level.last_death, &mut g.last_death);
             self.level.player_impulse = player_save_projection.0;
             self.level.player_fall_particles = player_save_projection.1;

@@ -117,6 +117,9 @@ pub(super) struct ModsState {
     pub(super) data_switched: bool,
     /// Structured load refusals, rendered only at the existing Mods-page boundary.
     pub(super) refused: Arc<Mutex<Vec<MissingJar>>>,
+    /// Content-only mods whose declarations the content root refused, with why
+    /// (`admitted_overlay`): left out of every overlay this selection builds.
+    pub(super) content_refused: Arc<Mutex<Vec<(String, String)>>>,
     /// The entries of the mods' datapack registries this world session has published, at the
     /// generation of the load or reload that built them; `None` when no mod declared one.
     pub(super) datapack_registries: Option<Arc<mod_api::DatapackRegistrySet>>,
@@ -199,6 +202,22 @@ impl ModsState {
         })
         .collect();
         self.refused = Default::default();
+        self.content_refused = Default::default();
+    }
+
+    /// Leaves `refused`'s mod out of the overlays from here on, when it is a
+    /// content-only mod not refused already: a code mod's content stays with its code.
+    fn refuse_content(&self, refused: &horizon_client::mod_content::ContentModRefused) -> bool {
+        let content_only = self.selected.iter().any(|selected| {
+            let manifest = &selected.package.manifest;
+            manifest.id == refused.id && manifest.wasm.is_none() && manifest.native.is_none()
+        });
+        let mut list = self.content_refused.lock().unwrap();
+        if !content_only || list.iter().any(|(id, _)| *id == refused.id) {
+            return false;
+        }
+        list.push((refused.id.clone(), refused.to_string()));
+        true
     }
 
     fn report_refusals(&self, rows: &mut [Installed]) {
@@ -208,6 +227,11 @@ impl ModsState {
                 .iter()
                 .filter(|missing| missing.owners.contains(&row.id))
                 .map(ToString::to_string)
+                .chain(
+                    (self.content_refused.lock().unwrap().iter())
+                        .filter(|(id, _)| *id == row.id)
+                        .map(|(_, why)| lang::tr("horizon.mods.screen.not_loaded", &[why])),
+                )
                 .collect();
             if !problems.is_empty() {
                 row.problem = Some(problems.join("\n"));
@@ -592,6 +616,7 @@ pub(super) fn register_client_presentations(role: ExecutionRole) {
     register_dimension_transition_screens(role);
     register_entity_spectator_shaders(role);
     register_render_pipelines(role);
+    register_entity_render_state_modifiers(role);
     register_entity_renderers(role);
     register_world_warp(role);
 }
@@ -690,6 +715,12 @@ fn add_section_geometry(role: ExecutionRole) {
     let mut registry = mod_api::SectionGeometryRegistry::default();
     Game::native_add_section_geometry(&RegistrationContext::new(), &mut registry);
     horizon_client::mesher::register_section_geometry(registry.into_renderers());
+}
+/// The native mods' entity render-state modifiers, kept once at start, before resources load.
+fn register_entity_render_state_modifiers(role: ExecutionRole) {
+    if role.is_client() {
+        super::native_entity_render_state_modifiers::register_from_mods();
+    }
 }
 /// The native mods' skin processors (`native_register_skin_processors`), kept once at start, before
 /// resources load; every skin the game refuses is offered to them.
@@ -816,6 +847,10 @@ pub(super) fn content_overlay(
             !refused
                 .iter()
                 .any(|missing| missing.owners.contains(&source.manifest.id))
+        })
+        .filter(|source| {
+            !(sources.content_refused.lock().unwrap().iter())
+                .any(|(id, _)| *id == source.manifest.id)
         })
         .filter(|source| {
             let code = source.manifest.native.is_some() || source.manifest.wasm.is_some();
@@ -987,6 +1022,28 @@ pub(super) fn content_overlay(
     })
 }
 
+/// [`content_overlay`] without the content-only mods whose declarations it refuses
+/// (an unknown template or sound block, ...): each is left out and the overlay built
+/// again, so one bad mod doesn't stop the game; its row on the Mods page says why.
+fn admitted_overlay(
+    root: &std::path::Path,
+    sources: &ModsState,
+    jar_store: &std::path::Path,
+) -> horizon_client::Result<ContentOverlay> {
+    loop {
+        let error = match content_overlay(root, sources, jar_store) {
+            Ok(overlay) => return Ok(overlay),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<horizon_client::mod_content::ContentModRefused>() {
+            Some(refused) if sources.refuse_content(refused) => {
+                log::warn!("Horizon: mod {} not loaded: {refused}", refused.id);
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
 pub(in crate::game) fn resolve_particle_providers(
     source: &horizon_assets::resource_source::ResourceSource,
 ) -> Result<(), String> {
@@ -1080,7 +1137,7 @@ pub(super) fn content_root(
     let jar_store = horizon_client::logging::game_home().join("jars");
     let overlay = {
         let _step = horizon_client::spans::startup::step("mods.overlay");
-        content_overlay(root, sources, &jar_store)?
+        admitted_overlay(root, sources, &jar_store)?
     };
     let world_fluids = horizon_client::mod_content::register_world_fluids(&overlay.mods)?;
     register_block_entity_types(overlay.root.prepared(), &overlay.mods)?;
@@ -1112,7 +1169,7 @@ pub(super) fn content_root(
             .iter()
             .map(|m| (m.id.as_str(), &m.content.namespaces[..])),
     );
-    register_mob_effects(&overlay.mods);
+    register_mob_effects(overlay.root.prepared(), &overlay.mods)?;
     resolve_particle_providers(overlay.root.source())?;
     mod_api::__private::resolve_effects(
         horizon_client_core::potions::all_effects()
@@ -1212,7 +1269,17 @@ fn register_block_entity_types(
         }
     }
     for block in mods.iter().flat_map(|m| &m.content.blocks) {
-        if let Some(kind) = horizon_client::lan::chunks::block_entity_type(&block.template) {
+        // A copper chest template has no `block_entity_type` arm of its own
+        // (its entity is the chest kind), so fall back to the stock item
+        // container type: without a registered template the stock container
+        // resolver cannot see what this block was templated on.
+        if let Some(kind) =
+            horizon_client::lan::chunks::block_entity_type(&block.template).or_else(|| {
+                horizon_client::containers::BlockEntity::builtin_item_container_type(
+                    &block.template,
+                )
+            })
+        {
             types.template(block.id.clone(), block.template.clone(), kind.to_owned());
             // A template whose vanilla block holds items holds them here too, so a
             // content mod's chest opens as a chest.
@@ -1339,32 +1406,121 @@ fn announced_entry(
     }
 }
 
+/// Reads the known attribute ids from `attributes.json` under `prepared`, plus
+/// any code-mod attributes already declared in `mod_api`.
+fn known_attribute_ids(
+    prepared: &std::path::Path,
+) -> horizon_client::Result<std::collections::HashSet<String>> {
+    let json: serde_json::Value =
+        horizon_world::json_file::read(&prepared.join("attributes.json"))?;
+    let mut ids: std::collections::HashSet<String> = json["attributes"]
+        .as_array()
+        .ok_or("attributes.json: missing attributes array")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    for declared in mod_api::__private::attribute_declarations() {
+        ids.insert(declared.id.clone());
+    }
+    Ok(ids)
+}
+
+/// Validates every declared attribute modifier on the mods' mob effects against
+/// `known_attributes`, valid operations, finite amounts, and per-effect
+/// modifier id uniqueness.
+fn validate_mob_effect_modifiers(
+    effects: &[(&str, &horizon_mod_package::content::MobEffect)],
+    known_attributes: &std::collections::HashSet<String>,
+) -> horizon_client::Result<()> {
+    use horizon_mod_package::content::{ATTRIBUTE_MODIFIER_OPERATIONS, namespaced_id};
+    for (_, e) in effects {
+        let mut seen_ids = std::collections::HashSet::new();
+        for m in &e.attribute_modifiers {
+            if !known_attributes.contains(&m.attribute) {
+                return Err(format!(
+                    "mob effect {}: unknown attribute {}",
+                    e.id, m.attribute
+                )
+                .into());
+            }
+            if !namespaced_id(&m.id) {
+                return Err(format!(
+                    "mob effect {}: invalid attribute modifier id {}",
+                    e.id, m.id
+                )
+                .into());
+            }
+            if !m.amount.is_finite() {
+                return Err(format!(
+                    "mob effect {}: attribute modifier {} amount must be finite",
+                    e.id, m.id
+                )
+                .into());
+            }
+            if !ATTRIBUTE_MODIFIER_OPERATIONS.contains(&m.operation.as_str()) {
+                return Err(format!(
+                    "mob effect {}: unknown attribute modifier operation {}",
+                    e.id, m.operation
+                )
+                .into());
+            }
+            if !seen_ids.insert(m.id.as_str()) {
+                return Err(format!(
+                    "mob effect {}: duplicate attribute modifier id {}",
+                    e.id, m.id
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The mods' mob effects join vanilla's (`brewing::effect`), once the root
 /// holding their network ids is built. The first root that declares effects
 /// sets them, until restart: a pack reload after a Mods switch builds a root
 /// with others. A root declaring none freezes nothing, and a game without
 /// mob effects reads the same empty list either way.
-fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
-    use horizon_client::brewing::{self, Category};
+fn register_mob_effects(
+    prepared: &std::path::Path,
+    mods: &[horizon_client::mod_content::ContentMod],
+) -> horizon_client::Result<()> {
+    use horizon_client::brewing::{
+        self, Category, ModEffectModifier, ModEffectRegistration,
+    };
     use horizon_mod_package::content::EffectCategory;
     let effects = horizon_client::mod_content::mob_effects_with_owners(mods);
     if effects.is_empty() {
-        return;
+        return Ok(());
+    }
+    if effects.iter().any(|(_, e)| !e.attribute_modifiers.is_empty()) {
+        let known = known_attribute_ids(prepared)?;
+        validate_mob_effect_modifiers(&effects, &known)?;
     }
     let ids: Vec<String> = effects.iter().map(|(_, e)| e.id.clone()).collect();
-    let set = brewing::register_mod_effects_owned(effects.into_iter().map(|(owner, e)| {
+    let set = brewing::register_mod_effects_full(effects.into_iter().map(|(owner, e)| {
         let category = match e.category {
             EffectCategory::Beneficial => Category::Beneficial,
             EffectCategory::Harmful => Category::Harmful,
             EffectCategory::Neutral => Category::Neutral,
         };
-        (
-            owner.to_owned(),
-            e.id.clone(),
-            e.color,
+        ModEffectRegistration {
+            owner: Some(owner.to_owned()),
+            id: e.id.clone(),
+            color: e.color,
             category,
-            e.sort_order,
-        )
+            sort_order: e.sort_order,
+            attribute_modifiers: e
+                .attribute_modifiers
+                .iter()
+                .map(|m| ModEffectModifier {
+                    attribute: m.attribute.clone(),
+                    id: m.id.clone(),
+                    amount: m.amount,
+                    operation: m.operation.clone(),
+                })
+                .collect(),
+        }
     }));
     if !set
         && brewing::mod_effects()
@@ -1374,6 +1530,7 @@ fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
     {
         log::warn!("Horizon: the mods' mob effects changed; restart the game to use them");
     }
+    Ok(())
 }
 
 /// the mods' entity types' templates, which the tracker reads their settings
@@ -1879,21 +2036,28 @@ impl Game<'_> {
         self.instance_groups
             .borrow_mut()
             .retire_disabled(&self.settings.mods.disabled);
+        self.toast_holds
+            .retire_disabled(&self.settings.mods.disabled);
         self.mods.apply_code_switches(&self.settings.mods.disabled);
     }
 }
 
 /// Mob types loaded from a scratch root whose `entity-types.json` has a
-/// zombie, a villager, a wandering trader, a wolf, a cat and a parrot, and the
-/// rows a content root writes for a mod's types (`mod_content`): `ruby:ghoul`
-/// (a zombie with 40 health), `ruby:settler` (a villager as it is),
-/// `ruby:merchant` (a wandering trader), the tameable `ruby:hound`,
-/// `ruby:tabby` and `ruby:macaw` (a wolf, a cat and a parrot) and `ruby:bolt`
-/// (a thrown snowball, not a mob).
+/// zombie, a skeleton, a drowned, a villager, a wandering trader, a wolf, a
+/// cat and a parrot, and the rows a content root writes for a mod's types
+/// (`mod_content`): `ruby:ghoul` (a zombie with 40 health), `ruby:archer` (a
+/// skeleton with 30 health), `ruby:kelpie` (a drowned with 26 health),
+/// `ruby:settler` (a villager as it is), `ruby:merchant` (a wandering trader),
+/// the tameable `ruby:hound`, `ruby:tabby` and `ruby:macaw` (a wolf, a cat and
+/// a parrot) and `ruby:bolt` (a thrown snowball, not a mob).
 #[cfg(test)]
 pub(super) fn living_mod_types()
 -> std::collections::HashMap<String, std::sync::Arc<horizon_client::mobs::MobType>> {
     let zombie =
+        r#""width":0.6,"height":1.95,"eye_height":1.74,"category":"monster","fire_immune":false"#;
+    let skeleton =
+        r#""width":0.6,"height":1.99,"eye_height":1.74,"category":"monster","fire_immune":false"#;
+    let drowned =
         r#""width":0.6,"height":1.95,"eye_height":1.74,"category":"monster","fire_immune":false"#;
     let villager =
         r#""width":0.6,"height":1.95,"eye_height":1.62,"category":"misc","fire_immune":false"#;
@@ -1907,6 +2071,8 @@ pub(super) fn living_mod_types()
         r#""width":0.5,"height":0.9,"eye_height":0.54,"category":"creature","fire_immune":false"#;
     let table = format!(
         r#"{{"minecraft:zombie":{{{zombie},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.23000000417232513}}}},
+        "minecraft:skeleton":{{{skeleton},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.25}}}},
+        "minecraft:drowned":{{{drowned},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.23000000417232513}}}},
         "minecraft:villager":{{{villager},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.5}}}},
         "minecraft:wandering_trader":{{{trader},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.7}}}},
         "minecraft:wolf":{{{wolf},"attributes":{{"minecraft:max_health":8.0,"minecraft:movement_speed":0.30000001192092896}}}},
@@ -1914,6 +2080,8 @@ pub(super) fn living_mod_types()
         "minecraft:parrot":{{{parrot},"attributes":{{"minecraft:max_health":6.0,"minecraft:movement_speed":0.20000000298023224}}}},
         "minecraft:snowball":{{"width":0.25,"height":0.25,"eye_height":0.0,"category":"misc","fire_immune":false}},
         "ruby:ghoul":{{{zombie},"attributes":{{"minecraft:max_health":40.0,"minecraft:movement_speed":0.23000000417232513}},"template":"minecraft:zombie"}},
+        "ruby:archer":{{{skeleton},"attributes":{{"minecraft:max_health":30.0,"minecraft:movement_speed":0.25}},"template":"minecraft:skeleton"}},
+        "ruby:kelpie":{{{drowned},"attributes":{{"minecraft:max_health":26.0,"minecraft:movement_speed":0.23000000417232513}},"template":"minecraft:drowned"}},
         "ruby:settler":{{{villager},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.5}},"template":"minecraft:villager"}},
         "ruby:merchant":{{{trader},"attributes":{{"minecraft:max_health":20.0,"minecraft:movement_speed":0.7}},"template":"minecraft:wandering_trader"}},
         "ruby:hound":{{{wolf},"attributes":{{"minecraft:max_health":8.0,"minecraft:movement_speed":0.30000001192092896}},"template":"minecraft:wolf"}},
@@ -2284,6 +2452,58 @@ mod tests {
             death_loot_table(&zombie, true).as_deref(),
             Some("minecraft:entities/zombie")
         );
+
+        for (id, template, species, expected_health, expected_keys) in [
+            (
+                "ruby:archer",
+                "minecraft:skeleton",
+                Species::Skeleton,
+                30.0,
+                &["StrayConversionTime", "FreezingTime"][..],
+            ),
+            (
+                "ruby:kelpie",
+                "minecraft:drowned",
+                Species::Drowned,
+                26.0,
+                &[
+                    "IsBaby",
+                    "CanBreakDoors",
+                    "DrownedConversionTime",
+                    "InWaterTime",
+                ][..],
+            ),
+        ] {
+            let (base, custom) = (&types[template], &types[id]);
+            assert_eq!(custom.species, species, "{id}");
+            assert_eq!(custom.class_id(), template, "{id}");
+            assert_eq!(custom.max_health, expected_health, "{id}");
+            assert_eq!(custom.speed.to_bits(), base.speed.to_bits(), "{id}");
+            assert_eq!(
+                (custom.sounds, custom.texture.as_str()),
+                (base.sounds, base.texture.as_str()),
+                "{id}"
+            );
+            let base_mob = Mob::new(4, base.clone(), at, 0.0);
+            let custom_mob = Mob::new(5, custom.clone(), at, 0.0);
+            assert_eq!(custom_mob.health, expected_health, "{id}");
+            let (base_tag, custom_tag) = (saved(&base_mob), saved(&custom_mob));
+            assert_eq!(keys(&custom_tag), keys(&base_tag), "{id}");
+            for key in expected_keys {
+                assert!(keys(&custom_tag).iter().any(|k| k == key), "{id}: {key}");
+            }
+            let loaded = horizon_client::entity_nbt::mob_from_nbt(&custom_tag, &types, 6, None)
+                .expect("it loads back");
+            assert_eq!(
+                (loaded.kind.id.as_str(), loaded.health),
+                (id, expected_health)
+            );
+            let expected_loot = format!("ruby:entities/{}", id.strip_prefix("ruby:").unwrap());
+            assert_eq!(
+                death_loot_table(&custom_mob, true).as_deref(),
+                Some(expected_loot.as_str())
+            );
+        }
     }
 
     /// A content mod's tameable type (arismoko/horizon#4031) is its template's mob: a wolf, a
@@ -3049,6 +3269,91 @@ mod tests {
         );
     }
 
+    /// A content mod whose block names an unknown sound block or template is refused with
+    /// its error on the Mods page, and the overlay loads with the other mods (#21395).
+    #[test]
+    #[ignore = "daily"]
+    fn a_content_mod_with_a_bad_block_is_refused_and_the_rest_load() {
+        const MODE: &str = "HORIZON_BAD_CONTENT_MOD_TEST";
+        if std::env::var_os(MODE).is_none() {
+            run_in_child(
+                "game::mods::tests::a_content_mod_with_a_bad_block_is_refused_and_the_rest_load",
+                MODE,
+            );
+            return;
+        }
+        let base = PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES")
+                .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
+        );
+        let f = Fixture::new("bad-content-mod");
+        let package = |id: &str, block: &str| {
+            let dir = f.0.join(id);
+            let declaration = dir.join(format!("data/{id}/horizon/block/test_block.json"));
+            std::fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+            std::fs::write(
+                dir.join("horizon-mod.toml"),
+                format!(
+                    "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\nside='both'\ncapabilities=['registries']\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(declaration, block).unwrap();
+            dir
+        };
+        let mut sources = ModsState {
+            dev: vec![
+                package("good_mod", r#"{ "template": "minecraft:stone" }"#),
+                package("other_mod", r#"{ "template": "minecraft:not_a_block" }"#),
+                package(
+                    "test_mod",
+                    r#"{ "template": "minecraft:stone", "properties": { "sounds": "minecraft:copper" } }"#,
+                ),
+            ],
+            ..Default::default()
+        };
+        sources.select(&f.0, &Default::default());
+        let overlay = admitted_overlay(&base, &sources, &f.0.join("jars")).unwrap();
+        assert_eq!(
+            overlay
+                .mods
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["good_mod"]
+        );
+        let mut rows: Vec<_> = ["good_mod", "other_mod", "test_mod"]
+            .into_iter()
+            .map(|id| Installed {
+                id: id.into(),
+                title: id.into(),
+                description: String::new(),
+                problem: None,
+                dev: true,
+                native: None,
+            })
+            .collect();
+        // The rows read in the player's language: English here.
+        lang::set(lang::Language::load(
+            &[&horizon_assets::resource_source::ResourceSource::directory(
+                base,
+            )],
+            "en_us",
+        ));
+        sources.report_refusals(&mut rows);
+        let problems: Vec<_> = rows.iter().map(|row| row.problem.as_deref()).collect();
+        assert_eq!(
+            problems,
+            [
+                None,
+                Some(
+                    "Not loaded: other_mod:test_block: template minecraft:not_a_block is not a block"
+                ),
+                Some("Not loaded: test_mod:test_block: sounds minecraft:copper is not a block"),
+            ]
+        );
+    }
+
     #[test]
     #[ignore = "daily"]
     fn native_content_follows_the_build_and_misplaced_content_follows_its_selection() {
@@ -3298,7 +3603,7 @@ mod tests {
             content: horizon_mod_package::content::Content::read(&f.0, &package.manifest).unwrap(),
             jars: Vec::new(),
         };
-        register_mob_effects(&[plain]);
+        register_mob_effects(f.0.as_path(), &[plain]).unwrap();
         // The list `potions::tests` registers, so it holds whichever test runs first.
         assert!(brewing::register_mod_effects([(
             "test:effect".to_owned(),
@@ -3306,6 +3611,75 @@ mod tests {
             brewing::Category::Neutral,
             None
         )]));
+    }
+
+    #[test]
+    fn mob_effect_attribute_modifier_validation_refuses_unknown_attribute_and_duplicates() {
+        use horizon_mod_package::content::{
+            EffectAttributeModifier, EffectCategory, MobEffect,
+        };
+        let known: std::collections::HashSet<String> = [
+            "minecraft:movement_speed".to_owned(),
+            "minecraft:attack_damage".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let make = |modifiers: Vec<EffectAttributeModifier>| MobEffect {
+            id: "ruby:bind".to_owned(),
+            category: EffectCategory::Harmful,
+            color: 0x333333,
+            sort_order: None,
+            attribute_modifiers: modifiers,
+        };
+
+        let ok = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:movement_speed".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "add_multiplied_total".to_owned(),
+        }]);
+        assert!(validate_mob_effect_modifiers(&[("ruby", &ok)], &known).is_ok());
+
+        let unknown_attr = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:not_a_real_attribute".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "add_multiplied_total".to_owned(),
+        }]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &unknown_attr)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown attribute"), "{err}");
+
+        let bad_op = make(vec![EffectAttributeModifier {
+            attribute: "minecraft:movement_speed".to_owned(),
+            id: "ruby:effect.bind".to_owned(),
+            amount: -0.2,
+            operation: "multiply_all".to_owned(),
+        }]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &bad_op)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown attribute modifier operation"), "{err}");
+
+        let dup_id = make(vec![
+            EffectAttributeModifier {
+                attribute: "minecraft:movement_speed".to_owned(),
+                id: "ruby:effect.dup".to_owned(),
+                amount: -0.2,
+                operation: "add_multiplied_total".to_owned(),
+            },
+            EffectAttributeModifier {
+                attribute: "minecraft:attack_damage".to_owned(),
+                id: "ruby:effect.dup".to_owned(),
+                amount: -1.0,
+                operation: "add_value".to_owned(),
+            },
+        ]);
+        let err = validate_mob_effect_modifiers(&[("ruby", &dup_id)], &known)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate attribute modifier id"), "{err}");
     }
 }
 

@@ -290,9 +290,9 @@ pub(super) fn analog_signal(world: &World, pos: Pos) -> Option<i32> {
 }
 
 impl Game<'_> {
-    /// `Player.canUseGameMasterBlocks`: creative with game master commands.
+    /// `Player.canUseGameMasterBlocks`: `abilities.instabuild` with game master commands.
     pub(super) fn can_use_game_master_blocks(&self) -> bool {
-        self.creative && self.ui.registries.permission >= 2
+        self.instabuild() && self.ui.registries.permission >= 2
     }
     /// `CommandBlock.useWithoutItem` on a server's client, which opens the
     /// screen itself (`Player.openCommandBlock`) while the server only
@@ -340,10 +340,13 @@ impl Game<'_> {
             return;
         };
         let (auto, powered) = (c.auto, c.powered);
-        let mode = self
+        let Some(mode) = self
             .block_state_at(pos)
-            .and_then(|s| Mode::of_block(&s.name));
-        if !was_auto && auto && !powered && mode.is_some_and(|m| m != Mode::Sequence) {
+            .and_then(|s| Mode::of_block(&s.name))
+        else {
+            return;
+        };
+        if command_block::automatic_first_tick(was_auto, auto, powered, mode) {
             self.schedule_command_block_tick(pos);
         }
     }
@@ -410,6 +413,15 @@ impl Game<'_> {
         if defaults && let Some(c) = command_block_mut(&mut self.world, pos) {
             c.track_output = feedback;
             c.auto = auto;
+        }
+        if !defaults {
+            // `updateCustomBlockEntityTag` loaded the carried data before the
+            // neighbour signal is taken: the fresh entity was not automatic, so
+            // carried automatic data takes the loaded-data first tick here,
+            // unless the carried `powered` flag or chain mode excludes it. An
+            // automatic block gets no rising-edge schedule below, so the two
+            // never stack.
+            self.command_block_loaded(pos, false);
         }
         let at = BlockPos::new(pos.0, pos.1, pos.2);
         let signal = self.with_level(|b, level, ticks| b.has_neighbor_signal(level, ticks, at));
@@ -657,7 +669,13 @@ impl Game<'_> {
     /// `CommandSourceStack.sendSuccess` from a command block: its output when
     /// `send_command_feedback`, and `broadcastToAdmins` when `broadcast` and
     /// `command_block_output`.
-    pub(super) fn command_block_success(&mut self, pos: Pos, message: Text, broadcast: bool) {
+    pub(super) fn command_block_success(
+        &mut self,
+        pos: Pos,
+        message: Text,
+        broadcast: bool,
+        entity_name: Option<Text>,
+    ) {
         let Some(name) = self
             .command_block(pos)
             .filter(|c| c.track_output)
@@ -673,13 +691,12 @@ impl Game<'_> {
             self.command_block_output(pos, message.clone());
         }
         if broadcast
-            && feedback
             && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCK_OUTPUT)
         {
-            self.broadcast_source_to_admins(name, message);
+            self.broadcast_source_to_admins(entity_name.unwrap_or(name), message);
         }
     }
 
@@ -717,6 +734,7 @@ impl Game<'_> {
         previous.message = super::screen_info::tr("advMode.previousOutput", &[]);
         previous.max_length = 32500;
         previous.text_color = UNEDITABLE;
+        previous.editable = false;
         previous.focused = false;
         let mut screen = CommandBlockScreen {
             pos,
@@ -794,7 +812,8 @@ impl Game<'_> {
             // 75 + 5 * 9 + 1 + getPreviousY() - 135, then the label's 4.
             let y = 125.0 + previous_y(s.cart.is_some()) - 135.0;
             batch.text_styled(atlas, &label, mid - 149.0, y, grey, true);
-            s.previous.draw(batch, atlas, None);
+            let hovered = s.previous.hovered_at(self.cursor);
+            s.previous.draw_hovered(batch, atlas, None, hovered);
         }
         let s = self.command_block_screen.as_ref().unwrap();
         let fallback;
@@ -1051,7 +1070,7 @@ impl Game<'_> {
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let allowed = g.creative() && g.permission >= 2;
+        let allowed = g.abilities.instabuild && g.permission >= 2;
         let edit = CommandBlockEdit {
             pos: (p.pos[0], p.pos[1], p.pos[2]),
             command: p.command,
@@ -1079,7 +1098,7 @@ impl Game<'_> {
         if !host
             .hub
             .guest(conn)
-            .is_some_and(|g| g.creative() && g.permission >= 2)
+            .is_some_and(|g| g.abilities.instabuild && g.permission >= 2)
         {
             return;
         }
@@ -1159,7 +1178,7 @@ impl Game<'_> {
         // CommandBlockEntity.setAutomatic, then onModeSwitch.
         let (was_auto, powered) = (c.auto, c.powered);
         c.auto = s.auto;
-        if !was_auto && s.auto && !powered && s.mode != Mode::Sequence {
+        if command_block::automatic_first_tick(was_auto, s.auto, powered, s.mode) {
             self.schedule_command_block_tick(pos);
         }
         if old_mode != s.mode && s.mode == Mode::Auto && (powered || s.auto) {
@@ -1443,6 +1462,96 @@ mod tests {
                     .is_none(),
                 "the untracked block stamps nothing"
             );
+        });
+    }
+
+    /// Placing a block whose item carried automatic data takes the loaded-data
+    /// path: an unpowered, non-chain automatic block schedules its first tick
+    /// before the neighbour signal is taken (a signal beside it schedules no
+    /// second tick), while a chain block and a carried-powered block stay
+    /// unscheduled. The scheduled tick then runs the command.
+    #[test]
+    #[ignore = "daily"]
+    fn a_placed_automatic_block_carrying_data_runs_on_the_next_tick() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let place = |game: &mut Game<'_>, pos: Pos, block: &str, auto: bool, powered: bool| {
+                let state = game.pack.assets.registry.default_state(block).unwrap();
+                game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+                let mut command = CommandBlock::default();
+                command.set_command("say placed");
+                command.auto = auto;
+                command.powered = powered;
+                game.world
+                    .block_entities
+                    .insert(pos, BlockEntity::CommandBlock(Box::new(command)));
+                game.command_block_placed(pos, false);
+            };
+            let pending = |game: &Game<'_>, pos: Pos| {
+                let state = game.world.block(pos.0, pos.1, pos.2);
+                let kind = horizon_core::ticks::TickTypeId(u32::from(
+                    game.res.behaviours().block(state).0,
+                ));
+                game.block_ticks
+                    .blocks
+                    .has_scheduled(BlockPos::new(pos.0, pos.1, pos.2), kind)
+            };
+            let auto_pos = (1, 64, 1);
+            let chain_pos = (3, 64, 1);
+            let powered_pos = (5, 64, 1);
+            let signalled_pos = (8, 64, 1);
+            place(game, auto_pos, "minecraft:command_block", true, false);
+            place(
+                game,
+                chain_pos,
+                "minecraft:chain_command_block",
+                true,
+                false,
+            );
+            place(game, powered_pos, "minecraft:command_block", true, true);
+            let redstone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:redstone_block")
+                .unwrap();
+            game.world.set(9, 64, 1, redstone).unwrap();
+            place(game, signalled_pos, "minecraft:command_block", true, false);
+            assert!(
+                pending(game, auto_pos),
+                "carried automatic data schedules a first tick"
+            );
+            assert!(!pending(game, chain_pos), "chain blocks stay unscheduled");
+            assert!(
+                !pending(game, powered_pos),
+                "carried-powered blocks stay unscheduled"
+            );
+            assert!(
+                pending(game, signalled_pos),
+                "an automatic block beside a signal still ticks"
+            );
+            let at_signalled = BlockPos::new(signalled_pos.0, signalled_pos.1, signalled_pos.2);
+            assert_eq!(
+                game.block_ticks
+                    .blocks
+                    .all_queued()
+                    .filter(|tick| tick.pos == at_signalled)
+                    .count(),
+                1,
+                "the rising signal does not double-schedule an automatic block"
+            );
+            // The tick placement scheduled runs the command on the next tick.
+            game.world.game_time += 1;
+            game.command_block_tick(BlockPos::new(auto_pos.0, auto_pos.1, auto_pos.2));
+            game.command_block_tick(at_signalled);
+            assert_eq!(game.command_block(auto_pos).unwrap().success_count, 1);
+            assert_eq!(game.command_block(signalled_pos).unwrap().success_count, 1);
+            assert_eq!(game.command_block(chain_pos).unwrap().success_count, 0);
+            assert_eq!(game.command_block(powered_pos).unwrap().success_count, 0);
         });
     }
 

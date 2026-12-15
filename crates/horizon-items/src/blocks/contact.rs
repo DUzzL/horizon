@@ -31,6 +31,10 @@ pub const WITHER_ROSE: u16 = 1 << 11;
 pub const OPEN_EYEBLOSSOM: u16 = 1 << 12;
 /// `minecraft:lava` (the block, not the fluid tag).
 pub const LAVA: u16 = 1 << 13;
+/// `minecraft:water_cauldron`: `LayeredCauldronBlock.entityInside` extinguishes.
+pub const WATER_CAULDRON: u16 = 1 << 14;
+/// `minecraft:powder_snow_cauldron`: `LayeredCauldronBlock.entityInside` extinguishes.
+pub const POWDER_SNOW_CAULDRON: u16 = 1 << 15;
 
 /// The bits of the block named `name`.
 pub fn of(name: &str) -> u16 {
@@ -49,6 +53,8 @@ pub fn of(name: &str) -> u16 {
         "minecraft:wither_rose" => WITHER_ROSE,
         "minecraft:open_eyeblossom" => OPEN_EYEBLOSSOM,
         "minecraft:lava" => LAVA,
+        "minecraft:water_cauldron" => WATER_CAULDRON,
+        "minecraft:powder_snow_cauldron" => POWDER_SNOW_CAULDRON,
         _ => 0,
     }
 }
