@@ -70,6 +70,10 @@ impl Game<'_> {
             entity_tags: self.world_entity_tags(),
             landing: &self.motion.landing,
             biomes: world_biomes!(self),
+            behaviours: Some(self.res.behaviours()),
+            block_registries: Some(&self.pack.block_registries),
+            enabled_features: Some(self.enabled_feature_ids()),
+            api_level: self.level(self.dim.id()),
             mob_griefing: self
                 .ui
                 .rules
@@ -120,6 +124,7 @@ impl Game<'_> {
             .then_some(self as &dyn horizon_client::mobs::MobHooks),
             goal_host: (self.native_authoritative()
                 && (mod_api::__private::has_entity_parts()
+                    || mod_api::__private::listened(mod_api::HookId::ApplyEffectTick)
                     || mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)))
             .then_some(self as &dyn horizon_client::mobs::part_goals::GoalHost),
             asks_animal_tame: self.remote.is_none()

@@ -93,6 +93,11 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
+    /// The open dialog, for the mod API read.
+    pub(super) fn open_dialog(&self) -> Option<&Dialog> {
+        self.open.as_ref().map(|open| &open.dialog)
+    }
+
     /// `Minecraft.pause` over these screens: `DialogScreen.isPauseScreen` is
     /// the dialog's own `pause` (`CommonDialogData.pause`, true by default),
     /// `WaitingForResponseScreen` overrides it false, and the warning above
@@ -291,7 +296,7 @@ impl Game<'_> {
     }
 
     /// Every dialog screen goes (a disconnect, or the level loading screen).
-    pub(super) fn close_dialogs(&mut self) {
+    pub(in crate::game) fn close_dialogs(&mut self) {
         self.dialogs = DialogState::default();
     }
 
@@ -472,7 +477,7 @@ impl Game<'_> {
         }
         widgets::cover_frame();
         let (w, h) = (batch.width, batch.height);
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         draw_background(batch, atlas, self.player.is_some());
         if self.dialogs.warning {
@@ -809,7 +814,7 @@ impl Game<'_> {
 
     /// A left click on a dialog screen.
     pub(super) fn dialog_click(&mut self) -> Result<()> {
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         if self.dialogs.warning {
             let (title, message, _) = warning_texts();
             let answer = Confirm::new(&self.gui.atlas.font, self.gui_size(), &title, &message)
@@ -994,7 +999,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let stick_scroll = self.pad_stick_scroll();
         // A focus step past the body's edge scrolls the body, not a box it's leaving.
         let step_scroll = self.pad_step_scroll();
@@ -1050,7 +1055,8 @@ impl Game<'_> {
 
     /// The pointer moved with a slider held (`AbstractSliderButton.onDrag`).
     pub(super) fn dialog_drag(&mut self) {
-        let (cursor, shift) = (self.cursor, self.modifiers.shift_key());
+        let cursor = self.cursor.input();
+        let (cursor, shift) = (cursor, self.modifiers.shift_key());
         if let Some(open) = self.dialogs.open.as_mut()
             && let Some(Some(Field::Multi(edit))) =
                 open.selecting.and_then(|i| open.fields.get_mut(i))
@@ -1064,7 +1070,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let x = self.cursor.0;
+        let x = cursor.0;
         let Some(open) = self.dialogs.open.as_mut() else {
             return;
         };
@@ -1118,7 +1124,9 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        // `EditBox`/`MultiLineEditBox.keyPressed` on the text inputs: the
+        // word modifier is `hasControlDownWithQuirk`.
+        let ctrl = self.has_control_down_with_quirk();
         let shift = self.modifiers.shift_key();
         let Some(open) = self.dialogs.open.as_mut() else {
             return Ok(());
@@ -1513,12 +1521,12 @@ mod hover_tests {
                 })
                 .expect("dialog body has a text line");
 
-            game.cursor = (0.0, 0.0);
+            game.cursor = (0.0, 0.0).into();
             let _ = widgets::take_cursor();
             let baseline = game.hud([640, 480]).vertices.len();
             assert_eq!(widgets::take_cursor(), Cursor::Arrow);
 
-            game.cursor = (line_x + 8.0, line_y + 4.0);
+            game.cursor = (line_x + 8.0, line_y + 4.0).into();
             let hovered_verts = game.hud([640, 480]).vertices.len();
             let cursor_after = widgets::take_cursor();
 
@@ -1536,5 +1544,75 @@ mod hover_tests {
                  (hovered_verts={hovered_verts}, baseline={baseline})"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::{Field, Game};
+    use horizon_client::{
+        dialog::{Button, Input},
+        text::Text,
+    };
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox`/`MultiLineEditBox.keyPressed` on a dialog's text input
+    /// word-steps on `hasControlDownWithQuirk`, so a physically held edit
+    /// modifier (no modifiers word bit) deletes the word, where plain Ctrl
+    /// would delete one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_a_dialog_input() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        game.open_dialog(super::Dialog {
+            kind: super::Kind::Notice(Button {
+                label: Text::empty(),
+                tooltip: None,
+                width: 100,
+                action: None,
+            }),
+            title: Text::empty(),
+            external_title: None,
+            can_close_with_escape: true,
+            pause: false,
+            after_action: super::AfterAction::Close,
+            body: Vec::new(),
+            inputs: vec![Input {
+                key: "name".to_owned(),
+                control: super::Control::Text {
+                    width: 200,
+                    label: Text::empty(),
+                    label_visible: false,
+                    initial: "hello world".to_owned(),
+                    max_length: 50,
+                    multiline: None,
+                },
+            }],
+        });
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        let open = game.dialogs.open.as_mut().expect("the dialog opened");
+        open.focus = Some(0);
+        if let Some(Some(Field::Line(edit))) = open.fields.get_mut(0) {
+            edit.set_value("hello world");
+        }
+        game.dialog_key(KeyCode::Backspace, None, None).unwrap();
+        let open = game.dialogs.open.as_mut().expect("the dialog stayed open");
+        let Some(Some(Field::Line(edit))) = open.fields.first() else {
+            panic!("the text field is gone");
+        };
+        assert_eq!(edit.value, "hello ");
     }
 }

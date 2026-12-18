@@ -29,11 +29,17 @@ from tools.ci import rust_changes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# One package per shard, balanced on the measured test times of the single-job run this
-# plan replaced (CI run #952, e8752e146f: horizon-client 380s, horizon-client-render
-# 279s, horizon-client-lib 189s, 16m53s wall); horizon-world and horizon-items joined when every library
-# test started running with the data, not only the #[ignore]d ones. Rebalance by editing this tuple only.
-SHARDS = ("horizon-client", "horizon-client-lib", "horizon-client-render", "horizon-world", "horizon-items")
+# One package per shard, balanced on measured shard wall times (cold per-leg target, 8 cargo jobs,
+# 4 test threads, `--without-data`, Blacksmith 16 vCPU, 2026-12-15 at e80f0f25: horizon-items 68s,
+# horizon-world 66s, horizon-client-render 206s, horizon-client legs 211s/224s, horizon-client-lib
+# 447s of which 399s is its opt-level-3 test compile, daily-rows-launcher 113s, daily-rows 2326s).
+# horizon-world and horizon-items joined when every library test started running with the data, not
+# only the #[ignore]d ones. horizon-chunk-store joined because its 12 daily lib tests (crash/fault
+# campaigns) alone took 791s of execution inside the daily-rows leg, over a third of that leg; as a
+# shard they hash-split over its legs (LEGS) instead of running one after another. Rebalance by
+# editing this tuple (and LEGS) only.
+SHARDS = ("horizon-client", "horizon-client-lib", "horizon-client-render", "horizon-world", "horizon-items",
+          "horizon-chunk-store")
 # The leg that runs the daily rows (tools/ci/ignored-tests/daily-*.txt) that no package shard above runs: the moved
 # tests of every other package, and of the shard packages' targets their shard does not build (tools/ci/ignored_tests.py
 # daily_rows_groups). Coverage, not speed: without it those tests would run nowhere. Main's full matrix only.
@@ -42,6 +48,10 @@ DAILY_ROWS = "daily-rows"
 # workspace builds GPUI and the launcher from nothing (25 minutes on 8 cores, measured cold), which does not fit beside
 # the other packages' groups in one 60-minute leg. Coverage, not spreading a slow job.
 DAILY_ROWS_LEGS = {".": DAILY_ROWS, "launcher": "daily-rows-launcher"}
+# A daily-rows leg split over several jobs (`daily-rows#1of2`, ...), by workspace folder: the
+# longest leg is split first when its time outgrows one job (the partitioning itself is in
+# tools/ci/ignored_tests.py). The root workspace's leg runs as two jobs; the launcher's in one.
+DAILY_ROWS_COUNTS = {".": 2}
 # What a package's tests need built that `cargo test` does not build itself, by package: the one command, run
 # before its tests by the daily run (tools/ci/ignored_tests.py), so they
 # cannot drift. horizon-mod-package's holder tests start the `holder_actor` example from beside their test executable
@@ -50,9 +60,11 @@ PREPARE = {
     "horizon-mod-package": ["cargo", "build", "--locked", "--profile", "test", "-p", "horizon-mod-package",
                             "--features", "runtime-process", "--example", "holder_actor"],
 }
-# A package too big for one test process's memory runs as several legs, `PACKAGE#NofM` (tools/ci/ignored_tests.py
-# gives each test to exactly one leg). horizon-client's single process was killed (signal 9) on three main runs.
-LEGS = {"horizon-client": 2}
+# A package too big for one test process's memory, or whose tests one process runs too long, runs as several
+# legs, `PACKAGE#NofM` (tools/ci/ignored_tests.py gives each test to exactly one leg). horizon-client's single
+# process was killed (signal 9) on three main runs. horizon-chunk-store's legs split its crash/fault campaigns
+# (5/4/3 of the 12 daily tests by the hash), which took 791s in one process on the measurement above.
+LEGS = {"horizon-client": 2, "horizon-chunk-store": 3}
 
 # Files at the repository root that every package's build reads.
 ROOT_WIDE_FILES = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml"}
@@ -90,6 +102,26 @@ def workspace_members():
 def daily_rows_leg(package):
     """The leg that runs `package`'s daily rows that no package shard runs (DAILY_ROWS_LEGS, by its workspace)."""
     return DAILY_ROWS_LEGS[workspace_members()[package][1]]
+
+
+def daily_rows_leg_names(workspace="."):
+    """Every daily-rows leg of `workspace`: `daily-rows#1of2`, ... when its leg is split
+    /// (DAILY_ROWS_COUNTS), else the plain leg; empty for a workspace with no daily-rows leg."""
+    leg = DAILY_ROWS_LEGS.get(workspace)
+    if leg is None:
+        return []
+    count = DAILY_ROWS_COUNTS.get(workspace, 1)
+    return [leg] if count == 1 else [f"{leg}#{number}of{count}" for number in range(1, count + 1)]
+
+
+def daily_rows_legs():
+    """Every daily-rows leg name -> (base leg, number, count): the split a leg name carries."""
+    legs = {}
+    for workspace in WORKSPACES:
+        names = daily_rows_leg_names(workspace)
+        for number, leg in enumerate(names, 1):
+            legs[leg] = (DAILY_ROWS_LEGS[workspace], number, len(names))
+    return legs
 
 
 def workspace_targets():
@@ -193,7 +225,7 @@ if __name__ == "__main__":
     every = arguments[:2] == ["--matrix", "--all"]
     selected = len(arguments) == 3 and arguments[0] == "--matrix"
     if every:
-        shards = [*expand(SHARDS), *DAILY_ROWS_LEGS.values()]
+        shards = [*expand(SHARDS), *(leg for workspace in WORKSPACES for leg in daily_rows_leg_names(workspace))]
     elif selected:
         shards = expand(select(rust_changes.changed_paths(arguments[1], arguments[2]), workspace_dependencies()))
     else:

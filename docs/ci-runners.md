@@ -13,7 +13,7 @@ we have to the max") every job that can runs on our own machines, and GitHub's p
 | `vps-light-1`…`-8` | the CI VPS | `horizon-light` | The bots, as playhorizon's light runners below |
 | `playhorizon-light-1`…`-12` | playhorizon (partner's server, 8 vCPU) | `horizon-light`, `playhorizon-light` | The bots that run main's own scripts: `pr labels`, `overlap note`, `cancel-on-close`, `claim command`, `triage command`, `mojang republish`, `nightly build`'s `answer`, and `checks`' `parity-scope` |
 | `playhorizon-ci-1`, `playhorizon-ci-2` | playhorizon | `playhorizon-ci` | Nothing routed since 2026-11-03 (they took `checks` of this repository's own pull requests with the old `SELF_HOSTED_CI=all`) |
-| `playhorizon-horizon` | playhorizon, when registered | `horizon-game` | Pull-request parity ([release-flow.md](release-flow.md#the-parity-job)); no current repository runner advertises this label |
+| `playhorizon-horizon` | playhorizon, when registered | `horizon-game` | Pull-request parity ([release-flow.md](release-flow.md#the-parity-job)): automatic only with `SELF_HOSTED_PARITY=true`, otherwise only a `run-parity`/`frame-identity` label queues it; no current repository runner advertises this label |
 | `z2-parity-main` | z2-mini Linux, dedicated service user | `horizon-parity-main` | `parity-main` on pushes to `main` and trusted manual dispatches |
 | `ludovics-mac-mini*` | Mac mini, gone since 2026-12 | `horizon-release`, `horizon-nightly` | The nightly audit and any remaining Mac-only job wait for a Mac; the game's macOS builds run on GitHub's `macos-15` |
 
@@ -42,10 +42,18 @@ maintainers' vanilla data.
   decide or sign what players download. `tests/test_ci_runners.py` pins it.
   Not on GitHub's own runners, as the one exception: [hosted parity](#hosted-parity)'s fetch step, on Blacksmith's,
   holds the vanilla data's two secrets. It decides, signs and publishes nothing, and its token only reads.
-- **Release builds**: Linux on `ubuntu-22.04` (players' binaries must link against its older glibc; our Linux
-  machines have newer ones), Windows on `windows-latest` (no Windows machine), macOS on `macos-15` (no Mac since
-  2026-12). The game build's `exporters` and `smoke` jobs hold the vanilla data's two secrets on GitHub's
-  `ubuntu-24.04`, by [hosted parity](#hosted-parity)'s rules ([the game build's data](#the-game-builds-data)).
+- **Release builds**: Linux on Blacksmith's `blacksmith-16vcpu-ubuntu-2204` (GitHub's Ubuntu 22.04 image, glibc
+  2.35 baseline; players' binaries must link against its older glibc, and our Linux machines have newer ones;
+  Blacksmith lists the 22.04 image as deprecated with no removal date, and a retired pool would leave jobs queued
+  and hold later Nightlies, so the way back is changing the five labels in game-build.yml and prebuilt-game-build.yml
+  back to `ubuntu-22.04`, together with the runner pins and allowlists in tests/test_nightly.py that require the
+  Blacksmith label, then cancelling any Nightly already queued on the retired pool and starting a new one from the
+  corrected revision: a queued run keeps its old workflow revision, and the train starts no new build while one
+  waits), Windows on `windows-latest` (no Windows machine), macOS on `macos-15` (no Mac since
+  2026-12). The secret-holding `exporters` and `smoke` jobs stay on GitHub's `ubuntu-24.04` for the vanilla data's two
+  secrets, by [hosted parity](#hosted-parity)'s rules ([the game build's data](#the-game-builds-data)); `smoke` still
+  executes the Blacksmith-built Linux archive against the private resources, so Blacksmith is trusted for the
+  archive's contents, not only for producing the release bytes.
 
 - **Native Clippy**: `checks` lints `horizon-client --no-default-features`, `horizon-threads`, `horizon-perf-format`,
   `horizon-perf-share` and `horizon-server` on `windows-latest` and Blacksmith's `blacksmith-6vcpu-macos-15`, with all
@@ -196,7 +204,7 @@ plan had nothing to run.
 - **The verdict.** `hosted parity (advisory)` ends with the tested commit, the harnesses planned, passed and failed
   (by name), those that passed only on retry, did not finish, or were left out (with why, as one escaped line), and
   the known failing ones that failed again, passed in every harness or shard they cover (those can come off
-  `known_failing` once parity-main agrees, shards left out of the plan included), or passed where run but not in all
+  the differences registry once parity-main agrees, shards left out of the plan included), or passed where run but not in all
   of them. When shards ran, it passes only with every shard's results downloaded and a result for every planned
   harness; otherwise it fails as incomplete, naming what is missing. The same is in the `parity-hosted-verdict`
   artifact (`verdict.json`, kept 30 days) and on one `parity-hosted-verdict {...}` line of the job's log. Main's
@@ -282,7 +290,7 @@ gh workflow run parity-hosted.yml --ref <branch> -f full=true                   
 - **Not run on hosted runners.** These are listed with their reason, never counted as passed:
   - the harnesses the `hosted` entry of `tools/parity_hosts.json` excludes: sounds, other languages, sources, older
     servers' worlds, the network;
-  - `named_only` and `local_only` ones, and `known_failing` ones except in a full run.
+  - `named_only` and `local_only` ones, and known-failing registry ones except in a full run.
 - **A full run (main's pushes), 2026-11-23.** 659 harnesses (17 of them known failing; 42 left out), in 14 shards
   of about 50, then about 20-30 min a shard (a 50-harness shard took 29 min on 2026-11-22): about 280-420 minutes
   of 16-vCPU runner time and 30-35 min of wall time per run. With the spacing, about 8 a day: about 2,200-3,400
@@ -368,6 +376,19 @@ gh variable delete SELF_HOSTED_CI --repo horizon-rust/horizon             # the 
 
 It is `light` since 2026-11-17, when the desktop's runners were removed. Set `light` when the CI VPS is down, `off`
 when playhorizon is down or moves: the bots would wait for it. Back to the default when they return.
+
+Pull-request parity uses a separate switch, `SELF_HOSTED_PARITY`, because its runner is a different pool:
+`checks`' automatic `parity` job (a pull request that changes a harness, an oracle, a probe or the runner) runs only
+with `SELF_HOSTED_PARITY=true`. Unset — the default, and the state while no repository runner advertises
+`horizon-game` — that job is skipped instead of waiting a day for a runner nobody registered (#21695). A
+`run-parity` or `frame-identity` label still queues it on purpose, `parity-main` and hosted parity still check
+main, and hand-started nightly/JFR runs still queue where such a runner exists. Register a `horizon-game` runner
+and set the variable to restore automatic pull-request parity:
+
+```sh
+gh variable set SELF_HOSTED_PARITY --body true --repo horizon-rust/horizon
+gh variable delete SELF_HOSTED_PARITY --repo horizon-rust/horizon   # back to skipping automatic parity
+```
 
 ## Forks
 

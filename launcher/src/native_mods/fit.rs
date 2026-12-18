@@ -154,7 +154,10 @@ pub(super) fn judge_with_game_loader(
             r#loop: _,
             world_control: _,
             level_reset: _,
+            level_unload: _,
             http: _,
+            websocket: _,
+            microphone: _,
         } = native;
         for (empty, table) in [
             (module.is_empty(), "[[native.module]]"),
@@ -440,7 +443,11 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
             "{mod}'s package was made by an older tool and doesn't say what it uses, so it works on {made_for} only. Its author can rebuild it with the current mod tools.",
             &[("mod", name), ("made_for", &made(made_for))],
         ),
-        Verdict::DoesNotFit { made_for, misfits, age } => {
+        Verdict::DoesNotFit {
+            made_for,
+            misfits,
+            age,
+        } => {
             let made_for = made(made_for);
             let items = changes(misfits);
             let count = misfits.len().to_string();
@@ -767,6 +774,25 @@ pub fn worlds_at_stake_unbuilt(name: &str, build: &str, worlds: &[String]) -> St
         &[("mod", name), ("build", build)],
     );
     format!("{headline}\n{}", worlds_body(name, worlds))
+}
+
+/// [`worlds_at_stake`] for several plainly-unfit mods saved into one world:
+/// said once for the world instead of repeating the warning per mod (#24312).
+pub fn worlds_at_stake_grouped(mods: &[String], build: &str, world: &str) -> String {
+    let named = list(mods.iter().cloned());
+    let headline = trf(
+        "{mods} don't fit {build}.",
+        &[("mods", &named), ("build", build)],
+    );
+    format!("{headline}\n{}", worlds_body_grouped(&named, world))
+}
+
+/// The one world saved with `mods`, and what opening it without them does.
+fn worlds_body_grouped(mods: &str, world: &str) -> String {
+    trf(
+        "One of your worlds uses {mods}: \u{201c}{world}\u{201d}. Opening it without them removes their blocks and what they hold, for good.",
+        &[("mods", mods), ("world", world)],
+    )
 }
 
 /// The worlds saved with mod `name`, and what opening them without it does.

@@ -190,6 +190,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         b("darkMojangStudiosBackground", false),
         b("hideLightningFlashes", false),
         b("hideSplashTexts", false),
+        b("horizonAllowModScreenReplacement", true),
         u("mouseSensitivity", 0.5),
         u("damageTiltStrength", 1.0),
         b("highContrast", false),
@@ -386,6 +387,21 @@ impl Spec {
             (Spec::Clouds, V::Int(x)) => (0..3).contains(x).then(|| v.clone()),
             (Spec::AnyStr, V::Str(_)) => Some(v.clone()),
             _ => None,
+        }
+    }
+
+    /// Whether a raw input is inside the option's effective bounds, before
+    /// `validate` snaps it to a step. A value outside them is refused instead
+    /// of silently clamped (e.g. `maxFps` 261 or a negative GUI scale).
+    fn accepts_raw(self, v: &V) -> bool {
+        match (self, v) {
+            (Spec::LazyInt(lo), V::Int(x)) => *x >= lo,
+            (Spec::Scaled(.., lo, hi), V::Double(x)) => double_range(*x, lo, hi).is_some(),
+            (Spec::FrameLimit, V::Int(x)) => (10..=260).contains(x),
+            (Spec::WheelSensitivity, V::Double(x)) => {
+                double_range(*x, log_mouse(-200), log_mouse(100)).is_some()
+            }
+            _ => self.validate(v).is_some(),
         }
     }
 
@@ -838,7 +854,12 @@ impl OptionsFile {
             }
         };
         self.values[i] = match d.kind {
-            Kind::Option(spec) => spec.validate(&candidate).ok_or_else(refused)?,
+            Kind::Option(spec) => {
+                if !spec.accepts_raw(&candidate) {
+                    return Err(refused());
+                }
+                spec.validate(&candidate).ok_or_else(refused)?
+            }
             _ => candidate,
         };
         Ok(())

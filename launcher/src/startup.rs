@@ -72,6 +72,9 @@ pub(super) fn after_first_frame(window: &mut Window, work: impl FnOnce() + Send 
 fn run_launcher() {
     // First, before any other thread reads the environment.
     horizon_launcher::update_handoff::take_min_restarted_env();
+    if let Some(code) = backend::prepare_job::worker() {
+        std::process::exit(code);
+    }
     horizon_platform::mod_package::holder::retain_capability();
     if let Some(code) = native_mods::internals_rustc_wrapper() {
         std::process::exit(code);
@@ -159,11 +162,14 @@ fn run_launcher() {
             }
             #[cfg(not(windows))]
             let _ = setup_window;
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            // On a gamescope screen the window fits what its scale leaves (gamescope.rs);
+            // elsewhere these are the sizes it always opened at.
+            let (window, least) = crate::gamescope::window_sizes();
+            let bounds = Bounds::centered(None, size(px(window.0), px(window.1)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(600.))),
+                    window_min_size: Some(size(px(least.0), px(least.1))),
                     titlebar: Some(titlebar::options()),
                     #[cfg(target_os = "linux")]
                     window_decorations: Some(gpui::WindowDecorations::Client),

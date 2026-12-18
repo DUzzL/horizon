@@ -24,6 +24,7 @@ fn a_falling_part_hears_each_airborne_tick_and_not_the_landing() {
         let at = Vec3::new(0.5, 70.0, 0.5);
         game.falling.push(FallingBlock {
             on_ground: false,
+            support: Default::default(),
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             join: Default::default(),
@@ -41,6 +42,7 @@ fn a_falling_part_hears_each_airborne_tick_and_not_the_landing() {
             stuck: Vec3::ZERO,
             damage: Default::default(),
             saved: None,
+            size_answer: None,
         });
         let mut ticks = 0;
         while !game.falling.is_empty() {
@@ -90,6 +92,7 @@ fn sand_at(game: &mut crate::game::Game<'_>, id: u32) {
     let at = Vec3::new(0.5, 70.0, 0.5);
     game.falling.push(FallingBlock {
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -107,6 +110,7 @@ fn sand_at(game: &mut crate::game::Game<'_>, id: u32) {
         stuck: Vec3::ZERO,
         damage: Default::default(),
         saved: None,
+        size_answer: None,
     });
 }
 

@@ -130,7 +130,11 @@ on it.
 To change a skin, `player.set_profile_property(host, "textures", value, signature)` sets the
 `textures` property (Mojang's base64 value and its signature). Other players see it once
 `player.refresh(host)` sends the player to them again; the player's own client keeps its current
-skin until they change level or join again. A property set this way is published and returned by
+skin until they change level or join again, unless the mod calls `player.apply_skin(host)` instead:
+it sends the player to the others again (as `player.refresh`) and sends the player's own client its
+own player-list entry again, so their own view shows the new skin without a rejoin. It returns
+`false` for a stale or unavailable player, a fake player, or a player not yet placed in a level (a
+login still under way). A property set this way is published and returned by
 `profile_by_uuid` and `profile_by_name`; `player.profile(host)` keeps returning the properties the
 player logged in with. The `player_login_profile` hook below does this before the login success
 instead, so the player's own client gets the skin at once and no refresh is needed.
@@ -152,7 +156,7 @@ can still refuse the player.
 
 `player.select_entities(host, token)` (`player_select_entities`) resolves one selector such as `@a` or `@e[type=villager]` as that player's command would, and returns the entities it names, or `None` when the text is not exactly one selector. `player_spawn_location` lets a mod change where a joining player is placed (level, position, look) before the login is sent. `player_teleport_cause` and `player_game_mode_cause` tell the cause of a teleport (`command`, `spectate`, `ender_pearl`, `chorus_fruit`, `nether_portal`, `end_portal`, `end_gateway`) and of a game mode change (`command`, `switcher`, `plugin`, `hardcore_death`); `mob_effect_added_detail` hears every effect given to a mob or player, with its duration and cause. `player.is_collidable(host)` says whether others collide with a player (not a spectator, not on a `never` team), and `entity_damaged_detail` names an armor stand as the victim of a hit.
 
-`player.set_sneaking(host, sneaking)` (`player_set_sneaking`) sets the shift-key state a server player or a guest crouches by, so the crouching pose and hitbox follow, as Paper's `Player#setSneaking` does. A fake player takes it too, which shows a bot crouched. It returns `false` for a stale handle, a client, or a player the server does not hold in place.
+`player.set_sneaking(host, sneaking)` (`player_set_sneaking`) sets the shift-key state a server player or a guest crouches by, so the crouching pose and hitbox follow, as Paper's `Player#setSneaking` does. A fake player takes it too, which shows a fake player crouched. It returns `false` for a stale handle, a client, or a player the server does not hold in place.
 
 `entity.set_swimming(host, swimming)` (`entity_set_swimming`) sets the swimming flag of a server player or a guest, the one the next water update reads, as Paper's `Entity#setSwimming` does. It returns `false` for a mob, which keeps its own swim, and for a stale handle.
 
@@ -229,6 +233,26 @@ the viewer leaves; a rejoin starts with nothing hidden. A hidden player stays in
 Tab list (`hide` lists them out too), and chat is not filtered. The calls return whether
 anything changed, and refuse with `EntityVisibilityRefusal`: `Client`, `Stale`, `NoConnection` for a
 fake viewer and `StaleEntity` for an entity handle that names nothing or the viewer's own player.
+To show every client an entity as another type, call `entity.set_disguise(host, Some(kind))` (`None`
+shows it as itself again). The spawn packet names `kind` and the entity's data is cut to the entries
+every type shares (flags, custom name, pose and the like); the real type's own entries, attributes and
+equipment are not sent. The server's entity is untouched: its type, hitbox, AI and every `entity.*` read stay
+the real ones. Clients that track it are sent it again at once, so mods hear its tracking stop and start.
+The disguise is kept by the entity's UUID until a mod clears it, so a mod that removes the entity clears it
+first. It refuses with `EntityDisguiseRefusal`: `Client`, `StaleEntity` and `Unsupported` for
+`minecraft:player` and a type of a mod.
+
+Four calls change what one player's client shows and nothing on the server; each refuses with
+`ViewerPresentationRefusal` (`Client`, `Stale`, `NoConnection`, then its own):
+`player.set_camera_entity(host, Some(entity))` points the view at an entity the client tracks (`None`
+gives it back to the player; `StaleEntity`); `player.set_profile_name(host, Some(name))` sets the name
+the other clients' player list gives the player, 1 to 16 printable ASCII characters (`InvalidName`), which
+shows once the player is sent again with `player.refresh(host)`, while chat, commands and scoreboards keep the real
+name; `player.set_display_score_text(host, slot, target, score, Some(text))` shows `text` instead of the
+number of `target`'s score in the objective shown in `slot` (`list`, `sidebar`, `below_name`; `NoObjective`,
+`EmptyTarget`, `TooLarge`), and `None` sends the score with the objective's own format; and
+`player.show_block_entity(host, pos, state, nbt)` is `show_block` with a block entity's data for the
+client to draw (a sign's text, a banner, a skull), refusing `NoBlockEntity` for a state without one.
 
 To show an entity to one player only, spawn it with `player.spawn_viewer_entity(host, kind, pos)`.
 Its `AddEntity` goes to that client alone; the level does not hold it, and the other players do not
@@ -361,6 +385,19 @@ where `entity_push` adds to it, and the client moves by it from its next tick. I
 unchanged, for a stale or unavailable player, a displaced outer player or a component that is not finite.
 `entity_set_velocity` refuses players.
 
+`entity.move_self(host, [dx, dy, dz])` moves an entity immediately, in blocks, through the collision sweep,
+step-up and ground check (`Entity.move(SELF)`, `WorldOnly`). Use this for a conveyor or moving platform, not
+`set_velocity` or a teleport. A player's own walking and look remain independent; this does not dismount
+or rotate a rider. A valid move stopped by a wall returns `true`; a stale handle, canceled move, invalid
+destination or unsupported body returns `false`.
+
+Use it in the entity's active server level. A connected player must be loaded and using a Horizon client
+that negotiated additive movement; vanilla and older Horizon clients are refused before anything moves.
+Players sleeping, spectating through another entity, riding, or waiting for a teleport or level arrival
+are not moved. Independently simulated mobs, armor stands, dropped items, orbs, falling blocks, TNT,
+projectiles, fireworks, tridents and empty vehicles can move; occupied vehicles, attached and
+unsimulated entities cannot.
+
 ## Player rules and sleep
 
 Reads accept `Host`; writes accept `ServerHost`.
@@ -468,7 +505,8 @@ For mods that write blocks by other means (an editor's own section writes, a sch
 | `player.ack_block_changes(host, sequence)` | Acknowledges the player's block actions up to `sequence` for an action a mod handled on its own channel; the ack goes after the next tick's block changes, taking the maximum pending sequence. A lower value after a higher one has no effect. Any nonnegative value is accepted; a value too high can end pending client predictions early. Refuses with `Client`, `Stale`, `NoConnection` and `NegativeSequence { sequence }`. |
 | `player.show_block(host, pos, state)` | One block update to that player alone; the world is unchanged and the real block returns when it or its chunk is next sent, so a mod sends it again while it wants it shown. The override is not remembered and does not itself acknowledge or clear pending client predictions. Refuses with `Client`, `Stale`, `NoConnection`, `UnknownState` and `PositionNotSendable { pos }` (y outside -2048..=2047, x or z outside -33554432..33554432: the packet's position wraps there). |
 | `player.revert_block_change(host, level, pos)` | The undo of `show_block`: one block update to that player alone with the block the world has at `pos` now, so a fake block (a preview, an edit's outline) goes back to the real one without a chunk resend. The world is not changed. Refuses with `Client`, `Stale`, `NoConnection`, `StaleLevel`, `OtherLevel` (not the level the player is in), `OutOfWorld { pos }`, `NotLoaded { pos }` (the chunk is not loaded) and `PositionNotSendable { pos }`. |
-| `player.place_block(host, level, pos, state, update_neighbour_shapes)` | `level.set_block` with a placement's flags (neighbours told and, unless `update_neighbour_shapes` is false, their shapes updated; the block entity follows that write), then `Block.setPlacedBy` of the block standing there, in the player's turn (a bed gets its head, a door its upper half). It is not vanilla's use-on and not "as player" in the full sense: no survival, obstruction, build-permission or spawn-protection check, no `placed_block` advancement or statistic, no sound, no game event, no item used, and `setPlacedBy` gets no placer. Refuses with `Client`, `Stale`, `Dead`, `StaleLevel`, `OtherLevel` (not the level in place, where the player is), `UnknownState`, `OutOfWorld { pos }`, `NotLoaded { pos }` and `Unchanged` (that state already stands there). |
+| `player.place_block(host, level, pos, state, update_neighbour_shapes)` | `level.set_block` with a placement's flags (neighbours told and, unless `update_neighbour_shapes` is false, their shapes updated; the block entity follows that write), then `Block.setPlacedBy` of the block standing there (including `BlockPart::set_placed_by` with no placer and no stack, and no item part notice), in the player's turn (a bed gets its head, a door its upper half). It is not vanilla's use-on and not "as player" in the full sense: no survival, obstruction, build-permission or spawn-protection check, no `placed_block` advancement or statistic, no sound, no game event, no item used, and `setPlacedBy` gets no placer. Refuses with `Client`, `Stale`, `Dead`, `StaleLevel`, `OtherLevel` (not the level in place, where the player is), `UnknownState`, `OutOfWorld { pos }`, `NotLoaded { pos }` and `Unchanged` (that state already stands there). |
+| `level.set_placed_by(host, pos, stack)` | Runs `Block.setPlacedBy` for the block already standing at `pos` with no placer and an optional read-only `stack`: vanilla `setPlacedBy` work followed by `BlockPart::set_placed_by`. Does not notify `ItemPart::on_block_placed_by`. Writes through `ServerHost` join the active transaction, if any. Returns `Ok(true)` when run, `Ok(false)` for a stale/parked handle, client, or unloaded/out-of-height position. |
 
 `edit_blocks` leaves out the runs in chunks that aren't loaded. A mod that writes far from the players (a block
 log's rollback) loads those chunks first and keeps them while it writes: `chunk.set_transient_forced(host,
@@ -488,7 +526,7 @@ sets how many players may be on. Server only.
 
 | Call | Behavior |
 |---|---|
-| `console_line` hook | Every line the server logs (what its console prints and `logs/latest.log` keeps): `level` (`INFO`, `WARN` or `ERROR`), the `thread` it names and the `message` without time or thread. Lines are collected from every thread while a mod listens and heard on the server thread at the start of the next server tick, in the order logged, so a listener may use the host. A line a `console_line` listener logs itself is not collected, so a listener that logs what it hears does not feed itself. At most 4096 lines wait between two ticks, each kept to its first 8192 bytes of `message` and 128 of `thread` (cut at a character boundary); the oldest lines are dropped with no notice, and the lines logged before the first tick a mod listens are not heard. Paper has no event for this (plugins add a Log4j appender), and neither has NeoForge. |
+| `console_line` hook | Every accepted line the server logs (what its console prints and `logs/latest.log` keeps, including flood notices written to the log): `level` (`INFO`, `WARN` or `ERROR`), the `thread` it names and the `message` without time or thread. Runs on dedicated and integrated servers: lines are collected from every thread starting on the first tick a mod listens, heard on the server thread at the start of the next server tick in the order logged so a listener may use the host, and undelivered lines are discarded at server shutdown. A line a `console_line` listener logs itself is not collected, so a listener that logs what it hears does not feed itself. At most 4096 earliest lines wait between two ticks, each kept to its first 8192 bytes of `message` and 128 of `thread` (cut at a character boundary); newer lines still reach the operator log while their tap copies are dropped; a `console_line_v2` listener hears the same lines with that dropped count in `dropped` on the first event of the batch (`0` on subsequent events). Lines logged before the first tick a mod listens are not heard. Paper has no event for this (plugins add a Log4j appender), and neither has NeoForge. |
 | `host.commands().run_command_with_output(line)` | `run_command` with its feedback kept, on the same run path and source (the console's: one leading slash dropped, permission level 4, from the overworld's spawn): the same `CommandResult` as `entity.run_command_with_output` (see [server commands](server-commands.md)), with `success` (what `run_command` returns) and `feedback`, what the console would print as plain text, at most 256 lines of 4096 bytes each (further lines dropped, a longer one cut at a character boundary). Only the command's own feedback is kept, never lines logged meanwhile. A command that ran and failed is `success: false` with its message in `feedback`. A line run where no server is open to players, or empty once whitespace and the slash are dropped, runs nothing and is `success: false` with no feedback, as `run_command` answers `false` for it; there is no refusal type, as nothing here tells those apart from a failure that `run_command` cannot. The dedicated console's own commands (`stop`, `op`, `whitelist`, `ban`) are not reached and answer as a command that failed. A call made while another one runs captures its own feedback; the outer capture keeps what it had. |
 | `host.log_file()` | The path of the `latest.log` this run writes (`logs/` under the game's home, beside `server.properties` on a dedicated server). It is a plain path: relative when the game's home is, and whether the file exists or could be opened is not checked. Read-only for the mod, and no lines are copied: listen to `console_line` for those. Not on wasm (a wasm mod has no file system). |
 | `host.commands().command_info(label)` | Paper's `Server.getCommandMap().getCommand(label)`: the command the label names (a leading slash dropped), as a `CommandInfo` with `name`, `aliases` (vanilla's roots that redirect to it), `usages`, `level` (the lowest a mod's usages ask, or vanilla's permission) and `vanilla`. A native mod's registered usages are looked up first, then vanilla's root, with an alias resolved (`tp` gives `teleport`). `None` when neither has it. Reads only. Horizon has no permission nodes, so the level is the answer; the owning mod is not reported. |
@@ -512,10 +550,12 @@ For mods that copy or edit a player whole (a player-data sync, `/invsee`, `/ende
 | `update_inventory_slot(host, slot, stack)` | The slot's own stack changed in place, as code edits it (an energy item charged in an armour slot): when the slot holds the same item, it takes `stack` with no equip sound and no equip game event, so a worn stack rewritten every tick is not heard each tick; attribute modifiers and the client's slot follow. Another item or an empty slot is an equip, written as `set_inventory_slot` writes it. Refuses as `set_inventory_slot` does. |
 | `ender_chest(host)` / `set_ender_chest_slot(host, slot, stack)` | The same pair for the 27 ender chest slots, 0 to 26, with `SlotOutOfRange { last: 26 }`; an open ender chest menu shows the written stack. |
 | `give_stack(host, stack)` | Gives one stack as `/give` does: matching stacks, then empty slots, and what does not fit is thrown from the player's eyes for that player alone, with no pickup delay. Refuses with `Stale`, `Client`, `Dead` or `Stack`, giving nothing. |
+| `take_inventory(host)` | Takes everything the player carries (slots 0 to 42, as `inventory_slots` lists them) out of every slot in one write and returns it, as `inventory_slots` lists it, the slots now empty: a grave collecting a keep-inventory player's items. It is the one write a dead player allows. Refuses, taking nothing, with `Stale` (no online player behind the handle) and `Client`. A player carrying nothing returns an empty list. An open transaction journals it: an abort restores the items. |
 | `swap_hands(host)` | Trades the main and off hand stacks, as the F key does for a player who is not a spectator. Returns `true` when they were swapped. The `player_swap_hands` hook is not heard for this call, and an item in use is not stopped. Refused with `false`, nothing changed, for a spectator, a client, and a stale or dead handle. |
 | `drop_selected(host, whole_stack)` | `Player.drop(true)` as the drop key does: the selected stack thrown from the eyes, one item or all of it when `whole_stack`. Returns `true` when a stack was thrown; `false` for an empty hand, a spectator, a stack a held item's part or a listener keeps, a client, and a stale or dead handle, with nothing thrown. Nothing is predicted client side, so the next inventory sync shows the removal. |
 | `persistent_data(host)` / `set_persistent_data(host, data)` | The compound mods keep on a player (NeoForge's `getPersistentData`), saved with the player under `NeoForgeData`; an empty compound removes it. It is never sent to a client and a change raises no notification. On a death respawn and on the first exit from the End only its `PlayerPersisted` sub-compound is carried over, whatever its type, and every other key is lost; dimension changes, later End exits and teleports keep all of it. Refuses with `Stale`, `Client`, `Dead` and `TooDeep` (data 512 levels deep or more in the player's file). For ports; new mods use attachments. |
 | `host.item_from_snbt(snbt)` | The stack an SNBT item compound stands for, read as a saved item is: `{id:"minecraft:stone",count:3,components:{...}}` (`count` 1 when missing). Returns `None` for text that is not one compound (anything but whitespace after it included), a `count` outside 1 to 99 (refused, not clamped), air and an item the world lacks. It also refuses text over 2 MiB or nested past 512 levels: that is this API's own safety bound, the one place it differs from vanilla, whose SNBT parser has no size or depth limit (deep text overflows its stack); the figures are binary NBT's limits, taken so mod-supplied text cannot overflow the parser. |
+| `host.item_to_snbt(&stack)` | The stack written as an SNBT item compound, as a saved item is and `Tag.toString` prints it; `item_from_snbt` reads it back to the same stack. Components the item has by default are left out. Returns `None` for air, an item the world lacks, a `count` outside 1 to 99, and components SNBT text cannot carry: an infinity, NaN or negative zero, text over 2 MiB, or nesting past 512 levels. |
 
 A stack in an inventory slot, the ender chest or `give_stack` keeps all its components. Mods that move inventories between servers can write back a stack read from a slot unchanged. `item_from_snbt` does not apply the item's stack or damage limits, so its result can still be refused on write with `Err(Stack(StackWriteError))`.
 
@@ -523,9 +563,9 @@ Player inventory writes use vanilla numbers: 0 to 35 main (0 to 8 hotbar),
 36 to 39 armour feet to head, 40 offhand, 41 body, 42 saddle.
 `ItemPlace::PlayerSlot` uses 100 to 103 for armour and -106 for offhand.
 The inventory menu has no slot for body or saddle. The player data writes
-(`set_inventory_slot` and `update_inventory_slot`, `set_ender_chest_slot`, `give_stack`, `set_persistent_data`)
+(`set_inventory_slot` and `update_inventory_slot`, `take_inventory`, `swap_hands`, `set_ender_chest_slot`, `give_stack`, `set_persistent_data`)
 are undone by an open transaction abort; equipment effects and overflow drops
-wait for the outermost commit.
+wait for the outermost commit. `drop_selected` is not undone: the thrown item is already an entity in the world, and putting the stack back into the slot would duplicate it.
 
 ## Scoreboard teams
 
@@ -627,6 +667,12 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+
+`level.world_uid(host)` is a stable UUID (`u128`) of a level, made when first asked and kept in `uid.dat` in the level's
+folder, so a mod can key its data by it across restarts. `host.pre_login_permission_level(uuid)` gives the permission level
+(0 to 4) a UUID holds or will get, for a `player_login` handler that has no `PlayerRef` yet; it returns `None` on a
+client and where no server is open to players.
+
 `host.create_offline_player_data(uuid, name)` writes a fresh file for a UUID that never joined, so the writes above have
 something to edit: empty inventory and ender chest, full health and food, the world's default game mode, the Overworld at
 the world spawn and `bukkit.lastKnownName` set to `name`. It refuses with `OfflinePlayerDataRefusal::Exists` when a file

@@ -56,6 +56,7 @@ fn can_attack(m: &Mob, w: &MobWorld) -> bool {
         p.alive
             && !p.spectator
             && !p.invulnerable
+            && !p.hidden
             && w.difficulty.base != 0
             && !crate::scoreboard::teams_allied(w.teams.of(Who::Mob(m.id)), w.teams.of(Who::Player))
     })
@@ -82,16 +83,28 @@ impl Goal for AttackPlayerTarget {
             return false;
         }
         self.next_scan = reduced(60);
-        let Some(p) = cx.w.selected_player() else {
-            return false;
+        // `getNearbyPlayers(attackTargeting, phantom, box.inflate(16, 64, 16))`:
+        // every player of the level in the box, highest first
+        // (`sort(comparing(getY).reversed())`, stable), and the first one it
+        // `canAttack` is its target.
+        let (at, reach) = (m.position, 16.0 + f64::from(m.width()));
+        let near = |d: Vec3| {
+            (d.x - at.x).abs() <= reach && (d.y - at.y).abs() <= 64.0 && (d.z - at.z).abs() <= reach
         };
-        let d = p.position;
-        let near = (d.x - m.position.x).abs() <= 16.0 + f64::from(m.width())
-            && (d.y - m.position.y).abs() <= 64.0
-            && (d.z - m.position.z).abs() <= 16.0 + f64::from(m.width());
-        if near && can_attack_seen(m, cx.w) {
-            m.set_ai_target(cx.w, Some(Who::Player));
-            return true;
+        let free = cx.w.player_free(m);
+        let mut list: Vec<(super::PlayerKey, f64)> =
+            cx.w.level_players()
+                .filter(|&(key, _)| free || cx.w.selected_key() == Some(key))
+                .filter(|(_, p)| near(p.position))
+                .map(|(key, p)| (key, p.position.y))
+                .collect();
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (key, _) in list {
+            if cx.w.as_player(m, key, can_attack_seen) {
+                cx.w.see_player(m, key, 0, cx.events);
+                m.set_ai_target(cx.w, Some(Who::Player));
+                return true;
+            }
         }
         false
     }
@@ -260,7 +273,7 @@ impl Goal for SweepAttack {
         // the invulnerable ability the targeting test above asks.
         let player_ok =
             cx.w.selected_player()
-                .is_some_and(|p| p.alive && !p.spectator && !p.creative);
+                .is_some_and(|p| p.alive && !p.spectator && !p.creative && !p.hidden);
         if !player_ok || m.ai.target.is_none() || !m.extra.flag {
             return false;
         }
@@ -386,17 +399,41 @@ pub fn anim(m: &Mob, s: &super::anim::State, p: &mut super::anim::Poses) {
     p.xrot("tail_base", tail);
     p.xrot("tail_tip", tail);
 }
-/// The flap sound when a wingbeat begins (`Phantom.isFlapping`).
-pub fn flap_sound(m: &Mob, events: &mut Vec<MobEvent>) {
+/// Whether a wingbeat begins this tick (`Phantom.tick`'s `anim > 0 &&
+/// nextAnim <= 0` crossing, `getUniqueFlapTickOffset` included).
+fn flap_crossing(m: &Mob) -> bool {
     let t = m.id as f32 * 3.0 + m.age as f32;
     let a = (t * 7.448_451_f32.to_radians() + std::f32::consts::PI).mcos();
     let b = ((t + 1.0) * 7.448_451_f32.to_radians() + std::f32::consts::PI).mcos();
-    if a > 0.0 && b <= 0.0 {
-        events.push(MobEvent::Sound(
+    a > 0.0 && b <= 0.0
+}
+/// The flap sound when a wingbeat begins (`Phantom.tick`'s client branch:
+/// `playLocalSound` of `PHANTOM_FLAP` at `0.95 + random * 0.05` for both
+/// volume and pitch, with no silent gate at the call site). A server's
+/// `playLocalSound` does nothing, so this is a `LocalSound` (the window's own
+/// copy hears it, guests make their own in `sync::client_tick`).
+pub fn flap_sound(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    if flap_crossing(m) {
+        let volume = 0.95 + m.random.next_float() * 0.05;
+        let pitch = 0.95 + m.random.next_float() * 0.05;
+        events.push(MobEvent::LocalSound(
             "entity.phantom.flap",
             m.center(),
-            0.95 + 0.05,
-            0.95,
+            volume,
+            pitch,
+        ));
+    }
+}
+/// The window's own copy of the flap, from the server's tick: vanilla's
+/// server draws none of the client copy's random here, so this plays at the
+/// range's midpoint and draws nothing either.
+pub fn flap_sound_server(m: &Mob, events: &mut Vec<MobEvent>) {
+    if flap_crossing(m) {
+        events.push(MobEvent::LocalSound(
+            "entity.phantom.flap",
+            m.center(),
+            0.975,
+            0.975,
         ));
     }
 }
@@ -409,6 +446,36 @@ mod dive_tests;
 mod tests {
     use super::*;
     use crate::mobs::world::{test_player, with_built_test_world};
+
+    /// `Phantom.tick`'s client branch: the flap crosses its wingbeat zero at
+    /// `id * 3 + tickCount` 36 to 37 (cos of 268 to 276 degrees, shifted by
+    /// pi), and only there plays the local flap at 0.95 to 1.0 volume and
+    /// pitch. A server copy's own tick reaches the same event as a
+    /// `LocalSound`, which guests never receive as a packet.
+    #[test]
+    fn a_wingbeat_crossing_plays_the_local_flap() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let phantom = std::sync::Arc::make_mut(&mut kind);
+        phantom.id = "minecraft:phantom".into();
+        phantom.species = Species::Phantom;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.age = 33;
+        let mut events = Vec::new();
+        flap_sound(&mut m, &mut events);
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            MobEvent::LocalSound("entity.phantom.flap", _, volume, pitch) => {
+                assert!((0.95..1.0).contains(volume), "{volume}");
+                assert!((0.95..1.0).contains(pitch), "{pitch}");
+            }
+            other => panic!("expected the local flap, got {other:?}"),
+        }
+        // The tick before the crossing: no wingbeat begins.
+        m.age = 10;
+        events.clear();
+        flap_sound(&mut m, &mut events);
+        assert!(events.is_empty(), "{events:?}");
+    }
 
     /// The press geometry shared by the pane tests (#4928): a pane wall at
     /// x=2 (its post spans x 2.4375..2.5625), the player pressed against its
@@ -480,7 +547,7 @@ mod tests {
                 assert!(
                     events
                         .iter()
-                        .any(|e| matches!(e, MobEvent::AttackPlayer(_, _))),
+                        .any(|e| matches!(e, MobEvent::AttackPlayer(..))),
                     "the swoop should bite through the pane: {events:?}"
                 );
             }),

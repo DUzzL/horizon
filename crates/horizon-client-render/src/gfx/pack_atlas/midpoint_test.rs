@@ -7,11 +7,13 @@ use wgpu::util::DeviceExt;
 #[test]
 fn mid_tex_coord_follows_each_quads_mapped_corners() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+    else {
+        return;
+    };
     eprintln!("midpoint probe adapter: {:?}", adapter.get_info());
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -26,6 +28,7 @@ fn mid_tex_coord_follows_each_quads_mapped_corners() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     let atlas = PackAtlas::new(&device, &mut encoder, &[texture], 5, 5, 16).unwrap();
@@ -128,11 +131,9 @@ fn mid_tex_coord_follows_each_quads_mapped_corners() {
 #[test]
 fn flat_draws_map_uvs_onto_a_stitched_sprite() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let array = super::tests::upscaled_array(&device, &queue, &[2, 4, 1]);
     let mut encoder = device.create_command_encoder(&Default::default());
     let atlas =
@@ -184,11 +185,9 @@ fn flat_draws_map_uvs_onto_a_stitched_sprite() {
 /// corners must land on its own [7, 9] x [6, 8] pixels of it, and `mc_midTexCoord` on its middle.
 #[test]
 fn a_small_elements_flat_uvs_cover_its_own_sprite_region() {
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     // The flame's UVs, as the model asks for them.
     let uv = [
         [7. / 16., 6. / 16.],
@@ -288,11 +287,9 @@ fn a_small_elements_flat_uvs_cover_its_own_sprite_region() {
 #[test]
 fn terrain_vertices_go_down_to_the_32768th_below_them() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -306,6 +303,7 @@ fn terrain_vertices_go_down_to_the_32768th_below_them() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     let atlas = PackAtlas::new(&device, &mut encoder, &[texture], 1, 1, 16).unwrap();
@@ -366,11 +364,9 @@ fn terrain_vertices_go_down_to_the_32768th_below_them() {
 fn compact_records_feed_a_pack_the_vertices_they_hold() {
     let _gpu = crate::gfx::test_gpu::lock();
     use crate::mesher::packed;
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -384,6 +380,7 @@ fn compact_records_feed_a_pack_the_vertices_they_hold() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut atlas = PackAtlas::new(&device, &mut encoder, &[texture], 1, 1, 16).unwrap();
@@ -808,6 +805,7 @@ fn sample_page(
         format: wgpu::TextureFormat::Rgba32Uint,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

@@ -22,7 +22,7 @@ use horizon_client::{
 };
 use horizon_core::geometry::{Aabb, Vec3};
 use serde_json::Value;
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 struct ItemEntityDraw<'a> {
     item: &'a horizon_client::entities::ItemEntity,
@@ -473,6 +473,7 @@ impl Game<'_> {
             .dim_environment()
             .sample(&horizon_client::environment::Sample {
                 day_time: self.world.day_time,
+                clock: Some(&|name| self.named_clock_time(name)),
                 ..Default::default()
             });
         LevelState {
@@ -620,7 +621,9 @@ impl Game<'_> {
                 .is_none_or(|c| c.rules.global.use_glint);
             if !glint.vanilla && (gui || !pack_keeps) {
                 for layer in &mut state.layers {
-                    layer.foil = horizon_assets::item_model::FoilType::None;
+                    if !layer.nested {
+                        layer.foil = horizon_assets::item_model::FoilType::None;
+                    }
                 }
             }
             if gui && !glint.is_empty() {
@@ -883,31 +886,37 @@ impl Game<'_> {
         });
         true
     }
-    /// `ItemEntityRenderer.submit` for every dropped item.
-    pub(super) fn dropped_item_geometry(
-        &self,
+    /// `ItemEntityRenderer.submit`: one shared setup, a Ground reader per run.
+    pub(super) fn dropped_item_geometry<'a>(
+        &'a self,
         camera: glam::DVec3,
         alpha: f64,
-        out: &mut Vec<Vertex>,
-    ) {
-        if self.dropped.is_empty() {
-            return;
-        }
-        let live = self.dropped.iter().map(|item| {
+        layers: &'a mut Vec<horizon_client::item_render::LayerRender>,
+    ) -> impl FnMut(
+        &horizon_client::entities::ItemEntity,
+        &mut Vec<Vertex>,
+        &mut Option<item_render::StaticDisplayCache<'a>>,
+    ) + 'a {
+        let renderer = super::native_entity_renderers::item_renderer();
+        let mut draw = self.item_entity_geometry(camera, layers, renderer);
+        move |item, out, cache| {
             let (p, q) = (item.previous, item.position);
             let at = [
                 p.x + (q.x - p.x) * alpha,
                 p.y + (q.y - p.y) * alpha,
                 p.z + (q.z - p.z) * alpha,
             ];
-            ItemEntityDraw {
-                item,
-                at,
-                partial: alpha as f32,
-                entity: true,
-            }
-        });
-        self.item_entity_geometry(camera, live, out);
+            draw(
+                ItemEntityDraw {
+                    item,
+                    at,
+                    partial: alpha as f32,
+                    entity: true,
+                },
+                out,
+                cache,
+            );
+        }
     }
 
     pub(super) fn pickup_item_geometry(
@@ -919,6 +928,7 @@ impl Game<'_> {
         if self.pickups.live.is_empty() {
             return;
         }
+        // Pickup particles are not item entities: no registered renderer is consulted.
         // ItemPickupParticle: the render state extracted at partial tick 1.
         let taken = self.pickups.live.iter().filter_map(|p| match &p.taken {
             super::pickups::Taken::Item(item) => Some(ItemEntityDraw {
@@ -929,19 +939,32 @@ impl Game<'_> {
             }),
             _ => None,
         });
-        self.item_entity_geometry(camera, taken, out);
+        let mut taken = taken.peekable();
+        if taken.peek().is_some() {
+            let mut layers = Vec::new();
+            let mut draw = self.item_entity_geometry(camera, &mut layers, None);
+            let mut cache = self
+                .pack
+                .item_renderer
+                .static_cache_for(DisplayContext::Ground);
+            for item in taken {
+                draw(item, out, &mut cache);
+            }
+        }
     }
 
     fn item_entity_geometry<'a>(
-        &self,
+        &'a self,
         camera: glam::DVec3,
-        items: impl Iterator<Item = ItemEntityDraw<'a>>,
-        out: &mut Vec<Vertex>,
-    ) {
-        let mut items = items.peekable();
-        if items.peek().is_none() {
-            return;
-        }
+        scratch_layers: &'a mut Vec<item_render::LayerRender>,
+        renderer: Option<
+            Arc<super::native_entity_renderers::Resolved<dyn mod_api::EntityRenderer>>,
+        >,
+    ) -> impl FnMut(
+        ItemEntityDraw<'_>,
+        &mut Vec<Vertex>,
+        &mut Option<item_render::StaticDisplayCache<'a>>,
+    ) + 'a {
         // Entity.shouldRenderAtSqrDistance for the item's 0.25 box: 16 blocks
         // times the view scale (32 at render distance 16), from its current
         // position. A pickup particle is not an entity and keeps 64 blocks.
@@ -950,19 +973,16 @@ impl Game<'_> {
         let skinning = self.skinning();
         let lights = diffuse_lights(self.dim == Dim::Nether);
         let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
-        let mut static_cache = self
-            .pack
-            .item_renderer
-            .static_cache_for(DisplayContext::Ground);
-        let mut scratch_layers: Vec<item_render::LayerRender> = Vec::new();
-        for ItemEntityDraw {
-            item,
-            at,
-            partial,
-            entity,
-        } in items
-        {
+        move |ItemEntityDraw {
+                  item,
+                  at,
+                  partial,
+                  entity,
+              },
+              out,
+              static_cache| {
             let entity_start = out.len();
+            self.mark_entity(out.len(), "minecraft:item");
             self.mark_motion(entity_start, (2 << 32) | u64::from(item.id));
             let q = item.position;
             let pos = glam::DVec3::from_array(at) - camera;
@@ -972,15 +992,88 @@ impl Game<'_> {
                 pos.length_squared() > 64.0 * 64.0
             };
             if far {
-                continue;
+                return;
             }
             // EntityRenderer.shouldRender: the item's 0.25 box, grown by 0.5,
             // in the view frustum. Checked before its model is resolved.
             if entity && let Some(view) = &self.view_frustum {
                 let (lo, hi) = dropped_item_cull_box(glam::DVec3::from_array(at), camera);
                 if !view.intersects(lo, hi) {
-                    continue;
+                    return;
                 }
+            }
+            if entity && let Some(resolved) = renderer.as_ref().filter(|r| !r.is_failed()) {
+                // The box decision, as a frame's route takes before its renderer: no model
+                // is resolved for an item a mod draws, so its bounds are the fallback
+                // envelope. That envelope must not pre-cull replacement geometry, which
+                // can extend past the vanilla item bounds: a hidden verdict only asks
+                // for the submitted vertices to be occlusion-checked instead
+                // (`finish_entity_occlusion` below). A renderer already marked failed is
+                // excluded above, so its items take the vanilla path below.
+                let culling = match self.entity_cull_decision(item, f64::from(partial)) {
+                    EntityCullDecision::Hidden => EntityCullDecision::CheckVertices,
+                    decision => decision,
+                };
+                let age = item.age as f32 + partial;
+                // `EntityRenderer.getPackedLightCoords`, as the vanilla path below packs it:
+                // lit from the block its eye probe is in, at 15 block light while it burns.
+                let probe = [
+                    at[0],
+                    at[1] + horizon_client::entities::ItemEntity::EYE_HEIGHT,
+                    at[2],
+                ];
+                let packed = item.render_light(self.world.light(
+                    probe[0].floor() as i32,
+                    probe[1].floor() as i32,
+                    probe[2].floor() as i32,
+                ));
+                let mut entity_state: mod_api::EntityRenderState =
+                    mod_api::__private::built::EntityRenderState {
+                        id: item.id,
+                        partial,
+                        age,
+                        yaw: item.rotation[0],
+                        pitch: item.rotation[1],
+                        living: None,
+                        item: Some(
+                            mod_api::__private::built::ItemRenderState {
+                                stack: item.stack.try_into_api().ok(),
+                                bob_offset: item.bob_offset,
+                                despawn_in: item_despawn_in(item.age, partial),
+                            }
+                            .into(),
+                        ),
+                        values: Default::default(),
+                    }
+                    .into();
+                if let Some(entity_ref) = self.entity(item.id) {
+                    super::native_entity_render_state_modifiers::apply(
+                        self,
+                        entity_ref,
+                        "minecraft:item",
+                        &mut entity_state,
+                    );
+                }
+                self.mark_material(entity_start, &item.stack.item, EntityKind::Item);
+                let posed = self.posed_vertices();
+                if self.mod_entity_renderer_geometry(
+                    resolved,
+                    &entity_state,
+                    pos,
+                    at.map(|x| x.floor() as i32),
+                    packed,
+                    out,
+                ) {
+                    if let Some(rgb) = self.thing_outline(item.id, "minecraft:item") {
+                        self.mark_outline(&out[entity_start..], rgb);
+                    } else {
+                        self.finish_entity_occlusion(culling, item, out, entity_start);
+                    }
+                    self.lit_item(entity_start..out.len(), posed);
+                    return;
+                }
+                // It failed: the guarded draw dropped what it drew and disabled it until
+                // resources reload, so this item falls through to the vanilla draw below.
             }
             // Fast path: plain stack with a statically classified item model — avoids `owner_at`,
             // `LevelState`, `StackView`, `Vec<LayerRender>`, per-item locks, and `bounding_box()`.
@@ -993,7 +1086,7 @@ impl Game<'_> {
                     .and_then(|cache| cache.get(&item.stack.item))
             {
                 if cached.state.is_empty() {
-                    continue;
+                    return;
                 }
                 (
                     &cached.state,
@@ -1009,11 +1102,11 @@ impl Game<'_> {
                     Some(&owner),
                     item.id as i32,
                     CitHand::Main,
-                    std::mem::take(&mut scratch_layers),
+                    std::mem::take(scratch_layers),
                 );
                 if resolved.is_empty() {
-                    scratch_layers = resolved.layers;
-                    continue;
+                    *scratch_layers = resolved.layers;
+                    return;
                 }
                 let bbox = resolved.bounding_box();
                 let hdr = (resolved.hdr_tier, resolved.hdr_light);
@@ -1091,11 +1184,11 @@ impl Game<'_> {
             });
             if culling.is_some_and(|decision| decision.hides_entity()) {
                 if let Some(owned) = dynamic_state {
-                    scratch_layers = owned.layers;
+                    *scratch_layers = owned.layers;
                 }
-                continue;
+                return;
             }
-            // Past every `continue`: a skipped item's mark would name the next run's start. A
+            // Past every early return: a skipped item's mark would name the next run's start. A
             // pickup's flying item is a particle, which keeps Horizon's lighting.
             if entity {
                 self.mark_material(entity_start, &item.stack.item, EntityKind::Item);
@@ -1126,12 +1219,16 @@ impl Game<'_> {
                 self.lit_item(entity_start..out.len(), posed);
             }
             if let Some(owned) = dynamic_state {
-                scratch_layers = owned.layers;
+                *scratch_layers = owned.layers;
             }
         }
     }
 }
-
+/// Ticks until an item entity of `age` is discarded at age 6000, the partial tick included,
+/// clamped at 0; none at age -32768, which never increments and never despawns.
+fn item_despawn_in(age: i32, partial: f32) -> Option<f32> {
+    (age != i16::MIN as i32).then(|| (6000.0 - (age as f32 + partial)).max(0.0))
+}
 /// `EntityRenderer.shouldRender`'s box for a dropped item, in camera space:
 /// `EntityRenderer.getBoundingBoxForCulling(entity, partialTick)` is
 /// `Entity.getInterpolatedBoundingBox(partialTick)` - the item's 0.25 box at
@@ -1165,10 +1262,10 @@ fn item_crash_details(stack: &ItemStack, foil: bool) -> [(&'static str, String);
         // Vanilla's `DataComponentMap.toString`: `{}` when default.
         (
             "Item Components",
-            stack.extra.as_ref().map_or_else(
-                || "{}".to_string(),
-                |extra| format!("{extra:?}"),
-            ),
+            stack
+                .extra
+                .as_ref()
+                .map_or_else(|| "{}".to_string(), |extra| format!("{extra:?}")),
         ),
         ("Item Foil", foil.to_string()),
     ]
@@ -1218,6 +1315,16 @@ mod tests {
     use super::*;
     use mod_api::ClientHost;
     use serde_json::json;
+
+    #[test]
+    fn item_despawn_in_counts_down_to_the_6000_tick_discard() {
+        assert_eq!(item_despawn_in(0, 0.0), Some(6000.0));
+        assert_eq!(item_despawn_in(5999, 0.5), Some(0.5));
+        assert_eq!(item_despawn_in(6000, 0.0), Some(0.0));
+        assert_eq!(item_despawn_in(7000, 0.0), Some(0.0));
+        assert_eq!(item_despawn_in(-6000, 0.0), Some(12000.0));
+        assert_eq!(item_despawn_in(-32768, 0.5), None);
+    }
 
     /// The resolver skips a mod that leaves `item_model_property` at its default;
     /// a mod that implements it is asked on every resolve.
@@ -1658,13 +1765,12 @@ mod tests {
         // `mod_api` here is the vocab alias: its crash writes go nowhere
         // until the platform backend is installed, which entering a mod
         // call through the platform does (once, process-wide).
-        let _call = mod_platform::content::crash::enter_native_mod(
-            mod_platform::content::crash::ModCall {
+        let _call =
+            mod_platform::content::crash::enter_native_mod(mod_platform::content::crash::ModCall {
                 id: "example:item-draw",
                 hook: "test",
                 part: None,
-            },
-        );
+            });
         let stack = ItemStack::new("minecraft:diamond", 5);
         assert_eq!(
             item_crash_details(&stack, true),

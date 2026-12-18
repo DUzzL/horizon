@@ -1,3 +1,4 @@
+mod anticheat_lag_alerts_tests;
 mod anticheat_stream_tests;
 mod block_send_bench;
 mod bundle_sound_tests;
@@ -37,12 +38,13 @@ mod terrain_send_bench;
 mod terrain_view_tests;
 mod timer_stall_tests;
 mod unanswered_teleport_tests;
+mod vanish_leaks_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
 use crate::lan::{Body, Holding, Joined, PlayerSender, flush_all};
 use std::sync::{Arc, atomic::Ordering};
 
-fn add_broadcast_test_guest(
+pub(crate) fn add_broadcast_test_guest(
     hub: &mut Hub,
     conn: u32,
 ) -> std::sync::mpsc::Receiver<crate::lan::Out> {
@@ -240,7 +242,7 @@ fn client_update_fields_reach_every_viewer_once_and_wait_without_viewers() {
     );
     let states = ["minecraft:air", "test:machine"].map(|n| (Arc::<str>::from(n), false, None));
     hub.encoder = ChunkEncoder::with_types(states, &builtin, &[], &[], Some(&types));
-    hub.encoder.mod_update_tag = Some(|_, entity| {
+    hub.encoder.mod_update_tag = Some(|_, _, entity| {
         BUILT.fetch_add(1, Ordering::Relaxed);
         Some(entity.nbt.clone())
     });
@@ -375,6 +377,146 @@ fn a_glide_ended_this_tick_reaches_its_client_a_tick_later() {
     );
 }
 
+/// A mod-held pose (`EntityRef::set_pose` with `hold`) outranks the glide-end delay in
+/// `own_pose`: landing from a glide while held publishes the held pose (what the watchers
+/// already see), not one tick of `FallFlying`, and the glide-end marker is still consumed.
+#[test]
+fn a_held_pose_outranks_the_glide_end_pose_for_its_owner() {
+    use crate::pose::Pose;
+    fn data(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<(u8, Value)> {
+        let mut sent = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            if let C::SetEntityData(p) = C::decode(id, r.rest()).unwrap() {
+                sent.extend(
+                    p.values
+                        .into_iter()
+                        .filter(|(i, _, _)| *i == 0 || *i == 6)
+                        .map(|(i, _, v)| (i, v)),
+                );
+            }
+        }
+        sent
+    }
+    let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.local/horizon-client")
+                .join(horizon_core::VANILLA_VERSION)
+        });
+    if !root.join("movement-properties.nbt").exists() {
+        return;
+    }
+    let assets = crate::assets::Assets::load(&root).unwrap();
+    let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+    let mut body =
+        crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO).unwrap();
+    body.set_held_pose(Pose::Crouching, true).unwrap();
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.motion = Some(Box::new(body)));
+    hub.sync_player_state(0);
+    let _ = data(&rx);
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.guests.update(0, |g| g.end_glide());
+    hub.sync_player_state(0);
+    // The shared fall-flying flag still shows for the landing tick (vanilla's delayed glide
+    // end, as in `a_glide_ended_this_tick_reaches_its_client_a_tick_later`), but no pose
+    // packet follows it: the pose stays the held Crouching the watchers already see.
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(-128))],
+        "no FallFlying pose interlude for a held pose"
+    );
+    assert_eq!(hub.guests[0].sent_pose, Pose::Crouching);
+    hub.sync_player_state(0);
+    assert_eq!(
+        data(&rx),
+        [(0, Value::Byte(0))],
+        "the flag clears a tick later"
+    );
+    assert!(
+        !hub.guests[0].glide_end_unsent,
+        "the glide-end marker was consumed"
+    );
+}
+
+/// `fill_player_state` (the live watcher path used by `track_entities`) gives a mod-held
+/// pose precedence over the unheld desired pose, including holding `Standing` while swimming.
+#[test]
+fn fill_player_state_publishes_held_pose_ahead_of_desired_pose() {
+    use crate::pose::Pose;
+    let pose_meta = |flags: (bool, bool, bool), body: BodyFlags| -> Option<i32> {
+        let mut state = EntityState::default();
+        Hub::fill_player_state(
+            &mut state,
+            [0.0; 3],
+            (0.0, 0.0, 0.0),
+            true,
+            flags,
+            body,
+            0,
+            None,
+            0,
+            1,
+            20.0,
+        );
+        state.meta.into_iter().find_map(|(idx, ser, val)| {
+            (idx == 6 && ser == serializer::POSE)
+                .then_some(val)
+                .and_then(|v| match v {
+                    Value::Id(id) => Some(id),
+                    _ => None,
+                })
+        })
+    };
+
+    // Held non-standing poses reach watchers even when the guest is not in a bed/gliding/riptide.
+    for held in [Pose::Sleeping, Pose::FallFlying, Pose::SpinAttack] {
+        assert_eq!(
+            pose_meta(
+                (false, false, false),
+                BodyFlags {
+                    held_pose: Some(held),
+                    ..BodyFlags::default()
+                },
+            ),
+            Some(held.id()),
+            "watchers should see held {held:?}"
+        );
+    }
+
+    // Held Standing suppresses an unheld Swimming/Crouching pose (default 0 is omitted).
+    assert_eq!(
+        pose_meta(
+            (true, false, false),
+            BodyFlags {
+                swimming: true,
+                held_pose: Some(Pose::Standing),
+                ..BodyFlags::default()
+            },
+        ),
+        None,
+        "held Standing should override swimming/sneaking"
+    );
+
+    // Without a hold, desired pose still applies.
+    assert_eq!(
+        pose_meta(
+            (false, false, false),
+            BodyFlags {
+                swimming: true,
+                ..BodyFlags::default()
+            },
+        ),
+        Some(Pose::Swimming.id()),
+    );
+}
+
 #[test]
 fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     use crate::pose::Pose;
@@ -505,8 +647,8 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
     hub.sync_player_state(0);
     assert_eq!(
         drain(&rx).0,
-        [pose(Pose::Crouching)],
-        "KEEP_NONE reset makes the actual crouch dirty again"
+        [flags(2), pose(Pose::Crouching)],
+        "KEEP_NONE reset makes the actual flags and crouch dirty again"
     );
     hub.sync_player_state(0);
     assert!(drain(&rx).0.is_empty());
@@ -514,7 +656,7 @@ fn self_pose_wire_lifecycle_preserves_existing_publishers() {
 
 /// A hub with one placed guest, the speed effect registered, and what the
 /// guest is sent.
-fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
+pub(in crate::lan) fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:mob_effect".to_string(),
@@ -947,6 +1089,56 @@ fn hub_with_sync(sync: SyncData) -> (Hub, std::sync::mpsc::Receiver<crate::lan::
     bob.dimension = "minecraft:overworld".into();
     hub.guests.push(bob);
     (hub, rx)
+}
+
+/// `handleDebugSubscriptionRequest` → `ServerPlayer.requestDebugSubscriptions`,
+/// then `ServerPlayer.debugSubscriptions`' permission gate, wholesale
+/// replacement, and the disconnect prune (`ServerDebugSubscribers.tick`).
+#[test]
+fn debug_subscription_requests_register_gate_replace_and_unregister() {
+    use horizon_protocol::packets::play::debug_subscription::*;
+    let (mut hub, _rx) = hub_with_a_guest();
+    // The guest (conn 1, no permissions) asks for tick time and pois, with
+    // a duplicate: stored once, as a set.
+    hub.request_debug_subscriptions(1, &[DEDICATED_SERVER_TICK_TIME, POIS, POIS]);
+    assert_eq!(
+        hub.guests[0].debug_subscriptions,
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    // Without the permissions the gated view is empty and no emitter sees
+    // a subscriber, exactly as debugSubscriptions() returns Set.of().
+    assert!(hub.debug_subscriptions(&hub.guests[0]).is_empty());
+    assert!(
+        hub.debug_subscriber_conns(DEDICATED_SERVER_TICK_TIME)
+            .is_empty()
+    );
+    assert!(!hub.has_debug_subscriber(POIS));
+
+    // An op (permission level 2) sees its subscriptions.
+    hub.guests.update(0, |g| g.permission = 2);
+    assert_eq!(
+        hub.debug_subscriptions(&hub.guests[0]),
+        [DEDICATED_SERVER_TICK_TIME, POIS]
+    );
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+    assert!(hub.has_debug_subscriber(DEDICATED_SERVER_TICK_TIME));
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
+
+    // The integrated owner is allowed at level 0 too.
+    hub.guests.update(0, |g| g.permission = 0);
+    hub.singleplayer_owner = Some(1);
+    assert_eq!(hub.debug_subscriber_conns(POIS), [1]);
+
+    // A second request replaces the set wholesale.
+    hub.request_debug_subscriptions(1, &[RAIDS]);
+    assert!(hub.debug_subscriber_conns(POIS).is_empty());
+    assert_eq!(hub.debug_subscriber_conns(RAIDS), [1]);
+
+    // Disconnect unregisters: the leaving guest's set is cleared and no
+    // subscriber remains.
+    let gone = hub.remove_guest(0, "disconnect");
+    assert!(gone.debug_subscriptions.is_empty());
+    assert!(hub.debug_subscriber_conns(RAIDS).is_empty());
 }
 
 /// #20418/#19251: a login whose profile already has a participating guest
@@ -1463,6 +1655,134 @@ fn a_shared_flag_cleared_after_a_level_change_reaches_the_player() {
     assert_eq!(shared_flags_sent(&rx), [0]);
 }
 
+#[test]
+fn a_delayed_credits_respawn_republishes_data_and_starts_fresh_grace() {
+    use crate::lan::guest::{ARRIVAL_GRACE, LOADING_GRACE};
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.score = 10;
+        g.sneaking = true;
+        g.stuck = (3, 1);
+    });
+    let published = || {
+        rx.try_iter()
+            .filter_map(|out| {
+                let crate::lan::Out::Packet(body) = out else {
+                    return None;
+                };
+                let mut r = horizon_protocol::buf::Reader::new(&body);
+                let C::SetEntityData(p) = C::decode(r.varint().unwrap(), r.rest()).ok()? else {
+                    return None;
+                };
+                Some(p.values)
+            })
+            .flatten()
+            .filter(|(index, _, _)| matches!(index, 0 | 12 | 13 | 18))
+            .collect::<Vec<_>>()
+    };
+    hub.sync_player_state(0);
+    let initial = published();
+    assert_eq!(
+        initial,
+        [
+            (0, serializer::BYTE, Value::Byte(2)),
+            (12, serializer::INT, Value::Int(3)),
+            (13, serializer::INT, Value::Int(1)),
+            (18, serializer::INT, Value::Int(10)),
+        ]
+    );
+    let at = [0.5, 125.0, 0.5];
+    hub.begin_credits_respawn(0, at);
+    hub.ticks += 400;
+    let landed = hub.ticks;
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut floor_at(0),
+        entities: &[],
+        next_entity: &mut 2,
+        spawn: at,
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &crate::worldborder::WorldBorder::default(),
+        streaming: None,
+    };
+    hub.respawn(0, at, None, &ctx);
+    hub.sync_player_state(0);
+    assert_eq!(published(), initial);
+    hub.sync_player_state(0);
+    assert!(published().is_empty());
+    // Isolate each deadline: first the unsent chunk, then loading alone.
+    hub.guests.update(0, |g| g.loading = false);
+    hub.ticks = landed + ARRIVAL_GRACE - 1;
+    assert!(hub.hover_excused(&hub.guests[0], at));
+    hub.ticks += 1;
+    assert!(!hub.hover_excused(&hub.guests[0], at));
+    hub.guests.update(0, |g| g.loading = true);
+    hub.ticks = landed + LOADING_GRACE - 1;
+    assert!(hub.hover_excused(&hub.guests[0], at));
+    hub.ticks += 1;
+    assert!(!hub.hover_excused(&hub.guests[0], at));
+}
+
+#[test]
+fn a_level_change_during_staged_credits_sends_keep_one_respawn() {
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.score = 10;
+        g.sent_score = 10;
+        g.sent_shared = 2;
+        g.sent_skin = 0x7f;
+    });
+    let at = [0.5, 125.0, 0.5];
+    hub.begin_credits_respawn(0, at);
+    while rx.try_recv().is_ok() {}
+
+    hub.set_dimension("minecraft:the_nether");
+    let dest = [10.5, 64.0, 20.5];
+    let ctx = TickCtx {
+        sea_level: 63,
+        world: &mut floor_at(0),
+        entities: &[],
+        next_entity: &mut 2,
+        spawn: dest,
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &crate::worldborder::WorldBorder::default(),
+        streaming: None,
+    };
+    hub.change_level(0, dest, 90.0, Some(15.0), false, 0, &ctx);
+
+    let g = &hub.guests[0];
+    assert!(!g.credits_pending);
+    assert_eq!(g.dimension.as_str(), "minecraft:the_nether");
+    assert_eq!((g.sent_score, g.sent_shared, g.sent_skin), (0, 0, 0));
+    let mut respawns = Vec::new();
+    while let Ok(out) = rx.try_recv() {
+        let crate::lan::Out::Packet(body) = out else {
+            continue;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        if let Ok(C::Respawn(p)) = C::decode(r.varint().unwrap(), r.rest()) {
+            respawns.push(p.keep);
+        }
+    }
+    assert_eq!(respawns, [1]);
+}
+
 /// A mod menu whose part keeps it open (`menu_still_valid`) still closes
 /// when its player changes level or respawns: those close it without
 /// asking `stillValid` (`ServerPlayer.closeContainer`).
@@ -1477,6 +1797,7 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
             inputs: vec![],
             links: None,
             crafting: None,
+            player_equipment: false,
         }));
     let (mut hub, _rx) = hub_with_a_guest();
     let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
@@ -1532,6 +1853,94 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
     open(&mut hub);
     hub.respawn(0, [0.5, 64.0, 0.5], None, &ctx);
     assert!(hub.guests[0].menu.is_none());
+}
+
+#[test]
+fn a_mod_menus_equipment_slots_show_the_guests_armour_and_off_hand() {
+    let mod_type: &'static crate::containers::ModMenuType =
+        Box::leak(Box::new(crate::containers::ModMenuType {
+            id: "test:charger",
+            slots: 2,
+            data_slots: 0,
+            results: vec![],
+            inputs: vec![],
+            links: None,
+            crafting: None,
+            player_equipment: true,
+        }));
+    let (mut hub, rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let k = (0, 64, 40);
+    world
+        .block_entities
+        .insert(k, crate::containers::BlockEntity::Chest(vec![None; 2]));
+    hub.guests.update(0, |g| {
+        g.armor[0] = Some(ItemStack::new("minecraft:diamond_helmet", 1));
+        g.armor[3] = Some(ItemStack::new("minecraft:diamond_boots", 1));
+        g.offhand = Some(ItemStack::new("minecraft:shield", 1));
+        g.menu = Some(super::super::menu::Menu {
+            window: 1,
+            kind: 2,
+            pos: Some(k),
+            slots: super::super::menu::Slots::Block(k),
+            size: 2,
+            state: 0,
+            sent: Vec::new(),
+            drag: None,
+            sent_data: Vec::new(),
+            hidden: Vec::new(),
+            mod_type: Some(mod_type),
+            registry_id: "test:charger".into(),
+            craft: None,
+            links: Vec::new(),
+            asks_still_valid: false,
+            block_entity_generation: None,
+        });
+    });
+    hub.resend_menu(hub.guests[0].conn, 1, &world);
+    assert_eq!(
+        hub.view_slot(0, &world, 38).as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(hub.view_slot(0, &world, 39), None);
+    assert_eq!(hub.view_slot(0, &world, 40), None);
+    assert_eq!(
+        hub.view_slot(0, &world, 41).as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        hub.view_slot(0, &world, 42).as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
+    // Snapshot sent all 43 slots and marked the inventory menu's armour & offhand as told.
+    assert!(rx.try_recv().is_ok());
+    let sent = &hub.guests[0].menu.as_ref().unwrap().sent;
+    assert_eq!(sent.len(), 43);
+    assert_eq!(hub.guests[0].menu.as_ref().unwrap().slot_count(), 43);
+    assert_eq!(
+        sent[38].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(
+        sent[41].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        sent[42].as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[5].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_helmet")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[8].as_ref().map(|s| &*s.item),
+        Some("minecraft:diamond_boots")
+    );
+    assert_eq!(
+        hub.guests[0].menu_sent[45].as_ref().map(|s| &*s.item),
+        Some("minecraft:shield")
+    );
 }
 
 /// `ServerGamePacketListenerImpl.forceSendPlayerSupportBlocks`: a client that says it stands
@@ -3629,6 +4038,37 @@ fn the_watch_trio_follows_each_sent_chunk() {
     });
 }
 
+/// On the in-process connection an acknowledgement can span client frames,
+/// even though there is no network to wait for. A loopback socket is still
+/// a network guest and must be able to ask for one column at a time.
+#[test]
+fn slow_batch_feedback_only_paces_socket_guests() {
+    let mut world = floor_at(0);
+    let socket = "127.0.0.1:25565".parse().unwrap();
+    for (address, chunks_per_tick, expected) in [
+        (crate::lan::conn::MEMORY_ADDRESS, 0.25, 4),
+        (socket, 0.25, 1),
+        (socket, 2.0, 2),
+    ] {
+        let (mut hub, _rx) = hub_with_a_guest();
+        hub.ticks = 3;
+        hub.guests.update(0, |g| {
+            g.address = address;
+            g.loaded = true;
+            g.chunk_queue = vec![(0, 0), (-1, 0), (0, -1), (-1, -1)];
+            g.unacknowledged = 1;
+        });
+        assert!(hub.next_batch(0, &world, None).is_none());
+        tick_packet(
+            &mut hub,
+            &mut world,
+            S::ChunkBatchReceived(play::ChunkBatchReceived { chunks_per_tick }),
+        );
+        let batch = hub.next_batch(0, &world, None).expect("ack frees a batch");
+        assert_eq!(batch.near.len(), expected, "{address}");
+    }
+}
+
 /// A single-player memory connection sends every ready view column before
 /// `PlayerLoaded`. After that, on a respawn, and for a socket guest, the
 /// batch is `chunks_per_tick` again (64). An unlit column stays out, and
@@ -3766,6 +4206,31 @@ fn memory_connection_first_view_sends_every_ready_column() {
         "an empty queue sends nothing"
     );
 }
+#[test]
+fn a_late_teleport_accept_cannot_interrupt_the_credits_landing() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.teleport(0, Some([5.0, 70.0, 5.0]));
+    let id = hub.guests[0].teleport_counter;
+    let at = [10.5, 140.0, 11.5];
+    hub.begin_credits_respawn(0, at);
+    tick_packet(
+        &mut hub,
+        &mut floor_at(0),
+        S::AcceptTeleportation(play::AcceptTeleportation {
+            id,
+            x: 5.0,
+            y: 70.0,
+            z: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        }),
+    );
+    let g = &hub.guests[0];
+    assert!(g.left_reason.is_empty());
+    assert_eq!(g.position, at);
+    assert!(g.credits_pending && g.awaiting_teleport.is_none());
+}
+
 /// `ServerGamePacketListenerImpl.handleAcceptTeleportPacket`: an accept whose id is
 /// the last teleport's (`awaitingTeleport`) while none is awaited any more
 /// (`awaitingPositionFromClient` is null) disconnects with
@@ -4059,6 +4524,207 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert!(hub.guests[0].awaiting_teleport.is_some());
     assert!(hub.guests[0].left_reason.is_empty());
 }
+/// A skin applied to the player's own view: their own list entry goes out removed and added again,
+/// and only for a placed player.
+#[test]
+fn a_player_is_sent_their_own_list_entry_again_to_see_a_new_skin() {
+    use horizon_protocol::ids::play::clientbound as id;
+    let (mut hub, rx) = hub_with_a_guest();
+    let _ = rx.try_iter().count();
+    assert!(hub.resend_own_profile(1));
+    let sent: Vec<i32> = rx
+        .try_iter()
+        .filter_map(|out| match out {
+            crate::lan::Out::Packet(body) => horizon_protocol::buf::Reader::new(&body)
+                .varint()
+                .ok()
+                .filter(|&p| p == id::PLAYER_INFO_REMOVE || p == id::PLAYER_INFO_UPDATE),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [id::PLAYER_INFO_REMOVE, id::PLAYER_INFO_UPDATE]);
+    assert!(!hub.resend_own_profile(2), "no such player");
+    hub.guests.update(0, |g| g.placed = false);
+    assert!(!hub.resend_own_profile(1), "not placed yet");
+    assert_eq!(rx.try_iter().count(), 0);
+}
+
+#[test]
+fn the_own_respawn_for_a_skin_names_the_level_the_player_is_in() {
+    use horizon_protocol::ids::play::clientbound as id;
+    let (mut hub, rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        g.load_timeout = 0;
+        g.dimension = "minecraft:the_nether".into();
+    });
+    assert_ne!(
+        hub.config.dimension, "minecraft:the_nether",
+        "the hub follows another level"
+    );
+    assert_eq!(hub.guest_level(1).as_deref(), Some("minecraft:the_nether"));
+    let _ = rx.try_iter().count();
+    assert!(hub.resend_own_respawn(1, 32));
+    let mut named = None;
+    for out in rx.try_iter() {
+        let crate::lan::Out::Packet(body) = out else {
+            continue;
+        };
+        let mut r = horizon_protocol::buf::Reader::new(&body);
+        if r.varint().ok() == Some(id::RESPAWN) {
+            let _dimension_type = r.varint().unwrap();
+            named = Some(r.string(64).unwrap());
+        }
+    }
+    assert_eq!(named.as_deref(), Some("minecraft:the_nether"));
+}
+
+/// The permission level before a player has a handle: a connected guest's record, else the ops list.
+#[test]
+fn the_permission_level_is_known_before_the_player_is_placed() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert_eq!(hub.permission_of(1), 0);
+    hub.guests.update(0, |g| {
+        g.permission = 3;
+        g.placed = false;
+    });
+    assert_eq!(hub.permission_of(1), 3, "the record of a login under way");
+    hub.ops.insert(77, 4);
+    assert_eq!(hub.permission_of(77), 4, "an operator who is not connected");
+    assert_eq!(hub.permission_of(78), 0);
+}
+
+/// A profile name is what other clients' player list gives the player, and the real name again
+/// once it is taken away.
+#[test]
+fn a_profile_name_replaces_the_name_in_the_player_list() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let listed = |hub: &Hub| hub.player_info(1, "Bob", 0, 0).name;
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+    hub.guests
+        .update(0, |g| g.profile_name = Some("Zed".into()));
+    assert_eq!(listed(&hub).as_deref(), Some("Zed"));
+    hub.guests.update(0, |g| g.profile_name = None);
+    assert_eq!(listed(&hub).as_deref(), Some("Bob"));
+}
+
+/// A disguise is set once, changing it marks the entity for the tracker once, and clearing it
+/// does too; only the disguised entity's state is rewritten.
+#[test]
+fn a_disguise_is_marked_when_it_changes() {
+    use crate::lan::entity::EntityState;
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert!(hub.set_disguise(7, Some("minecraft:pig")));
+    assert!(!hub.set_disguise(7, Some("minecraft:pig")), "already so");
+    assert_eq!(hub.disguise_of(7), Some("minecraft:pig"));
+    assert!(hub.set_disguise(7, Some("minecraft:cow")));
+    assert_eq!(hub.disguise_dirty, [(7, hub.ticks)], "marked once");
+    let mut e = EntityState::default();
+    e.reset(1, 7, "minecraft:zombie");
+    let mut other = EntityState::default();
+    other.reset(2, 8, "minecraft:zombie");
+    let shown = hub.disguised_states([&e, &other].into_iter());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].kind, "minecraft:cow");
+    assert!(hub.set_disguise(7, None));
+    assert!(!hub.set_disguise(7, None));
+    assert_eq!(hub.disguise_of(7), None);
+    assert!(hub.disguised_states([&e].into_iter()).is_empty());
+}
+
+/// A mark whose entity is not in this dimension's pass stays for the dimension that has it.
+#[test]
+fn a_disguise_mark_stays_until_its_own_dimension_handles_it() {
+    use crate::lan::entity::EntityState;
+    let mut here = EntityState::default();
+    here.reset(1, 7, "minecraft:zombie");
+    let kept = super::disguise::not_in(&[(7, 10), (9, 10)], &[&here], 20);
+    assert_eq!(kept, [(9, 10)]);
+    assert!(super::disguise::not_in(&[(7, 10)], &[&here], 20).is_empty());
+    assert!(
+        super::disguise::not_in(&[(9, 10)], &[&here], 110).is_empty(),
+        "a mark nobody handles expires"
+    );
+}
+
+/// A camera a mod pointed at an entity follows it through a disguise change: the tracking pass
+/// removes the entity, adds it as the new kind, then points the camera at it again. Once the mod
+/// clears the camera (`None`), a later change no longer moves it.
+#[test]
+fn a_disguise_change_puts_a_mods_camera_back_on_the_entity() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:entity_type".into(),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:zombie".into(),
+            "minecraft:pig".into(),
+        ]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    hub.guests.update(0, |g| g.sent_chunks.insert((0, 0)));
+    let zombie = EntityState {
+        id: 37,
+        uuid: 37,
+        kind: "minecraft:zombie".into(),
+        position: [0.5, 64.0, 0.5],
+        ..EntityState::default()
+    };
+    let entities = [zombie];
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+    let mut next_entity = 38;
+    // The entity packets a tracking pass sent: removals, additions (id, type) and cameras.
+    let mut pass = |hub: &mut Hub| {
+        let mut ctx = TickCtx {
+            sea_level: 63,
+            world: &mut world,
+            entities: &entities,
+            next_entity: &mut next_entity,
+            spawn: [0.5, 64.0, 0.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
+            difficulty: 2,
+            difficulty_locked: false,
+            clock_rate: 1.0,
+            tick_rate: 20.0,
+            tick_frozen: false,
+            tick_steps: Default::default(),
+            collision: None,
+            border: &border,
+            streaming: None,
+        };
+        hub.track_entities(&mut ctx);
+        let mut sent = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let pid = r.varint().unwrap();
+            match C::decode(pid, r.rest()) {
+                Ok(C::RemoveEntities(p)) => sent.push(format!("remove {:?}", p.ids)),
+                Ok(C::AddEntity(p)) => sent.push(format!("add {} as {}", p.id, p.kind)),
+                Ok(C::SetCamera(p)) => sent.push(format!("camera {}", p.camera_id)),
+                _ => {}
+            }
+        }
+        sent
+    };
+    assert_eq!(pass(&mut hub), ["add 37 as 0"]);
+    hub.guests.update(0, |g| g.camera_target = Some(37));
+    assert!(hub.set_disguise(37, Some("minecraft:pig")));
+    assert_eq!(
+        pass(&mut hub),
+        ["remove [37]", "add 37 as 1", "camera 37"],
+        "removed, shown as the pig, and the camera put back on it"
+    );
+    hub.guests.update(0, |g| g.camera_target = None);
+    assert!(hub.set_disguise(37, None));
+    assert_eq!(
+        pass(&mut hub),
+        ["remove [37]", "add 37 as 0"],
+        "a cleared camera is not pointed again"
+    );
+}
 
 /// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in
 /// any case, with the players not placed and the fake players left out, and for names nobody has.
@@ -4116,10 +4782,11 @@ fn blatant_setback_discards_unconsumed_movement() {
     let (mut hub, _rx) = hub_with_a_guest();
     let mut config = horizon_anticheat::Config {
         log: String::new(),
-        strikes: String::new(),
         ..horizon_anticheat::Config::default()
     };
-    config.blatant.setback = 1.0;
+    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    config.blatant.restrict = 1.0;
+    config.blatant.min_samples = 1;
     hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
 
     let conn = hub.guests[0].conn;
@@ -4134,6 +4801,9 @@ fn blatant_setback_discards_unconsumed_movement() {
             from: trusted,
             to: reported,
             on_ground: false,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
             rests_on_ground: false,
             boundary: None,
         });
@@ -4197,10 +4867,11 @@ fn blatant_setback_keeps_the_accepted_prefix() {
     let (mut hub, _rx) = hub_with_a_guest();
     let mut config = horizon_anticheat::Config {
         log: String::new(),
-        strikes: String::new(),
         ..horizon_anticheat::Config::default()
     };
-    config.blatant.setback = 1.0;
+    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    config.blatant.restrict = 1.0;
+    config.blatant.min_samples = 1;
     hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
     hub.guests.update(0, |g| g.load_timeout = 0);
 
@@ -4257,10 +4928,11 @@ fn setback_hub() -> Hub {
     let (mut hub, _rx) = hub_with_a_guest();
     let mut config = horizon_anticheat::Config {
         log: String::new(),
-        strikes: String::new(),
         ..horizon_anticheat::Config::default()
     };
-    config.blatant.setback = 1.0;
+    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    config.blatant.restrict = 1.0;
+    config.blatant.min_samples = 1;
     hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
     hub.guests.update(0, |g| g.load_timeout = 0);
     hub
@@ -4552,10 +5224,11 @@ fn blatant_setback_keeps_a_command_teleport_pending() {
     let (mut hub, _rx) = hub_with_a_guest();
     let mut config = horizon_anticheat::Config {
         log: String::new(),
-        strikes: String::new(),
         ..horizon_anticheat::Config::default()
     };
-    config.blatant.setback = 1.0;
+    config.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    config.blatant.restrict = 1.0;
+    config.blatant.min_samples = 1;
     hub.anticheat = Some(Box::new(crate::lan::anticheat::Anticheat::new(config)));
 
     let conn = hub.guests[0].conn;

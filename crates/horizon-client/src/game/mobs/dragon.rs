@@ -531,6 +531,13 @@ pub(in crate::game) struct Dragon {
     pub(super) velocity: Vec3,
     pub yaw: f32,
     pub previous_yaw: f32,
+    /// Server living-entity state. The remote dragon is drawn from its flight history.
+    pub body_yaw: f32,
+    pub previous_body_yaw: f32,
+    pub head_yaw: f32,
+    pub previous_head_yaw: f32,
+    body_last_stable_head: f32,
+    body_head_stable_time: i32,
     yaw_accel: f32,
     pub health: f32,
     pub hurt_time: i32,
@@ -593,7 +600,7 @@ pub(in crate::game) struct Dragon {
     /// client copy's, which keeps its flaps and growls quiet. The server's
     /// dragon reads its saved `Silent` instead (`Game::dragon_silent`).
     pub(super) silent: bool,
-    random: LegacyRandom,
+    pub(super) random: LegacyRandom,
     /// The client copy's own random (`EnderDragon` on a client is a second
     /// entity with its own stream): the integrated dragon's client-only
     /// draws (the dying puff's offsets) come from here, so they never shift
@@ -808,6 +815,12 @@ impl Dragon {
             velocity: Vec3::ZERO,
             yaw,
             previous_yaw: yaw,
+            body_yaw: 0.0,
+            previous_body_yaw: 0.0,
+            head_yaw: 0.0,
+            previous_head_yaw: 0.0,
+            body_last_stable_head: 0.0,
+            body_head_stable_time: 0,
             yaw_accel: 0.0,
             health: MAX_HEALTH,
             hurt_time: 0,
@@ -846,6 +859,44 @@ impl Dragon {
             silent: false,
             random: LegacyRandom::new(seed),
             client_random: LegacyRandom::new(seed.wrapping_add(1)),
+        }
+    }
+    /// Inherited `Mob.tickHeadTurn` (`BodyRotationControl.clientTick`) with
+    /// `Mob.getMaxHeadYRot()` = 75 degrees.
+    /// Dragons do not model a mob in the first passenger seat here.
+    fn tick_body_rotation(&mut self) {
+        const ARRIVED: f64 = 2.500_000_3e-7;
+        const MAX_HEAD_Y_ROT: f32 = 75.0;
+        let dx = self.position.x - self.previous.x;
+        let dz = self.position.z - self.previous.z;
+        if dx * dx + dz * dz > ARRIVED {
+            self.body_yaw = self.yaw;
+            self.head_yaw = horizon_client::mobs::control::rotate_if_necessary(
+                self.head_yaw,
+                self.body_yaw,
+                MAX_HEAD_Y_ROT,
+            );
+            self.body_last_stable_head = self.head_yaw;
+            self.body_head_stable_time = 0;
+        } else if (self.head_yaw - self.body_last_stable_head).abs() > 15.0 {
+            self.body_head_stable_time = 0;
+            self.body_last_stable_head = self.head_yaw;
+            self.body_yaw = horizon_client::mobs::control::rotate_if_necessary(
+                self.body_yaw,
+                self.head_yaw,
+                MAX_HEAD_Y_ROT,
+            );
+        } else {
+            self.body_head_stable_time += 1;
+            if self.body_head_stable_time > 10 {
+                let t = self.body_head_stable_time - 10;
+                let fraction = (t as f32 / 10.0).clamp(0.0, 1.0);
+                self.body_yaw = horizon_client::mobs::control::rotate_if_necessary(
+                    self.body_yaw,
+                    self.head_yaw,
+                    MAX_HEAD_Y_ROT * (1.0 - fraction),
+                );
+            }
         }
     }
     /// DragonFlightHistory.record.
@@ -1460,7 +1511,7 @@ fn dragon_node_column(i: usize) -> (i32, i32) {
     )
 }
 impl Game<'_> {
-    fn fight_path(&self) -> std::path::PathBuf {
+    pub(super) fn fight_path(&self) -> std::path::PathBuf {
         horizon_client::save::dimension_dir(&self.world_root, "minecraft:the_end").join(FIGHT_FILE)
     }
     /// The saved fight, or `createDefault` with the gateways shuffled by the seed.
@@ -1552,7 +1603,11 @@ impl Game<'_> {
         })
     }
     pub(super) fn save_fight(&mut self) {
-        if !self.fight.loaded || !self.fight.dirty || self.fight.elsewhere {
+        if !self.fight.loaded
+            || !self.fight.dirty
+            || self.fight.elsewhere
+            || !self.region_write_allowed()
+        {
             return;
         }
         // A crystal found where an older file put one is saved by its UUID.
@@ -1602,7 +1657,13 @@ impl Game<'_> {
             ("data", Tag::compound(data)),
             ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         ]);
-        if horizon_client::save::write_dat(&self.fight_path(), tag).is_ok() {
+        let path = self.fight_path();
+        let ok = if self.shares_level_data() {
+            self.write_shared_fight(&path, tag)
+        } else {
+            self.region_write_allowed() && horizon_client::save::write_dat(&path, tag).is_ok()
+        };
+        if ok {
             self.fight.dirty = false;
         }
     }
@@ -2505,7 +2566,7 @@ impl Game<'_> {
     /// The dragon part under the crosshair within reach: its id and distance.
     pub(super) fn dragon_hit(&self) -> Option<(u32, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(u32, f64)> = None;
         for (id, b) in self.special_targets() {
             let (lo, hi) = (b.min_position(), b.max_position());
@@ -3032,17 +3093,16 @@ impl Game<'_> {
             }
             Phase::Dying { target, time } => {
                 // `DragonDeathPhase.doClientTick` on the integrated dragon's
-                // client copy: an explosion puff every 10 ticks through the
-                // whole dying flight, tested on the old time before the
-                // server tick's increment. The remote copy draws the same
-                // puff in `remote_dragon_phase_tick`.
+                // client copy: `time++ % 10` (the `dup_x1` bytecode leaves
+                // the old time for the test), so an explosion puff on the
+                // first dying tick and every ten after, through the whole
+                // dying flight. The remote copy draws the same puff in
+                // `remote_dragon_phase_tick`.
                 if *time % 10 == 0 {
-                    let r = &mut self.dragon.as_mut().expect("dragon").client_random;
-                    let o = [
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                        f64::from((r.next_float() - 0.5) * 4.0),
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                    ];
+                    let o = {
+                        let d = self.dragon.as_mut().expect("dragon");
+                        dying_puff_offset(&mut d.client_random)
+                    };
                     self.particles.add(
                         &ParticleOptions::simple(ParticleType::ExplosionEmitter),
                         [pos.x + o[0], pos.y + 2.0 + o[1], pos.z + o[2]],
@@ -3130,6 +3190,8 @@ impl Game<'_> {
         };
         d.previous = d.position;
         d.previous_yaw = d.yaw;
+        d.previous_body_yaw = d.body_yaw;
+        d.previous_head_yaw = d.head_yaw;
         d.old_flap = d.flap;
         d.ticks += 1;
         d.hurt_time = (d.hurt_time - 1).max(0);
@@ -3194,9 +3256,11 @@ impl Game<'_> {
         let d = self.dragon.as_mut().expect("dragon");
         d.yaw = wrap(d.yaw);
         // EnderDragon.aiStep with isNoAi: the flap stops half way, and nothing
-        // else moves it (no flight history, phase, steering or parts).
+        // else moves it (no flight history, phase, steering or parts), but
+        // LivingEntity.tick still runs the inherited Mob.tickHeadTurn after aiStep.
         if d.no_ai {
             d.flap = 0.5;
+            d.tick_body_rotation();
             return;
         }
         d.record();
@@ -3338,6 +3402,7 @@ impl Game<'_> {
             let z = (c1 * 1.5 + cc * dd) * ct;
             set(d, 3 + i, x, y, z);
         }
+        d.tick_body_rotation();
     }
     /// `Level.getEntity`: revenge goals must resolve the dragon too.
     pub(super) fn dragon_target(&self) -> Option<(u32, horizon_client::mobs::TargetInfo)> {
@@ -3962,6 +4027,18 @@ impl Game<'_> {
         self.boss_overlay.should_play_music()
     }
 }
+
+/// `DragonDeathPhase.doClientTick`'s puff offset from the dragon: three of
+/// its draws widened from the float rolls, `(nextFloat() - 0.5) * 8`,
+/// `* 4` and `* 8`.
+fn dying_puff_offset(random: &mut LegacyRandom) -> [f64; 3] {
+    [
+        f64::from((random.next_float() - 0.5) * 8.0),
+        f64::from((random.next_float() - 0.5) * 4.0),
+        f64::from((random.next_float() - 0.5) * 8.0),
+    ]
+}
+
 /// `DragonLandingPhase.doClientTick` and `DragonSittingFlamingPhase.doClientTick`:
 /// the dragon-breath particles one tick of `doClientTick` spawns at the head, as
 /// (position, velocity) pairs. `look` is `EnderDragon.getHeadLookVector(1)`
@@ -4055,12 +4132,13 @@ impl Game<'_> {
     /// `EnderDragonRenderer` and `EnderDragonModel.setupAnim`.
     pub(super) fn dragon_geometry(
         &self,
+        d: &Dragon,
         camera: glam::DVec3,
         alpha: f64,
         out: &mut Vec<Vertex>,
         additive: &mut Vec<Vertex>,
     ) {
-        let (Some(d), Some(model)) = (self.dragon.as_ref(), self.dragon_model.as_ref()) else {
+        let Some(model) = self.dragon_model.as_ref() else {
             return;
         };
         let a = alpha as f32;
@@ -4096,7 +4174,8 @@ impl Game<'_> {
         base *=
             glam::Mat4::from_translation(glam::Vec3::new(0.0, (bounce - 2.0) * 16.0, -48.0) / 16.0)
                 * glam::Mat4::from_rotation_x((bounce * 2.0).to_radians());
-        let mut poses = horizon_client::mobs::anim::Poses::new(model);
+        let mut poses = horizon_client::mobs::anim::Poses::pooled();
+        poses.reset(model);
         poses.get("jaw")[3] = (flap.sin() + 1.0) * 0.2;
         let sitting = d.phase.sitting();
         let landing = matches!(d.phase, Phase::Landing { .. } | Phase::Takeoff { .. });
@@ -4223,7 +4302,7 @@ impl Game<'_> {
             horizon_client::mobs::render::draw(model, base, &poses, glow, color, full, 0, out);
         }
         // RenderTypes.eyes: the glowing eyes, added on top.
-        let mut eye_quads = Vec::new();
+        let eyes_start = additive.len();
         horizon_client::mobs::render::draw(
             model,
             base,
@@ -4232,19 +4311,19 @@ impl Game<'_> {
             0xFFFF_FFFF,
             240 | 240 << 8,
             0,
-            &mut eye_quads,
+            additive,
         );
         // `RenderTypes.eyes` has an `OitPipelineSet`: improved transparency
         // moves the tagged quads into its stages (the HDR tier is the eyes'
         // shine, `mobs::render::EYES_TIER`).
-        for v in &mut eye_quads {
+        for v in &mut additive[eyes_start..] {
             v.layer = 2
                 | horizon_client::gfx::OIT_ENTITY
                 | u32::from(horizon_client::mesher::BRIGHT) << 16;
             // rendertype_eyes has no face shading: normal w 0 keeps the colour as it is.
             v.normal = [0; 4];
         }
-        additive.extend(eye_quads);
+        self.lit_entity(first..out.len());
         if death > 0.0 {
             let rays = additive.len();
             self.dragon_rays(rays_base, death / 200.0, additive);
@@ -4282,6 +4361,10 @@ impl Game<'_> {
         else {
             return;
         };
+        // `EnderDragonRenderer.submitCrystalBeams`: a separate surface from
+        // the owner, with endpoints that do not follow its rigid motion.
+        self.mark_motion(out.len(), 0);
+        self.mark_entity(out.len(), "minecraft:end_crystal_beam");
         let q = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u32;
         let wrap_light = q(s.v0) | q(s.v1 - s.v0) << 16;
         let (dx, dy, dz) = (delta.x as f32, delta.y as f32, delta.z as f32);
@@ -4332,35 +4415,18 @@ impl Game<'_> {
         }
     }
     /// Dragon fireballs as the dragon_fireball sprite facing the camera.
-    pub(super) fn dragon_fireball_geometry(
-        &self,
-        camera: glam::DVec3,
-        alpha: f64,
-        out: &mut Vec<Vertex>,
-    ) {
-        let Some(s) = self
+    pub(super) fn dragon_fireball_geometry(&self) -> impl Fn(glam::DVec3, &mut Vec<Vertex>) + '_ {
+        let sprite = self
             .gui
             .atlas
             .sprites
             .get("entity/enderdragon/dragon_fireball")
-            .copied()
-        else {
-            return;
-        };
+            .copied();
         let forward = glam::DVec3::from_array(super::view_vector(self.yaw, self.pitch));
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        for b in self
-            .creatures
-            .projectiles
-            .iter()
-            .filter(|p| p.kind == horizon_client::projectiles::ProjectileKind::DragonFireball)
-        {
-            let p = glam::DVec3::new(
-                b.previous.x + (b.position.x - b.previous.x) * alpha,
-                b.previous.y + (b.position.y - b.previous.y) * alpha,
-                b.previous.z + (b.position.z - b.previous.z) * alpha,
-            ) - camera;
+        move |p, out| {
+            let Some(s) = sprite else { return };
             // DragonFireballRenderer: scale 2, full bright.
             let h = 1.0;
             for (c, uv) in [
@@ -5367,6 +5433,8 @@ impl Game<'_> {
         };
         d.previous = d.position;
         d.previous_yaw = d.yaw;
+        d.previous_body_yaw = d.body_yaw;
+        d.previous_head_yaw = d.head_yaw;
         d.old_flap = d.flap;
         d.ticks += 1;
         d.hurt_time = (d.hurt_time - 1).max(0);
@@ -5525,13 +5593,10 @@ impl Game<'_> {
         let mut growl = None;
         match &mut d.phase {
             Phase::Dying { time, .. } => {
+                // `DragonDeathPhase.doClientTick`: `time++ % 10` (old time
+                // tested), so a puff on the first dying tick and every ten.
                 if *time % 10 == 0 {
-                    let r = &mut d.random;
-                    let o = [
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                        f64::from((r.next_float() - 0.5) * 4.0),
-                        f64::from((r.next_float() - 0.5) * 8.0),
-                    ];
+                    let o = dying_puff_offset(&mut d.random);
                     emitter = Some([at[0] + o[0], at[1] + 2.0 + o[1], at[2] + o[2]]);
                 }
                 *time += 1;
@@ -5581,6 +5646,30 @@ impl Game<'_> {
 mod crystal;
 #[path = "dragon/death_render.rs"]
 mod death_render;
+
+#[cfg(test)]
+mod body_rotation_tests {
+    use super::Dragon;
+    use horizon_core::geometry::Vec3;
+
+    #[test]
+    fn stationary_no_ai_dragon_runs_body_rotation_control() {
+        let mut dragon = Dragon::new(Vec3::new(0.0, 128.0, 0.0), 120.0, 1);
+        dragon.no_ai = true;
+        // A fight-spawned dragon starts with zero body and head yaw.
+        assert_eq!(dragon.body_yaw, 0.0);
+        assert_eq!(dragon.head_yaw, 0.0);
+        // Jump head yaw past 75°: body_yaw clamps within 75° of head_yaw.
+        dragon.head_yaw = 100.0;
+        dragon.tick_body_rotation();
+        assert_eq!(dragon.body_yaw, 25.0);
+        // After 10 stable ticks, body_yaw eases all the way to head_yaw.
+        for _ in 0..20 {
+            dragon.tick_body_rotation();
+        }
+        assert_eq!(dragon.body_yaw, 100.0);
+    }
+}
 use death_render::{dissolve_color, dissolve_mask};
 
 /// `DragonChargePlayerPhase.doServerTick` once a target is set: true when the

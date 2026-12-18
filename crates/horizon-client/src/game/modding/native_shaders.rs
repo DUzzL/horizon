@@ -18,7 +18,7 @@ use horizon_client::gfx::native_entity::{EntityKind, EntityRuns};
 use horizon_client::text::Text;
 use horizon_shader_api::{Manifest, Pack, Primaries, check};
 
-use super::Game;
+use super::{Game, Vertex};
 
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 const RED: u32 = 0xFF5555;
@@ -63,6 +63,8 @@ pub(super) fn refused(path: &Path, stamp: Option<u64>) -> bool {
 pub(super) struct NativeShaders {
     /// The resolved pack path, of either kind (`game/interface/shader_packs.rs`); empty: none.
     pub picked: String,
+    /// Last server-tag-driven classic pack rebuild, shared across replacement PackIds.
+    pub classic_retagged_at: Option<Instant>,
     /// The pack's files when it was last read (`fingerprint`).
     stamp: Option<u64>,
     looked: Option<Instant>,
@@ -89,12 +91,17 @@ pub(super) struct NativeShaders {
     /// Set while an entity of the layer's kinds is culled (`Game::culled_for_rays`): occlusion
     /// then moves its model to `ray_only` instead of dropping it.
     pub ray_keeps: std::cell::Cell<bool>,
+    /// Where each held item starts in the frame's hand (first vertex) with its
+    /// `[[entity_materials]]` id, the arm's 0 (`Game::hand_geometry`), up to the renderer
+    /// taking them.
+    pub hand_materials: std::cell::RefCell<Vec<(u32, u32)>>,
 }
 
 impl NativeShaders {
-    /// Gives `renderer` the frame's entity runs and its ray-only entities.
+    /// Gives `renderer` the frame's entity runs, its ray-only entities and the hand's ids.
     pub fn hand_over(&mut self, renderer: &mut horizon_client::gfx::Renderer) {
         renderer.take_entity_runs(self.entity_runs.get_mut(), self.posed_runs.get_mut());
+        renderer.take_hand_materials(self.hand_materials.get_mut());
         renderer.take_ray_only(self.ray_only.get_mut(), self.ray_runs.get_mut());
     }
 
@@ -166,6 +173,7 @@ impl NativeShaders {
 
     pub fn select(&mut self, name: &str) {
         self.picked = name.to_owned();
+        self.classic_retagged_at = None;
         self.stamp = None;
         self.looked = None;
     }
@@ -318,6 +326,20 @@ impl Game<'_> {
         self.lit_run(run, self.posed_vertices(), EntityKind::BlockEntity);
     }
 
+    /// Mark each model and its GPU-posed vertices as one lit entity span.
+    pub(super) fn lit<'a, T>(
+        &'a self,
+        name: &'static str,
+        mut draw: impl FnMut(&T, &mut Vec<Vertex>) + 'a,
+    ) -> impl FnMut(&T, &mut Vec<Vertex>) + 'a {
+        move |entity, out| {
+            let (start, posed) = (out.len(), self.posed_vertices());
+            self.mark_entity(start, name);
+            draw(entity, out);
+            self.lit_posed_entity(start..out.len(), posed);
+        }
+    }
+
     /// Vertices `run`, and the posed ones from `posed` on, are an item: a dropped one, one in a
     /// frame or an item display.
     pub(super) fn lit_item(&self, run: std::ops::Range<usize>, posed: u32) {
@@ -327,17 +349,6 @@ impl Game<'_> {
     /// Vertices `run` are particles.
     pub(super) fn lit_particles(&self, run: std::ops::Range<usize>) {
         self.lit_run(run, self.posed_vertices(), EntityKind::Particle);
-    }
-
-    /// What `draw` adds to `out` is entities' models (`lit_entity`), on the GPU too.
-    pub(super) fn lit(
-        &mut self,
-        out: &mut Vec<horizon_client::mesher::Vertex>,
-        draw: impl FnOnce(&mut Self, &mut Vec<horizon_client::mesher::Vertex>),
-    ) {
-        let (start, posed) = (out.len(), self.posed_vertices());
-        draw(self, out);
-        self.lit_posed_entity(start..out.len(), posed);
     }
 
     /// Polls any completed background native shader pack build and installs/reports its outcome.

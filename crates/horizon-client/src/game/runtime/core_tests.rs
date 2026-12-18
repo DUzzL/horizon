@@ -694,6 +694,7 @@ fn a_falling_block_keeps_its_model_offset() {
     let at = Vec3::new(3.5, 70.25, -1.5);
     let falling = FallingBlock {
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0, 0.0],
         join: Default::default(),
@@ -711,6 +712,7 @@ fn a_falling_block_keeps_its_model_offset() {
         stuck: Vec3::ZERO,
         damage: horizon_client::falling_block::Damage::default(),
         saved: None,
+        size_answer: None,
     };
     // OffsetType.XZ: one offset per column (Mth.getSeed(x, 0, z)).
     let offset = |state: BlockStateId, x: i32, z: i32| {

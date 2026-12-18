@@ -746,6 +746,8 @@ fn world_data_and_tick_queries_take_their_hosts(
     let _: Option<RespawnData> = level.respawn_data(read);
     let _: Option<MapState> = level.map_data(read, 0);
     let _: Option<bool> = level.can_see_sky(read, [0, 64, 0]);
+    let _: Option<bool> =
+        level.block_face_sturdy(read, [0, 64, 0], BlockFace::Up, SupportType::Full);
     let _: Option<bool> = level.line_of_sight(read, [0.0, 65.0, 0.0], [8.0, 65.0, 0.0]);
     let _: bool = level.set_respawn_data(server, [0, 64, 0], 90.0, 0.0);
     let _: bool = level.set_map_data(server, 0, &[0; 128 * 128]);
@@ -809,6 +811,7 @@ fn entity_queries_take_a_shared_host(read: &dyn Host, entity: EntityRef) {
     let _: Option<[f64; 3]> = entity.up_vector(read);
     let _: Option<[i32; 3]> = entity.on_block(read);
     let _: Option<ClipHit> = entity.pick(read, 4.5);
+    let _: Option<ClipHit> = entity.pick_with_fluids(read, 4.5, true);
     let _: Option<bool> = entity.is_multipart(read);
     let _: Option<Vec<EntityRef>> = entity.parts(read);
     let _: Option<ItemStack> = entity.pick_result(read);
@@ -980,6 +983,18 @@ fn set_spawn_limit_changes_one_category_and_refuses_misc() {
             ..SpawnLimits::VANILLA
         }
     );
+}
+
+#[test]
+fn level_host_face_sturdy_and_can_see_sky_default_none() {
+    struct Unavailable;
+    impl LevelHost for Unavailable {}
+    let host = Unavailable;
+    assert_eq!(
+        host.face_sturdy([0, 64, 0], BlockFace::Up, SupportType::Full),
+        None
+    );
+    assert_eq!(host.can_see_sky([0, 64, 0]), None);
 }
 
 #[test]

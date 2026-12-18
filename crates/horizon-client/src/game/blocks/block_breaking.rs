@@ -16,7 +16,7 @@ impl Game<'_> {
             return;
         };
         let max = self.items().mining_damage_capacity(&stack);
-        let wears = if &*stack.item == "minecraft:shears" {
+        let wears = if self.stack_shears(&stack, super::item_abilities::ability::SHEARS_DIG) {
             !self.items().block_in_tag("minecraft:fire", name)
         } else {
             hardness != 0.0
@@ -57,22 +57,33 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        let first_entity = self.next_entity;
         let provenance = self.provenance_block_departure(pos);
+        let existing_dropped = provenance
+            .as_ref()
+            .map(|_| self.provenance_dropped_snapshot());
         let outer = self.lan_break_pos.replace(pos);
         let broken = self.with_player_actor(|game| game.break_block_as_player(pos));
         self.lan_break_pos = outer;
-        if let Some(before) = provenance
+        if let (Some(before), Some(existing_dropped)) = (provenance, existing_dropped)
             && matches!(broken, Ok(true))
         {
-            self.record_provenance_block_departure(first_entity, &before);
+            self.record_provenance_block_departure(&existing_dropped, &before);
         }
-        if matches!(broken, Ok(true))
-            && let Some(conn) = self.lan_acting
+        if let Some(conn) = self.lan_acting
             && let Some(host) = self.lan.as_mut()
         {
-            host.hub
-                .reveal_terrain_after_break(conn, &mut self.world, pos);
+            match broken {
+                Ok(true) => {
+                    host.hub
+                        .reveal_terrain_after_break(conn, &mut self.world, pos);
+                }
+                Ok(false) => {
+                    // ServerPlayerGameMode.destroyAndAck: tell the client the block stayed
+                    // whenever destroyBlock refused or canceled the break.
+                    host.hub.send_block_correction(conn, &self.world, pos);
+                }
+                Err(_) => {}
+            }
         }
         broken
     }

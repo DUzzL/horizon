@@ -129,6 +129,7 @@ fn a_bobber_chimes_on_every_amethyst_block() {
     game.audio.capture = Some(Vec::new());
     // The projectile a bobber's `onHitBlock` names (`FishingHook.onHitBlock`).
     let projectile = ProjectileHitter {
+        id: 1,
         owner: Some(Who::Player),
         guest: None,
         arrow: false,
@@ -218,6 +219,7 @@ fn an_impact_without_building_the_level_gives_what_the_level_gave() {
                 f64::from(pos[2]) + 0.5,
             );
             let hitter = ProjectileHitter {
+                id: 1,
                 owner: None,
                 guest: None,
                 arrow: true,
@@ -227,7 +229,7 @@ fn an_impact_without_building_the_level_gives_what_the_level_gave() {
             for face in [[0, 1, 0], [0, 0, -1]] {
                 game.projectile_block_impact(&hitter, pos, at, face)
                     .unwrap();
-                game.target_block_hit(&hitter, pos, at, face);
+                game.target_block_hit(&hitter, None, pos, at, face);
             }
             let state = game.world.block(pos[0], pos[1], pos[2]);
             let played: Vec<String> = game

@@ -111,7 +111,7 @@ fn padded_fill_reads_every_neighbour_and_its_light_like_chunk_reads() {
                     let mut light = Box::new([0u8; 4096]);
                     light.iter_mut().for_each(|l| *l = next() as u8);
                     std::sync::Arc::make_mut(&mut c.sections[s as usize]).light =
-                        Light::Full(light);
+                        Light::full(&light);
                 }
                 c
             })
@@ -194,6 +194,7 @@ fn a_shader_pack_lights_the_faces_itself() {
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
         };
         let mut colours: Vec<u32> = mesher
             .mesh(&region, 0)
@@ -261,6 +262,7 @@ fn a_shader_pack_lights_every_nether_face_like_an_up_face() {
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
         };
         let mesh = mesher.mesh(&region, 0);
         // Both blocks' six faces: 2 × 6 quads of 4 vertices.
@@ -324,6 +326,7 @@ fn separate_ao_passes_ao_in_alpha_without_darkening_rgb() {
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
     };
     let mesh = mesher.mesh(&region, 0);
     assert!(!mesh.solid.is_empty());
@@ -410,6 +413,7 @@ fn reused_mesh_matches_fresh_geometry_across_sections_and_resource_reload() {
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
         };
         for (case, (center, east)) in [
             (&empty, None),
@@ -570,6 +574,7 @@ fn a_shader_pack_s_still_water_top_starts_at_its_south_west_corner() {
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
         };
         let mesh = mesher.mesh(&region, 0);
         // The top and its backward face, both from the same first corner.

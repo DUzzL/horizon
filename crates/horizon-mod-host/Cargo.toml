@@ -9,6 +9,9 @@ description = "The mod host above the engine: loading, Host implementations, reg
 
 [dependencies]
 horizon-antidupe = { path = "../horizon-antidupe" }
+# The dedicated server's chat filter: `main_with` installs its word list into the engine's hook
+# (`horizon_server_files::chat_guard`). Chat itself is the chat-guard mod's.
+horizon-chat-filter = { path = "../horizon-chat-filter" }
 mod-render = { package = "horizon-mod-render", path = "../horizon-mod-render" }
 horizon-engine-slots = { path = "../horizon-engine-slots" }
 # Empty since #19576. Both SDK routes build this crate, so the dependency is what still builds and
@@ -17,6 +20,7 @@ mod-points = { package = "horizon-mod-points", path = "../horizon-mod-points" }
 horizon-guest-stack = { path = "../horizon-guest-stack" }
 horizon-hooks = { path = "../horizon-hooks" }
 horizon-client = { path = "../horizon-client", default-features = false }
+horizon-pack-formats = { path = "../horizon-pack-formats" }
 horizon-chunk-native = { path = "../horizon-chunk-native" }
 
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }

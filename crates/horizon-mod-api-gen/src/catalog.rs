@@ -119,6 +119,9 @@ pub struct Hook {
     /// back to what the game requested (arismoko/horizon#2414 ruling).
     pub isolate: bool,
     pub scope: Option<PartScope>,
+    /// Optional Part trait (`"item"`) that shares this plain global `cancel` hook's `HookId`
+    /// when the dispatch key varies by phase.
+    pub part: Option<PartKind>,
     pub host: Option<HostAccess>,
     pub context: Option<PhaseContext>,
     pub counterparts: Counterparts,
@@ -275,6 +278,7 @@ struct ModApiEntry {
     out: Option<String>,
     scope: Option<PartKind>,
     key: Option<String>,
+    part: Option<PartKind>,
     answered_by: Option<AnsweredBy>,
     owner: Option<String>,
     collect_validator: Option<String>,
@@ -376,6 +380,20 @@ impl Hook {
                 error: "isolate is for a global cancel hook".into(),
             });
         }
+        if let Some(part) = api.part
+            && (part != PartKind::Item
+                || api.contract != Contract::Cancel
+                || scope.is_some()
+                || answered_by_mod
+                || api.owner.is_some()
+                || isolate
+                || entry.context == Some(PhaseContext::Worldgen))
+        {
+            return Err(CatalogError::InvalidHook {
+                hook: name.clone(),
+                error: "part = \"item\" requires a non-worldgen plain global cancel hook".into(),
+            });
+        }
         let counterparts = Counterparts {
             neoforge: counterparts(&name, "neoforge", entry.neoforge)?,
             fabric: counterparts(&name, "fabric", entry.fabric)?,
@@ -394,6 +412,7 @@ impl Hook {
             collect_validator: api.collect_validator,
             isolate,
             scope,
+            part: api.part,
             host: entry.host,
             context: entry.context,
             counterparts,
@@ -646,6 +665,7 @@ impl Declared {
                             "out",
                             "scope",
                             "key",
+                            "part",
                             "answered_by",
                             "owner",
                             "collect_validator",
@@ -740,6 +760,11 @@ impl Catalog {
             .collect::<Vec<_>>();
         // Split declarations retain their original HookId positions in per-item metadata.
         // Unnumbered additions are discovered alphabetically, without a shared registry.
+        #[derive(Clone, Copy)]
+        enum ModuleOrder {
+            Numbered(usize),
+            Append,
+        }
         let mut order = std::collections::HashMap::new();
         for module in &modules {
             let path = dir.join(format!("{module}.rs"));
@@ -748,27 +773,37 @@ impl Catalog {
                 .lines()
                 .find_map(|line| line.strip_prefix("// catalog-order: "))
             {
+                if value == "append" {
+                    order.insert(module.clone(), ModuleOrder::Append);
+                    continue;
+                }
                 let ordinal = value
                     .parse::<usize>()
                     .map_err(|e| CatalogError::Declaration {
                         path: path.display().to_string(),
                         error: format!("invalid catalog-order: {e}"),
                     })?;
-                if order.values().any(|previous| *previous == ordinal) {
+                if order.values().any(|previous| {
+                    matches!(previous, ModuleOrder::Numbered(previous) if *previous == ordinal)
+                }) {
                     return Err(CatalogError::Declaration {
                         path: path.display().to_string(),
                         error: format!("duplicate catalog-order: {ordinal}"),
                     });
                 }
-                order.insert(module.clone(), ordinal);
+                order.insert(module.clone(), ModuleOrder::Numbered(ordinal));
             }
         }
         modules.sort_by(|a, b| {
-            (a != "base", order.get(a).copied().unwrap_or(usize::MAX), a).cmp(&(
-                b != "base",
-                order.get(b).copied().unwrap_or(usize::MAX),
-                b,
-            ))
+            let sort_key = |module: &String| {
+                let (kind, ordinal) = match order.get(module) {
+                    Some(ModuleOrder::Numbered(ordinal)) => (0, *ordinal),
+                    None => (1, 0),
+                    Some(ModuleOrder::Append) => (2, 0),
+                };
+                (module != "base", kind, ordinal)
+            };
+            sort_key(a).cmp(&sort_key(b)).then_with(|| a.cmp(b))
         });
         for module in &modules {
             if syn::parse_str::<syn::Ident>(module).is_err() {
@@ -833,6 +868,7 @@ impl Hook {
             collect_validator: None,
             isolate: false,
             scope: None,
+            part: None,
             host: None,
             context: None,
             counterparts: Counterparts::default(),
@@ -1235,7 +1271,8 @@ mod tests {
         fs::write(dir.join("z.rs"), "// catalog-order: 1\n").unwrap();
         fs::write(dir.join("a.rs"), "// catalog-order: 2\n").unwrap();
         fs::write(dir.join("b.rs"), "").unwrap();
-        assert_eq!(Catalog::modules(&dir).unwrap(), ["z", "a", "b"]);
+        fs::write(dir.join("c.rs"), "// catalog-order: append\n").unwrap();
+        assert_eq!(Catalog::modules(&dir).unwrap(), ["z", "a", "b", "c"]);
         fs::write(dir.join("b.rs"), "// catalog-order: 2\n").unwrap();
         assert!(
             Catalog::modules(&dir)
@@ -1250,6 +1287,9 @@ mod tests {
                 .to_string()
                 .contains("invalid catalog-order")
         );
+        fs::write(dir.join("b.rs"), "// catalog-order: append\n").unwrap();
+        fs::write(dir.join("c.rs"), "// catalog-order: append\n").unwrap();
+        assert_eq!(Catalog::modules(&dir).unwrap(), ["z", "a", "b", "c"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1292,5 +1332,43 @@ mod stack_count_tests {
         )
         .unwrap();
         assert_eq!(catalog.hooks[0].stack_count, Some(StackCount::Trim));
+    }
+
+    #[test]
+    fn part_option_requires_a_plain_global_cancel_hook() {
+        let parse = |declaration: &str| Catalog::parse(&[("test.rs".into(), declaration.into())]);
+        let ok = parse(
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", part="item")]
+            fn stacked(); }"#,
+        )
+        .unwrap();
+        assert_eq!(ok.hooks[0].part, Some(PartKind::Item));
+
+        for bad in [
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="listen", part="item")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", part="block")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", scope="item", key="stack", part="item")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", isolate=true, part="item")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", owner="owner", part="item")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="both", contract="cancel", out="canceled", answered_by="mod", part="item")]
+            fn stacked(); }"#,
+            r#"trait Hooks { /// Doc.
+            #[hook(side="server", contract="cancel", out="canceled", context="worldgen", part="item")]
+            fn stacked(); }"#,
+        ] {
+            assert!(parse(bad).is_err(), "expected error for {bad}");
+        }
     }
 }

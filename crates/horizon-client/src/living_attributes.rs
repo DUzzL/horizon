@@ -59,6 +59,41 @@ pub fn modifier_applies(group: &str, slot: &str) -> bool {
         || (group == "armor" && matches!(slot, "feet" | "legs" | "chest" | "head"))
 }
 
+/// [`modifier_applies`] with a named group's coverage: vanilla group names
+/// follow vanilla rules, while a named group applies in every slot when its
+/// coverage is `None` and only in the covered slots when it is `Some`.
+pub fn modifier_applies_covered(
+    group: &str,
+    coverage: Option<&std::collections::BTreeSet<horizon_core::equipment_slot::EquipmentSlot>>,
+    slot: &str,
+) -> bool {
+    if matches!(
+        group,
+        "any"
+            | "hand"
+            | "armor"
+            | "mainhand"
+            | "offhand"
+            | "head"
+            | "chest"
+            | "legs"
+            | "feet"
+            | "body"
+            | "saddle"
+    ) {
+        return modifier_applies(group, slot);
+    }
+    match coverage {
+        None => true,
+        Some(slots) => horizon_items::equipment::SLOT_NAMES
+            .iter()
+            .position(|name| *name == slot)
+            .is_some_and(|index| {
+                slots.contains(&horizon_core::equipment_slot::EquipmentSlot::ALL[index])
+            }),
+    }
+}
+
 fn operation_named(name: &str) -> Operation {
     match name {
         "add_multiplied_base" => Operation::AddMultipliedBase,
@@ -336,6 +371,16 @@ impl LivingAttributes {
         self.worn = None;
     }
 
+    /// The loaded `attributes` entry kept for `name`, if one was kept: its
+    /// saved base and permanent modifiers, for a map of one's own (a sulfur
+    /// cube's archetype map) to take the same values the live map would.
+    pub fn saved_entry(&self, name: &str) -> Option<&Tag> {
+        self.saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .find(|entry| text(entry.get("id")).as_deref() == Some(name))
+    }
+
     /// Whether a map not built yet would hold something of `name` past the
     /// type's default: a loaded entry or a mod's transient modifier names it.
     /// A read that finds neither can take the default without building.
@@ -366,7 +411,9 @@ impl LivingAttributes {
             };
             let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
             for row in crate::item_attributes::attribute_modifiers(stack, items).iter() {
-                if row.attribute == attribute && modifier_applies(&row.slot, slot_name) {
+                if row.attribute == attribute
+                    && modifier_applies_covered(&row.slot, row.coverage.as_ref(), slot_name)
+                {
                     ids.push(row.id.clone());
                 }
             }
@@ -610,7 +657,8 @@ impl LivingAttributes {
     /// holds loses the old item's modifiers; then the changed slots, in the
     /// same order, take the new item's (`ItemStack.forEachModifier`: its
     /// `attribute_modifiers`, then its enchantments' `minecraft:attributes`
-    /// effects from `enchantments`). Nothing is allocated when no slot changed.
+    /// effects from `enchantments`), unless the new stack is broken. Nothing
+    /// is allocated when no slot changed.
     pub fn collect_equipment_changes(
         &mut self,
         catalog: &Arc<Catalog>,
@@ -657,6 +705,12 @@ impl LivingAttributes {
             let Some(new) = &worn[slot] else {
                 continue;
             };
+            // `collectEquipmentChanges` applies a stack's modifiers only
+            // while it is not broken (`ItemStack.isBroken`).
+            let max_damage = items.stack_max_damage(new);
+            if max_damage > 0 && new.damage >= max_damage {
+                continue;
+            }
             if crate::item_attributes::attribute_modifiers(new, items).is_empty()
                 && enchantments.modifier_rows(new).is_empty()
             {
@@ -714,9 +768,10 @@ fn apply_item(
         amount,
         operation,
         slot: group,
+        coverage,
     } in crate::item_attributes::attribute_modifiers(stack, items).iter()
     {
-        if modifier_applies(group, slot_name) {
+        if modifier_applies_covered(group, coverage.as_ref(), slot_name) {
             set_modifier(map, attribute, id, *amount, operation, present)?;
         }
     }
@@ -932,5 +987,45 @@ mod tests {
         assert!(modifier_applies("saddle", "saddle"));
         assert!(!modifier_applies("armor", "body"));
         assert!(modifier_applies("any", "saddle"));
+
+        let offhand = std::collections::BTreeSet::from([
+            horizon_core::equipment_slot::EquipmentSlot::OffHand,
+        ]);
+        assert!(modifier_applies_covered(
+            "curios:ring",
+            Some(&offhand),
+            "offhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&offhand),
+            "mainhand"
+        ));
+        assert!(modifier_applies_covered("curios:ring", None, "mainhand"));
+        assert!(modifier_applies_covered("curios:ring", None, "offhand"));
+
+        // Vanilla groups keep vanilla rules even with explicit coverage.
+        assert!(modifier_applies_covered(
+            "mainhand",
+            Some(&offhand),
+            "mainhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "mainhand",
+            Some(&offhand),
+            "offhand"
+        ));
+
+        let empty = std::collections::BTreeSet::new();
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&empty),
+            "mainhand"
+        ));
+        assert!(!modifier_applies_covered(
+            "curios:ring",
+            Some(&empty),
+            "offhand"
+        ));
     }
 }

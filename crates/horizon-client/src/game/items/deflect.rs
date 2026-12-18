@@ -107,10 +107,9 @@ impl Game<'_> {
     pub(in crate::game) fn is_redirectable_type(&self, type_name: &str) -> bool {
         if let Some(host) = &self.lan {
             let sync = host.hub.lan.shared.sync();
-            if let Some(in_tag) = redirectable_in_sent(
-                &sync.tags,
-                sync.id("minecraft:entity_type", type_name),
-            ) {
+            if let Some(in_tag) =
+                redirectable_in_sent(&sync.tags, sync.id("minecraft:entity_type", type_name))
+            {
                 return in_tag;
             }
         }
@@ -132,10 +131,7 @@ impl Game<'_> {
             return false;
         };
         let sync = host.hub.lan.shared.sync();
-        redirectable_in_sent(
-            &sync.tags,
-            sync.id("minecraft:entity_type", type_name),
-        ) == Some(false)
+        redirectable_in_sent(&sync.tags, sync.id("minecraft:entity_type", type_name)) == Some(false)
     }
 
     /// The member type names of `#minecraft:redirectable_projectile` in this
@@ -187,13 +183,19 @@ impl Game<'_> {
     /// reach, and how far along the view it is.
     pub(super) fn redirectable_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         self.creatures
             .projectiles
             .iter()
             .enumerate()
             .filter(|(_, p)| self.attackable_projectile(p) && !self.same_camera_vehicle_chain(p.id))
-            .filter_map(|(i, p)| ray_box(eye, dir, reach, pick_box(p)).map(|t| (i, t)))
+            .filter_map(|(i, p)| {
+                let radius = pick_radius(p);
+                let bounds = self
+                    .client_projectile_bounds(p)
+                    .inflate(Vec3::new(radius, radius, radius));
+                ray_box(eye, dir, reach, bounds).map(|t| (i, t))
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
@@ -258,6 +260,7 @@ impl Game<'_> {
         }
         self.shulker_bullet_destroyed(&p);
         self.vehicle_attack_sounds(p.aabb(), sweep, magic.then_some(p.id as i32));
+        self.set_player_hurt_target(None);
         self.reset_attack_strength();
         self.swing_arm();
     }
@@ -284,10 +287,8 @@ impl Game<'_> {
             [lo.x + r, lo.y + r, lo.z + r],
             [hi.x - r, hi.y - r, hi.z - r],
         );
-        let d2: f64 = (0..3)
-            .map(|a| (eye[a] - eye[a].clamp(lo[a], hi[a])).powi(2))
-            .sum();
-        let range = self.entity_reach + 3.0;
+        let d2 = horizon_client::lan::guest::eye_to_box_distance_squared(eye, lo, hi);
+        let range = self.entity_interaction_range() + 3.0;
         d2 < range * range
     }
 
@@ -333,7 +334,7 @@ impl Game<'_> {
 
     /// `ProjectileDeflection.AIM_DEFLECT`: the view as the new movement, the player as
     /// owner. False, and nothing changes, when the projectile refuses.
-    fn turn_projectile(&mut self, i: usize) -> bool {
+    pub(super) fn turn_projectile(&mut self, i: usize) -> bool {
         let look = horizon_world::view_direction::view_vector(self.pitch, self.yaw);
         let (guest, owner_uuid) = (self.lan_acting, Some(self.acting_player_uuid()));
         self.creatures.projectiles.update(i, |p| {
@@ -397,7 +398,10 @@ mod tests {
         );
         let mut stuck_arrow = arrow.clone();
         stuck_arrow.stuck = true;
-        assert!(!redirectable_in(&stuck_arrow, &packed), "stuck is no target");
+        assert!(
+            !redirectable_in(&stuck_arrow, &packed),
+            "stuck is no target"
+        );
 
         // A spectral arrow is its own entity type, not an arrow's: the tag
         // is asked by entity type, so each answers independently.

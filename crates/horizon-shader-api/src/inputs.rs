@@ -48,6 +48,7 @@ wgsl_types! {
     u32 => "u32",
     i32 => "i32",
     [f32; 2] => "vec2<f32>",
+    [u32; 2] => "vec2<u32>",
     [f32; 3] => "vec3<f32>",
     [i32; 3] => "vec3<i32>",
     [f32; 4] => "vec4<f32>",
@@ -366,12 +367,27 @@ uniform! {
         /// 1 in the first-person camera view, else 0.
         first_person: u32,
         @pad player_padding: [u32; 2],
+        /// The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand
+        /// (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand
+        /// is empty or no entry names its item. Only a pack whose files name `held_item` has
+        /// this field.
+        held_item: [u32; 2],
+        @pad held_item_padding: [u32; 2],
+        /// The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise.
+        selected_block: [f32; 4],
+        /// The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected.
+        selected_block_material: u32,
+        @pad selected_block_padding: [u32; 3],
+        /// The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first
+        /// entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only
+        /// a pack with `[[biomes]]` has this field.
+        biome_key: u32,
+        @pad biome_key_padding: [u32; 3],
     }
 }
 
 /// Which of the `Frame`'s optional trailing fields a pack's files name, in declaration order:
-/// the End flash's, the nearest lightning bolt, the dynamic lights, `boss_battle`, and the
-/// player's state.
+/// player's state, the held item IDs, the selected block's fields, and the biome key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptionalFrameFields {
     /// The End flash fields (`END_FLASH_FIELDS`), when a file names either one.
@@ -384,6 +400,12 @@ pub struct OptionalFrameFields {
     pub boss_battle: bool,
     /// The player state fields (`PLAYER_FIELDS`), when a file names any one of them.
     pub player: bool,
+    /// The held item ids (`HELD_ITEM_FIELDS`), when a file names `held_item`.
+    pub held_item: bool,
+    /// The selected block's position and material (`SELECTION_FIELDS`), when a file names either one.
+    pub selection: bool,
+    /// The pack's biome key field (`BIOME_KEY_FIELDS`), when the pack declares `[[biomes]]`.
+    pub biome_key: bool,
 }
 
 impl Frame {
@@ -429,6 +451,15 @@ impl Frame {
     /// field moves.
     pub const PLAYER_FIELDS: std::ops::Range<usize> = 80..98;
 
+    /// `held_item` sits in its own 16-byte slot after the player state fields.
+    pub const HELD_ITEM_FIELDS: std::ops::Range<usize> = 98..99;
+
+    /// Optional crosshair selection position and material, after the held item fields.
+    pub const SELECTION_FIELDS: std::ops::Range<usize> = 99..101;
+
+    /// The pack's biome key sits after the selected block fields, on 16 bytes of its own.
+    pub const BIOME_KEY_FIELDS: std::ops::Range<usize> = 101..102;
+
     /// The fields the prelude declares, by index, for a pack that asks for the scene
     /// (`[ray_tracing]`) or not, keeps resources (`[[resource]]`) or not, and whose files name
     /// `moon_phase` or not, `full_lightmap`/`darkness_factor` or not, the jitter's
@@ -449,6 +480,9 @@ impl Frame {
             dynamic_lights,
             boss_battle,
             player,
+            held_item,
+            selection,
+            biome_key,
         } = optional;
         let skipped = |i: usize| {
             (!ray_tracing && Self::RAY_FIELDS.contains(&i))
@@ -462,6 +496,9 @@ impl Frame {
                 || (!dynamic_lights && Self::DYNAMIC_LIGHT_FIELDS.contains(&i))
                 || (!boss_battle && Self::BOSS_BATTLE_FIELDS.contains(&i))
                 || (!player && Self::PLAYER_FIELDS.contains(&i))
+                || (!held_item && Self::HELD_ITEM_FIELDS.contains(&i))
+                || (!selection && Self::SELECTION_FIELDS.contains(&i))
+                || (!biome_key && Self::BIOME_KEY_FIELDS.contains(&i))
         };
         (0..Self::WGSL.fields.len())
             .filter(|&i| !skipped(i))
@@ -554,7 +591,7 @@ impl Frame {
 fn layout(ty: &str) -> (usize, usize) {
     match ty {
         "f32" | "u32" | "i32" => (4, 4),
-        "vec2<f32>" => (8, 8),
+        "vec2<f32>" | "vec2<u32>" => (8, 8),
         "vec3<f32>" | "vec3<i32>" => (12, 16),
         "vec4<f32>" => (16, 16),
         "mat4x4<f32>" => (64, 16),
@@ -647,7 +684,7 @@ pub const ENTITY_INPUT: Struct = Struct {
         position: "vec3<f32>" = "The point, camera-relative, in blocks.",
         full_light: "bool" = "The surface's light is full, block and sky light both 15 as the vertices carry them (before dynamic light): so are the layers vanilla draws at full brightness (spider and enderman eyes, the warden's glow), and any surface standing in full block and sky light (a blaze in daylight). There `lightmap` is full light; `shade` stays vanilla's, which shades the warden's glow and not the eyes. Ender chests and other block entities have no terrain `emission`.",
         normal: "vec3<f32>" = "The surface's geometric normal, a unit vector in world axes, facing the camera, from the position's screen derivatives (as `MaterialInput.normal`, without its snap to the axes).",
-        kind: "u32" = "What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 reserved for the first-person hand, 4 a particle.",
+        kind: "u32" = "What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 the first-person hand and what it holds, 4 a particle.",
         colored_light: "vec3<f32>" = "As `MaterialInput.colored_light`: the frame's coloured lights at this point, 0..1; 0 where none reaches.",
         translucent: "bool" = "Drawn with blending.",
         light: "vec2<f32>" = "Block and sky light, 0..1.",
@@ -870,22 +907,24 @@ mod tests {
     #[test]
     fn frame_fields_carry_their_docs() {
         let wgsl = Frame::WGSL;
-        assert_eq!(wgsl.fields.len(), 98);
+        assert_eq!(wgsl.fields.len(), 102);
         assert!(wgsl.fields.iter().all(|f| !f.doc.trim().is_empty()));
         // `luminance` is a `vec3`, on the next 16 bytes, the epochs after it, then the fog's
         // two pairs and the moon's phase and day count, to the end of the next 16; the full
         // light's colour and `darkness_factor` on the 16 after them, the two jitters on the 16
         // after that, the world/camera fields on the 48 after that, the End flash and lightning
         // on the next 32, the dynamic light list and count on 272 more, `boss_battle` on the
-        // 16 after that, and the player state fields on the 80 after that.
+        // 16 after that, the player state fields on the next 80, the held item on the next
+        // 16, and the selection position and material on the next 32, followed by the biome key's 16.
         let size = std::mem::size_of::<Frame>();
-        assert_eq!(size, 1312);
+        assert_eq!(size, 1376);
         assert_eq!(
             Frame::OFFSETS[55..],
             [
                 784, 796, 800, 804, 808, 816, 824, 828, 832, 844, 848, 856, 864, 876, 880, 892,
                 896, 900, 904, 912, 924, 928, 944, 1200, 1216, 1232, 1236, 1240, 1244, 1248, 1252,
-                1256, 1260, 1264, 1268, 1272, 1276, 1280, 1284, 1288, 1292, 1296, 1300
+                1256, 1260, 1264, 1268, 1272, 1276, 1280, 1284, 1288, 1292, 1296, 1300, 1312, 1328,
+                1344, 1360
             ]
         );
         // The scene's two fields are only a `[ray_tracing]` pack's, the epochs only a

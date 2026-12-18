@@ -324,9 +324,14 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
                 && !attr.path().is_ident("service")
                 && !attr.path().is_ident("game_method")
                 && !attr.path().is_ident("raw_text")
+                && !attr.path().is_ident("forward_api_inputs")
+                && !attr.path().is_ident("forward_api_output")
                 && !attr.path().is_ident("default_on_unavailable")
                 && !attr.path().is_ident("published")
         });
+        if method.default.is_some() {
+            continue;
+        }
         let operation = method.sig.ident.to_string();
         let label = format!("{union}::{operation}");
         method.default = Some(if let Some(func) = published {

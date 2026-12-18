@@ -265,6 +265,16 @@ pub trait DrawContext {
     fn pop_clip(&mut self) -> Result<(), GuiClipRefusal> {
         unimplemented!("DrawContext::pop_clip")
     }
+    /// `GuiGraphicsExtractor.requestCursor`: the mouse cursor becomes `shape` for this frame, as
+    /// vanilla shows the hand over its buttons and the I-beam over its text fields. Ask in each
+    /// frame the mouse is over your control ([`ClientHost::cursor`](crate::ClientHost)): a frame
+    /// that asks for nothing shows the arrow, so there is nothing to reset. The frame's last
+    /// request wins, the game's own widgets included. Nothing shows while the pointer is
+    /// grabbed, with the player's Allow Cursor Changes option off, or while the keyboard or a
+    /// controller drives the screen.
+    fn request_cursor(&mut self, shape: CursorShape) {
+        unimplemented!("DrawContext::request_cursor")
+    }
     /// Draws living entity `entity` standing in `view.rect`, `view.size` GUI
     /// pixels a block, turned as `view.look` says: vanilla's
     /// `InventoryScreen.renderEntityInInventoryFollowsMouse` (`GuiEntityLook::At`
@@ -303,6 +313,22 @@ pub trait DrawContext {
     /// Uses the same nonresident stack encoding as `item_stack`, not write validation.
     fn gui_draw_item_with(&mut self, stack: &ItemStack, at: [f32; 2], text: Option<&str>) {
         unimplemented!("DrawContext::gui_draw_item_with")
+    }
+    /// Draw an item stack with custom count/decoration text (or None) at `at` in GUI units,
+    /// multiplying every emitted vertex colour (item, enchantment glint, and decorations) by the
+    /// straight-alpha ARGB `argb`. `0xFFFFFFFF` matches
+    /// [`gui_draw_item_with`](Self::gui_draw_item_with); a zero alpha (`argb >> 24 == 0`) draws
+    /// nothing. Uses the same nonresident stack encoding as `item_stack`, not write validation.
+    fn gui_draw_item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        at: [f32; 2],
+        text: Option<&str>,
+        argb: u32,
+    ) {
+        if argb >> 24 != 0 {
+            self.gui_draw_item_with(stack, at, text);
+        }
     }
     /// A button as the game's screens draw one (`AbstractButton`): `label` centred on the
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
@@ -492,6 +518,20 @@ pub trait BlockEntityDrawContext {
     fn set_glint(&mut self, glint: bool) {
         unimplemented!("BlockEntityDrawContext::draw_set_glint")
     }
+    /// `RenderTypes.text`: with `false`, what is drawn next is lit as text is (`AllIcons.render`
+    /// draws Create's in-world icons so), by its light and tint alone, with no shading by the way
+    /// it faces, until `set_shade(true)`. Shaded, an entity's faces take `Lighting`'s two level
+    /// lights (a face towards north or south about 0.74 of its colour, east or west about 0.5,
+    /// down 0.4). It covers quads, boxes, blocks, models and model parts. Text and fluid boxes are
+    /// never shaded by direction, `terrain_model` has its own `shade` option, and items keep their
+    /// own lighting. Each call starts shaded; kept geometry (`keep`) stays as it was drawn. Under
+    /// a shader pack the pack gets these faces' unshaded colour and their normal, and lights
+    /// them as the rest of the block entity or mob.
+    /// `unlit(true)` overrides shading and light. `unlit(false)` restores the latest
+    /// `set_shade` and `set_light` settings.
+    fn set_shade(&mut self, shade: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_set_shade")
+    }
     /// What is drawn next is full bright with no directional shading while `on`, until
     /// `unlit(false)` or the end of the draw: vanilla's `eyes` render type (`RenderTypes.eyes`,
     /// the look of a spider's or an enderman's eyes: every face the texture times the tint,
@@ -525,6 +565,26 @@ pub trait BlockEntityDrawContext {
     /// (0xFFFFFF for none). False for an unknown sprite.
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_quad")
+    }
+    /// Draws a quad with `corners` in blocks under `draw`'s pose (top left, bottom left, bottom
+    /// right, top right as seen from its front) under `render_type` (from
+    /// [`RenderAssets::entity_solid`], [`RenderAssets::entity_cutout`] or
+    /// [`RenderAssets::entity_translucent`]), with unit-square per-corner `uv` coordinates
+    /// (`[0.0, 0.0]` to `[1.0, 1.0]`) and 0xRRGGBB `tint` (`0xFFFFFF` for none).
+    ///
+    /// Samples the dynamic texture live when the frame draws, so per-frame updates via
+    /// `update_dynamic_texture` or `update_dynamic_texture_region` appear without rebuilding
+    /// geometry. Returns `false` and draws nothing when `render_type` is unknown, the dynamic
+    /// texture is not live at submission time, a corner or UV is non-finite, or during a
+    /// first-person hand draw.
+    fn textured_quad(
+        &mut self,
+        render_type: RenderTypeRef,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        tint: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_textured_quad")
     }
     /// Draws a box from `from` to `to` (texels of 16 per block, as a block
     /// model's element) under `draw`'s pose, with the faces given, by
@@ -591,6 +651,25 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_item")
     }
+    /// Draws `stack` as [`item`](Self::item) does, multiplying every vertex colour by
+    /// straight-alpha `argb` (`0xAARRGGBB`), tinted layers included.
+    ///
+    /// When the alpha byte is below `255`, plain and foil item quads move to the translucent
+    /// item sheet so they draw alpha-blended (in submission order, like the other translucent
+    /// items); foil quads take a faded-glint sheet whose alpha follows the tint rather than
+    /// stopping at the glint strength. Quads already on the translucent plain sheet or using
+    /// special overlays keep their material and take only the colour.
+    /// `0xFFFFFFFF` draws identically to `item`. A zero alpha draws nothing and returns `false`.
+    fn item_tinted(
+        &mut self,
+        stack: &ItemStack,
+        display: ItemDisplayContext,
+        owner_yaw: Option<f32>,
+        seed: i32,
+        argb: u32,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_item_tinted")
+    }
     /// What is drawn next turns by itself: `degrees_per_tick` degrees each tick of the
     /// animation clock (`animation_time`; a shaft at `rpm` turns `rpm * 0.3`), about `axis`
     /// through `pivot`, both in blocks from the block's corner whatever the pose,
@@ -616,21 +695,31 @@ pub trait BlockEntityDrawContext {
     fn model(&mut self, model: ModelRef, tint: u32) -> Result<(), ModelError> {
         unimplemented!("BlockEntityDrawContext::draw_model")
     }
-    /// Draws the resolved standalone model under `draw`'s pose, as [`Self::model`] places it,
-    /// with the terrain's own materials: the block sprites (animated, mipmapped with vanilla's
-    /// moving-block sampler), back faces culled, colour and depth written as opaque terrain, lit
-    /// by `draw.light` raised by each quad's own emission. `options` picks the material
-    /// (each quad's `solid`, `cutout` or `cutout_mipped`, or one for all: cutout discards
-    /// under alpha 0.1, cutout-mipped under 0.5), the directional
-    /// shading (independent of light), one sprite drawn as another with moved UVs, a UV
-    /// shrink, and a `0xRRGGBB` tint on quads with a tint index. What a machine's belts,
-    /// shafts and casings draw with. A refusal draws nothing.
+    /// Draws the resolved standalone or block-state model under `draw`'s pose, as [`Self::model`]
+    /// places it, with the terrain's own materials: the block sprites (animated, mipmapped with the
+    /// moving-block sampler), back faces culled, colour and depth written (opaque or sorted translucent),
+    /// lit by `draw.light` raised by each quad's own emission. `options` picks the material
+    /// (each quad's `solid`, `cutout`, `cutout_mipped` or `translucent`, or one for all: cutout
+    /// discards under alpha 0.1, cutout-mipped under 0.5, translucent
+    /// alpha-blends far to near with cutout 0.1 and depth writes), the directional shading
+    /// (independent of light), one sprite drawn as another with moved UVs, a UV shrink, a
+    /// `0xRRGGBB` tint on quads with a tint index. A refusal draws nothing.
     fn terrain_model(
         &mut self,
         model: ModelRef,
         options: TerrainModelOptions<'_>,
     ) -> Result<(), TerrainModelError> {
         unimplemented!("BlockEntityDrawContext::draw_terrain_model")
+    }
+    /// Like [`Self::terrain_model`], multiplying every quad by `0xAARRGGBB` after baked colour
+    /// and tint. An alpha below `0xFF` draws the model translucent.
+    fn terrain_model_colored(
+        &mut self,
+        model: ModelRef,
+        options: TerrainModelOptions<'_>,
+        color: u32,
+    ) -> Result<(), TerrainModelError> {
+        unimplemented!("BlockEntityDrawContext::terrain_model_colored")
     }
     /// Draws `text` under `draw`'s pose as vanilla's `Font.drawInBatch` draws a component in
     /// the world (a sign's line, a text display's): in the pose's x-y plane, one unit a font
@@ -697,15 +786,20 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
-    /// under `draw`'s pose), as a tank's contents: `minecraft:water` or `minecraft:lava` with no
-    /// components. Each face tiles the fluid's animated still sprite (`block/water_still`), one
-    /// tile per block, cut at whole-block lines and keeping each part's place in its tile, with
-    /// no inset of the box. The tint is the stack's, not the biome's water colour, unless
-    /// `options.argb` replaces it. Sky light stays as `draw.light`; block light rises to the
-    /// fluid's own (15 for lava). No face is shaded by direction. Faces are sorted far to
-    /// near, alpha blended, culled from behind and write depth, drawn with the block entities
-    /// before the level's translucent terrain. A stack of 0 draws nothing and is `Ok` without
-    /// checking `bounds`; a refusal draws nothing.
+    /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any
+    /// fluid with a declared look (`data/<mod>/horizon/fluid/<name>.json`). Components on `stack`
+    /// are ignored. Each face tiles the fluid's animated still sprite (`block/water_still`) — or a
+    /// flat colour when the look names no sprite — one tile per block, cut at whole-block lines and
+    /// keeping each part's place in its tile, with no inset of the box. The tint is the fluid's own
+    /// (plain water `0xFF3F76E4`, lava white, or the look's tint defaulting to `0xFF9A9A9A`), never
+    /// the biome's water colour, unless `options.argb` replaces it. Sky light stays as `draw.light`;
+    /// block light rises to the fluid type's `light_level` (15 for lava). No face is shaded by
+    /// direction. Faces are sorted far to near, alpha blended, culled from behind and write depth,
+    /// drawn with the block entities before the level's translucent terrain. Returns
+    /// [`FluidBoxError::UnsupportedFluid`] for `minecraft:empty` or an unresolved fluid, and
+    /// [`FluidBoxError::MissingSprite`] for a fluid with no look or a sprite the loaded resources
+    /// lack. A stack of 0 draws nothing and is `Ok` without checking `bounds`; a refusal draws
+    /// nothing.
     fn fluid_box(
         &mut self,
         stack: &FluidStack,
@@ -792,6 +886,33 @@ pub trait WorldDrawContext {
     ) -> Result<(), PipelineDrawError> {
         unimplemented!("WorldDrawContext::pipeline_quads")
     }
+    /// Draw the mod pipeline `pipeline` once over the whole view, at the current stage, as one
+    /// quad of the per-view capacity. It lies on the near plane, so the far plane never cuts it
+    /// and it passes a depth test against the world: a shader that marches along its rays stops
+    /// them itself, at `pipeline_scene_distance` when its pipeline
+    /// [reads the scene depth](crate::RenderPipeline::reads_scene_depth). Its shader gets
+    /// `position`, a point on the pixel's ray just past the near plane
+    /// (`normalize(input.position - frame.eye)` is the ray), `uv` from 0 to 1 from the top left
+    /// and white.
+    /// On `Err`, nothing is drawn.
+    fn pipeline_screen(&mut self, pipeline: RenderPipelineRef) -> Result<(), PipelineDrawError> {
+        unimplemented!("WorldDrawContext::pipeline_screen")
+    }
+    /// Write `bytes` into `pipeline`'s buffer at place `buffer` among those it registered with
+    /// [`RenderPipeline::reads_buffer`](crate::RenderPipeline::reads_buffer) (the first is 0),
+    /// from byte `offset`. The rest of the buffer keeps what it held, frame to frame, so write
+    /// only what changed. Every write of a frame lands before its first draw, in the order
+    /// written; a view writes at most the buffer's size into it. `offset` and the length are
+    /// multiples of 4. On `Err`, nothing of this call is written.
+    fn write_pipeline_buffer(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        buffer: u32,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), PipelineDrawError> {
+        unimplemented!("WorldDrawContext::write_pipeline_buffer")
+    }
     /// Queued counts and fixed capacities, shared by both depth modes and all listeners.
     /// Capacity is allocated during setup, never grown during submission.
     fn usage(&self) -> WorldDrawUsage {
@@ -801,16 +922,19 @@ pub trait WorldDrawContext {
     ///
     /// One batch per model. The engine uploads only the instance records on the opaque
     /// and cutout route, and bakes the same prepared geometry on the CPU when a shader
-    /// pack, a copy with an [`Overlay`], or another route cannot take instances. A
-    /// `shaders/` pack shades those copies as block entities, with the program that shades
-    /// [`BlockEntityDrawContext::model`]. A model with a translucent face is refused with
-    /// [`InstanceError::Translucent`] and is never drawn as solid.
-    /// Tint is `0xAARRGGBB` and light is [`LightCoords`]: both stay in
+    /// pack, a copy with an [`Overlay`], a non-white [`ModelInstance::color`], non-zero
+    /// [`ModelInstance::hidden_faces`], a translucent model, or a block-state model cannot
+    /// take GPU instances. A `shaders/` pack shades opaque standalone CPU copies as block
+    /// entities, with the program that shades [`BlockEntityDrawContext::model`]; translucent
+    /// copies and block-state models draw through the terrain-model materials (sorted far to
+    /// near when translucent).
+    /// Tint and colour are `0xAARRGGBB` and light is [`LightCoords`]: all stay in
     /// vanilla's space, and the engine converts them to the frame. A tint's alpha
     /// multiplies only faces that have a tint index, the same as vanilla's model
-    /// renderer. The view budget is 16,384 copies. Pass at most that many: a longer
-    /// list is refused with [`InstanceError::CapacityExceeded`] before any copy is
-    /// examined. On wasm the guest pays for the list it passes, because the runtime
+    /// renderer; `color` multiplies every face after baked colour and `tint`, alpha included,
+    /// and an alpha below `0xFF` draws translucent. The view budget is 16,384 copies. Pass at
+    /// most that many: a longer list is refused with [`InstanceError::CapacityExceeded`] before
+    /// any copy is examined. On wasm the guest pays for the list it passes, because the runtime
     /// lifts the slice before that check. Within the bound, copies outside the frustum
     /// are omitted and do not count. On `Err`, nothing from this call is drawn.
     fn draw_model_instances(

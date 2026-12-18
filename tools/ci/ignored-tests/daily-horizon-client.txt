@@ -45,6 +45,8 @@ horizon-client game::container_loot::tests::transfers_between_containers lib dai
 horizon-client game::crafting_recipe_kind_tests::registered_crafting_remainder_drops_through_server_item_toss lib daily resources
 horizon-client game::crafting_recipe_kind_tests::unregistered_serializer_failed_reload_preserves_previous_recipes lib daily resources
 horizon-client game::creatures::mob_pearl_hook_tests::a_landed_ender_pearl_bursts_into_portal_particles lib daily resources
+horizon-client game::creatures::spawn_eggs_tests::an_egg_on_your_own_wolf_gives_a_tame_pup_of_yours lib daily resources
+horizon-client game::creatures::spawn_eggs_tests::an_egg_used_on_a_block_plays_the_new_mobs_ambient_sound lib daily resources
 horizon-client game::dedicated::tests::console_logging_survives_closed_stdout lib daily child-process
 horizon-client game::dispenser::decision_tests::crown_is_prepared_once_for_three_and_eight_dispenser_candidates lib daily resources
 horizon-client game::dispenser::tests::dispensed_shears_cut_the_leads_a_server_player_holds lib daily game-boot
@@ -65,6 +67,7 @@ horizon-client game::equip_answers::tests::local_shift_click_prepares_once_and_p
 horizon-client game::equip_answers::tests::menu_replacement_with_an_unsubscribed_item_stays_stale lib daily resources
 horizon-client game::equip_answers::tests::missing_despawned_and_readmitted_entities_refuse_but_no_listener_keeps_data lib daily resources
 horizon-client game::equip_answers::tests::source_mutations_refuse_prepared_equip_without_reconversion_or_callback lib daily resources
+horizon-client game::explosion::exposure_shortcut_tests::exposure_by_the_table_and_the_cell_walk_is_the_rays_exposure lib daily resources
 horizon-client game::explosion_detonate::tests::a_nested_blast_keeps_its_own_spared lib daily game-boot
 horizon-client game::explosion_detonate::tests::a_position_taken_out_keeps_its_block lib daily game-boot
 horizon-client game::explosion_detonate::tests::an_added_entity_is_hurt_and_an_empty_handle_is_refused lib daily game-boot
@@ -315,6 +318,7 @@ horizon-client game::server_reload::tests::datapack_publication_tests::data_map_
 horizon-client game::server_reload::tests::datapack_publication_tests::data_map_reload_add_uses_staged_membership lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::data_map_reload_remove_uses_staged_membership lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::datapack_game_open_reload_and_exhaustion_are_atomic lib daily game-boot
+horizon-client game::server_reload::tests::datapack_publication_tests::failed_registry_load_keeps_the_old_recipes_until_repaired lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::refused_reload_names_the_pack_and_keeps_the_old_generation lib daily game-boot
 horizon-client game::server_reload::tests::datapack_publication_tests::remote_reload_never_decodes_local_registry_files lib daily game-boot
 horizon-client game::server_travel::changed_dimension_tests::a_command_teleport_into_the_nether_is_heard_once_on_every_server lib daily resources

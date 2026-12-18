@@ -355,6 +355,7 @@ mod tests {
                         value,
                         age: 0,
                         on_ground: true,
+                        support: Default::default(),
                         count: 1,
                         fire_ticks: 0,
                         ticks,
@@ -362,6 +363,8 @@ mod tests {
                         air: 300,
                         no_gravity: true,
                         following: None,
+                        first_tick: false,
+                        size_answer: None,
                     }
                 };
                 // A takes X; B, far off, ticks after A. The award is id 160.

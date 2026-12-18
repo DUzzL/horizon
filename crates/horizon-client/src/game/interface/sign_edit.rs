@@ -228,6 +228,7 @@ impl Game<'_> {
             level: None,
             block: None,
             cart: None,
+            block_name: None,
         }
     }
     /// Run a sign's `run_command` line as the prefixed command vanilla runs
@@ -531,15 +532,12 @@ impl Game<'_> {
             .player_uuid
             .map(horizon_client::lan::playerdata::ints_uuid);
         if me == Some(who) && self.player.is_some() {
-            return self.eye_position().is_some_and(|eye| {
-                horizon_client::lan::guest::within_block_range(eye, self.reach() + 4.0, at)
-            });
+            return self.within_block_interaction_range(at, 4.0);
         }
         self.lan.as_ref().is_some_and(|host| {
-            host.hub
-                .guests
-                .iter()
-                .any(|g| g.uuid == who && g.within_block_range(at, 4.0))
+            host.hub.guests.iter().any(|g| {
+                g.uuid == who && g.within_interaction_range(&host.hub.loop_context, at, 4.0)
+            })
         })
     }
     /// `SignBlock.openTextEdit` for the front side after placement.
@@ -594,9 +592,14 @@ impl Game<'_> {
             return;
         };
         let (x, y, z) = edit.pos;
-        let near = self.eye_position().is_some_and(|eye| {
-            horizon_client::lan::guest::within_block_range(eye, self.reach() + 4.0, [x, y, z])
-        });
+        // The integrated world player gets the `block_interaction_range`
+        // hook's decision here. A remote client keeps the attribute reach
+        // plus four: the hook is server-side (its loop context and mods are
+        // not loaded on the remote client), so its screen follows vanilla
+        // `AbstractSignEditScreen.tick` while the server's reservation in
+        // `tick_sign_editors` (which does ask the hook) decides whether an
+        // edit from a guest is accepted.
+        let near = self.within_block_interaction_range([x, y, z], 4.0);
         let sign = matches!(
             self.world.block_entities.get(&edit.pos),
             Some(BlockEntity::Sign(_))
@@ -938,7 +941,7 @@ impl Game<'_> {
     pub(super) fn sign_edit_click(&mut self, size: [u32; 2]) {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (x, y) = done_button(b.width, b.height);
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         if mx >= x && mx < x + 200.0 && my >= y && my < y + 20.0 {
             self.audio.play_button_click();
             self.close_sign_editor();
@@ -1102,8 +1105,10 @@ impl Game<'_> {
             }
             horizon_client::preedit::report_caret(caret_x, ly, line_height);
         }
-        // The four lines are fields (a click picks one, as `sign_edit_click` does) and Done is a
-        // button, so `ui` lists them and `click-button Done` presses it, as on the book screen.
+        // The four lines are fields (a click picks one, as `sign_edit_click` does)
+        // and Done is a button, so `ui` lists them and `click-button Done` presses it,
+        // as on the book screen. These are controller-only targets; keyboard targets
+        // filter out Kind::Field when the sign overlay is active.
         let max_width = sign.max_line_width();
         for i in 0..text.lines.len() {
             horizon_client::widgets::target_as(
@@ -1116,6 +1121,8 @@ impl Game<'_> {
                 horizon_client::widgets::Kind::Field,
             );
         }
+        // Done is a button, so `ui` lists it and `click-button Done` presses it,
+        // as on the book screen.
         let (bx, by) = done_button(w, h);
         horizon_client::widgets::record(&done_label(), [bx, by, 200.0, 20.0], true);
         horizon_client::widgets::target([bx, by, 200.0, 20.0]);
@@ -1128,7 +1135,7 @@ impl Game<'_> {
             horizon_client::widgets::Narratable::button(done_label(), [bx, by, 200.0, 20.0], true)
         });
         // AbstractButton.renderDefaultSprite: the highlighted sprite while hovered.
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.pixel();
         let hovered = mx >= bx && mx < bx + 200.0 && my >= by && my < by + 20.0;
         batch.sprite_scaled(
             atlas,

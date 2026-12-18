@@ -97,23 +97,23 @@ impl Menu {
             // then awardUsedRecipes, then one of each input.
             if self.state.kind == Kind::Smithing {
                 self.crafted_by(taken, taken.count as i32);
-                let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
-                if self.state.item_smithed_hook
-                    && env.loop_context.side() == LoopSide::Server
-                    && taken.count > 0
-                {
-                    self.state
-                        .item_smithed
-                        .push((inputs.clone(), taken.clone()));
-                }
-                if let Some((id, _)) = env.station_recipes.smithing_recipe(
-                    env.loop_context,
-                    env.enchantments,
-                    inputs[0].as_ref(),
-                    inputs[1].as_ref(),
-                    inputs[2].as_ref(),
-                ) {
-                    self.state.crafted.push((id.to_owned(), inputs.to_vec()));
+                // The client received a result stack, not a recipe to award.
+                if env.loop_context.side() == LoopSide::Server {
+                    let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
+                    if self.state.item_smithed_hook && taken.count > 0 {
+                        self.state
+                            .item_smithed
+                            .push((inputs.clone(), taken.clone()));
+                    }
+                    if let Some((id, _)) = env.station_recipes.smithing_recipe(
+                        env.loop_context,
+                        env.enchantments,
+                        inputs[0].as_ref(),
+                        inputs[1].as_ref(),
+                        inputs[2].as_ref(),
+                    ) {
+                        self.state.crafted.push((id.to_owned(), inputs.into()));
+                    }
                 }
             }
             for i in 0..3 {
@@ -188,7 +188,8 @@ impl Menu {
                         Some(crate::crafting::Recipe::Mod(_))
                     ) =>
             {
-                env.recipes.remainders(id, &grid, n, &|s| env.remainder(s))
+                env.recipes
+                    .remainders(env.loop_context, id, &grid, n, &|s| env.remainder(s))
             }
             Some(_) => grid
                 .iter()

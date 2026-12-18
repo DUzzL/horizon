@@ -37,6 +37,7 @@ use horizon_core::nbt::Tag;
 use schema::{Key, Ty, key, walk};
 pub use single::{
     MAX_DEPTH, UpgradeError, upgrade_block_entity, upgrade_block_state, upgrade_entity,
+    upgrade_item_stack,
 };
 pub use tables::{available as tables_available, set_resources};
 
@@ -210,7 +211,7 @@ fn strip_last_read(v: &mut Tag) {
 
 /// The entity or block entity `id` field, namespaced.
 pub fn id_is(v: &Tag, id: &str) -> bool {
-    as_str(v.get("id")).is_some_and(|s| dynamic::namespaced(&s) == id)
+    as_str(v.get("id")).is_some_and(|s| dynamic::namespaced_eq(&s, id))
 }
 
 /// `createRenamer`: the id namespaced, looked up in a table.
@@ -218,30 +219,34 @@ pub fn renamer<'a>(
     table: &'a [(&'a str, &'static str)],
 ) -> impl Fn(&str) -> Option<&'static str> + 'a {
     move |id: &str| {
-        let id = dynamic::namespaced(id);
         table
             .iter()
-            .find(|(from, _)| *from == id)
+            .find(|(from, _)| dynamic::namespaced_eq(id, from))
             .map(|(_, to)| *to)
     }
 }
 
 type FixFn = fn(&mut Cx);
 
-/// Every ported fix (from the 1.19 schemas on), in DataFixers order.
-fn fixes() -> Vec<(Key, FixFn)> {
-    let mut out = Vec::new();
-    fixes_legacy::register(&mut out);
-    fixes_flat::register(&mut out);
-    fixes_mid::register(&mut out);
-    fixes_cliffs::register(&mut out);
-    fixes_old::register(&mut out);
-    fixes_a::register(&mut out);
-    fixes_b::register(&mut out);
-    fixes_c::register(&mut out);
-    // DataFixerBuilder sorts the fixes of equal keys by registration, the rest by key.
-    out.sort_by_key(|(k, _)| *k);
-    out
+/// Every ported fix (from the 1.19 schemas on), in DataFixers order. Built
+/// once: `update` runs per chunk/entity/player, so rebuilding and sorting
+/// the table for every call was pure overhead (the table never changes).
+fn fixes() -> &'static [(Key, FixFn)] {
+    static FIXES: std::sync::OnceLock<Vec<(Key, FixFn)>> = std::sync::OnceLock::new();
+    FIXES.get_or_init(|| {
+        let mut out = Vec::new();
+        fixes_legacy::register(&mut out);
+        fixes_flat::register(&mut out);
+        fixes_mid::register(&mut out);
+        fixes_cliffs::register(&mut out);
+        fixes_old::register(&mut out);
+        fixes_a::register(&mut out);
+        fixes_b::register(&mut out);
+        fixes_c::register(&mut out);
+        // DataFixerBuilder sorts the fixes of equal keys by registration, the rest by key.
+        out.sort_by_key(|(k, _)| *k);
+        out
+    })
 }
 
 /// `DataFixer.update(type, data, from, to)` for a root value.
@@ -258,7 +263,7 @@ pub fn update(root: Ty, data: &mut Tag, from: i32, to: i32) {
     read_hooks(root, data, from_key);
     // ...then every fix above that key, up to the target version...
     let mut refreshed = from_key >= schema::flat::END;
-    for (k, fix) in fixes() {
+    for &(k, fix) in fixes() {
         if k > from_key && k / 10 <= to_version {
             if !refreshed && k >= schema::flat::END {
                 // The data of before 1.14 is read again once its own fixes are done.

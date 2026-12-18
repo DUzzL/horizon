@@ -35,6 +35,7 @@ fn entity(id: i32, kind: &str, at: [f64; 2]) -> EntityState {
         watching: false,
         hidden: None,
         tracking_range: None,
+        general: false,
     }
 }
 
@@ -178,6 +179,8 @@ fn cells_against_every_entity_looked_at(hiding: bool) {
                     .map(|(k, (tracker, out))| Viewer {
                         entity_id: 1 + k as i32,
                         horizon: true,
+                        head_sync: false,
+                        general_entity: false,
                         sources: None,
                         spectator: all[k].spectator,
                         permission: (k % 3) as u8,
@@ -249,6 +252,8 @@ fn hiding_run(
         let mut viewers = vec![Viewer {
             entity_id: 1,
             horizon: true,
+            head_sync: false,
+            general_entity: false,
             sources: None,
             spectator: false,
             permission: 0,

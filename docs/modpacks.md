@@ -148,9 +148,9 @@ derivative work. These rules are part of the pipeline, not advice to users:
    the mod's observed behaviour (the oracle and the harness), its own data files and its
    public documentation. The repository holds the pipeline, the API, metadata (ids, names, versions, licences, counts)
    and test fixtures we write ourselves.
-5. **Contacting authors or publishing any port is Ludovic's call.** Agents ask first.
+5. **Contacting authors or publishing any port is the council's call.** Agents ask first.
 
-This is engineering policy, not legal advice. Before anything is published, Ludovic decides,
+This is engineering policy, not legal advice. Before anything is published, the council decides,
 with advice if needed.
 
 ## What packs need, and what runs today
@@ -526,6 +526,14 @@ include them with the fewest left over (models often ignore `powered` or `waterl
 block's name breaking ties (`_pane`, `_gate`, `_trapdoor`). Walls and vines have the same
 property names; sides tested as `true` / `false` make a vine (Chipped's 11 vines, which the game
 refused as walls: their blockstates did not load).
+
+A mod's own processing recipes (a crusher's, an alloy smelter's) are recipes of a type the game
+has no recipe for. When one is a plain processing recipe - an input list, an output list and a
+time - carry writes it to `data/<id>/horizon/machine/<type path>.json`, grouped by recipe type:
+inputs in 26.3's ingredient form (`"id"`, `"#tag"`), outputs with their count and chance, the
+time in ticks and the energy in FE. Only the mod's own recipe types become machines, and a recipe
+whose result is an item the mod does not declare is left out as its recipe is. `carry-report.json`
+counts the machines and their recipes.
 
 ### 1. Import
 
@@ -1156,7 +1164,7 @@ Adventure lost three of YUNG's mods at start ("both use the namespace yungsapi")
 the mods that need porting (not counting performance mods and libraries), 2 of 81 ported partly, 20 of 66 and 42 of
 375. Every ported mod is Partial: their Java code (block entities, entities, Mixins) doesn't come along.
 
-## Open questions for Ludovic
+## Open questions for the council
 
 - Contacting authors of permissively licensed mods to publish ports (none contacted).
 - Whether players should run code-port agents themselves (their own Claude Code or Codex

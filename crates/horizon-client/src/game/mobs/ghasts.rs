@@ -46,7 +46,7 @@ impl Game<'_> {
                 self.boats
                     .iter()
                     .filter(|b| Some(b.id) != self.riding)
-                    .map(super::boats::Boat::bounds),
+                    .map(|b| self.client_boat_bounds(b)),
             )
             .collect()
     }
@@ -62,7 +62,7 @@ impl Game<'_> {
             .iter()
             .filter(|m| stops_movers(m))
             .map(|m| m.bounds())
-            .chain(self.boats.iter().map(super::boats::Boat::bounds))
+            .chain(self.boats.iter().map(|b| self.client_boat_bounds(b)))
             .collect()
     }
     /// Server `EntityGetter.getEntityCollisions` for a guest's move
@@ -95,7 +95,7 @@ impl Game<'_> {
             }
         }
         for b in &self.boats {
-            boxes.push(b.bounds());
+            boxes.push(self.client_boat_bounds(b));
             roots.push(None);
         }
         horizon_client::entities::ObstacleGrid::with_roots(boxes, roots)
@@ -135,7 +135,7 @@ impl Game<'_> {
         // Entity.interact: shears take the harness off again
         // (`Equippable.canBeSheared`), not from a ridden ghast
         // (`canShearEquipment`) nor by a sneaking player.
-        if item == "minecraft:shears"
+        if self.held_shears(super::item_abilities::ability::SHEARS_REMOVE_ARMOR)
             && !sneaking
             && self.mount_passenger_count(m.id) == 0
             && let Some(harness) = m.extra.body_stack()

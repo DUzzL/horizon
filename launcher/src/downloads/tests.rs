@@ -108,8 +108,27 @@ impl Server {
                         } else {
                             ("200 OK", String::new(), data.to_vec())
                         };
-                        let header=format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"fixture\"\r\n{extra}\r\n",body.len());
+                        let pause_after_prefix = path == "/pause-after-prefix" && range.is_none();
+                        let connection = if pause_after_prefix {
+                            "Connection: close\r\n"
+                        } else {
+                            ""
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"fixture\"\r\n{extra}{connection}\r\n",
+                            body.len()
+                        );
                         if write.write_all(header.as_bytes()).await.is_err() {
+                            state.active.fetch_sub(1, Relaxed);
+                            return;
+                        }
+                        // Keep this response incomplete until the cancelled client disconnects.
+                        if pause_after_prefix {
+                            if write.write_all(&body[..body.len().min(1024)]).await.is_ok() {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(6), read.fill_buf())
+                                        .await;
+                            }
                             state.active.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -694,9 +713,16 @@ async fn unknown_size_disconnect_restarts_without_appending_the_whole_response()
 fn cancelled_install_does_not_cancel_independent_metadata() {
     let server = run(Server::new(b"metadata".to_vec(), Duration::ZERO));
     crate::mojang::CANCEL.store(true, Relaxed);
-    let result = get_bytes(&format!("{}/file", server.url));
+    let url = format!("{}/file", server.url);
+    let result = get_bytes(&url);
+    let prepare = AtomicBool::new(false);
+    let prepared = install_metadata_with(&url, &prepare);
     crate::mojang::CANCEL.store(false, Relaxed);
     assert_eq!(result.unwrap(), b"metadata");
+    assert_eq!(prepared.unwrap(), b"metadata");
+    prepare.store(true, Relaxed);
+    assert!(install_metadata_with(&url, &prepare).is_err());
+    assert_eq!(install_metadata(&url).unwrap(), b"metadata");
 }
 #[tokio::test]
 #[ignore = "daily"]
@@ -929,16 +955,31 @@ async fn cancelled_single_stream_keeps_partial_and_resumes_without_refetching() 
     let body = data(16 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
     let dir = tempfile::tempdir().unwrap();
-    let engine = Downloader::new(config()).unwrap();
-    let artifact = server.artifact(&dir.path().join("single-resume"), "/slow", &body);
+    let engine = Downloader::new(Config {
+        read_timeout: Duration::from_secs(10),
+        ..config()
+    })
+    .unwrap();
+    let artifact = server.artifact(
+        &dir.path().join("single-resume"),
+        "/pause-after-prefix",
+        &body,
+    );
     let partial = PartialPaths::for_artifact(dir.path(), &artifact);
 
     let cancel = AtomicBool::new(false);
     let stop = async {
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        // The writer can buffer the whole prefix until cancellation flushes it.
+        while engine.metrics.counters.bytes.load(Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel.store(true, Relaxed);
     };
-    let (first, _) = tokio::join!(engine.download(&artifact, &cancel), stop);
+    let (first, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(engine.download(&artifact, &cancel), stop)
+    })
+    .await
+    .expect("the download should receive partial bytes and cancel");
     assert_eq!(first.unwrap_err(), CANCELLED);
     assert!(!artifact.path.exists());
     assert!(partial.data.exists(), "partial data file should be kept");
@@ -1133,4 +1174,23 @@ fn sweep_partials_removes_stale_and_mismatched_without_touching_recent_valid() {
     );
     assert!(!recent_part.exists() && !recent_meta.exists());
     assert!(unrelated.exists());
+}
+#[test]
+fn valid_sync_stops_hashing_once_the_stop_flag_is_signalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let body = b"already downloaded";
+    std::fs::write(&path, body).unwrap();
+    let sha1 = format!("{:x}", Sha1::digest(body));
+    let stop = AtomicBool::new(false);
+    // Unsignalled, validation is unchanged.
+    assert!(
+        valid_sync(&sha1, Some(body.len() as u64), &path, 8, &stop).unwrap(),
+        "matching file validates"
+    );
+    // Signalled (the awaiting future was cancelled/dropped), hashing stops as cancelled
+    // instead of running to the end of the file.
+    stop.store(true, Relaxed);
+    let error = valid_sync(&sha1, Some(body.len() as u64), &path, 8, &stop).unwrap_err();
+    assert_eq!(error.message, CANCELLED);
 }

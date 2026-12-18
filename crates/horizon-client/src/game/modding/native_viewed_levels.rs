@@ -4,7 +4,9 @@
 //! `block_state`, `clip`, `collision_boxes` and `has_collisions` read its world (`viewed_worlds`),
 //! as do the reads built on `level_block_state`: `block`, `block_property` and the both-sided
 //! fluid reads (`fluid_shape`, `fluid_height`, `fluid_height_for_camera`,
-//! `fluid_can_be_replaced_with`). A read never writes and never loads a column: a column the
+//! `fluid_can_be_replaced_with`), and the chunk reads (`chunk`, `level_loaded_chunks`,
+//! `chunk_sections`, `chunk_heightmap`, `chunk_sections_with_block`). A read never writes and
+//! never loads a column: a column the
 //! world does not hold is None. The handle answers None from the server's close of the level,
 //! and from a Login, a Respawn or a new configuration phase, which drop every viewed world. A
 //! `LevelRef` names a level and the client level's epoch, not one open of the view: a close and
@@ -15,6 +17,14 @@
 use super::Game;
 use horizon_client::world::World;
 use mod_api::{DimensionKey, LevelRef};
+
+/// Whether `pos` in `world` sees the sky (`BlockAndLightGetter.canSeeSky`): the published sky
+/// light is full (15). Always false in dimensions without a sky layer; in skylit dimensions
+/// `World::light` gives full sky above the allocated column and where no column is resident.
+/// Never loads chunks.
+pub(super) fn world_can_see_sky(world: &World, pos: [i32; 3]) -> bool {
+    world.shape.sky_light && (world.light(pos[0], pos[1], pos[2]) >> 4) >= 15
+}
 
 impl Game<'_> {
     /// On a client, the key of the level `dimension` names: the one it shows, or one the server
@@ -181,6 +191,262 @@ mod tests {
         );
     }
 
+    /// A client reads block face support and sky visibility from both `LevelRef` (own and viewed)
+    /// and `LevelHost` (its own level) without loading chunks.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_reads_block_face_sturdy_and_can_see_sky() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use horizon_client::block_entity_anim::{Shulker, ShulkerStatus};
+        use horizon_client::chunk::Light;
+        use mod_api::{LevelHost as _, SupportType, WorldEpoch};
+        use std::sync::Arc;
+
+        fn paint(world: &mut horizon_client::world::World, y: i32, packed: u8) {
+            let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).expect("column"));
+            let index = chunk.section_index(y).expect("section");
+            Arc::make_mut(&mut chunk.sections[index]).light = Light::Uniform(packed);
+        }
+
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        let (own, viewed) = viewing(&mut game);
+
+        // Cached face support: stone at POCKET in own, air at POCKET in viewed, stone at [3, 71, 5] in viewed.
+        assert_eq!(
+            own.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+        assert_eq!(
+            viewed.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(false)
+        );
+        assert_eq!(
+            viewed.block_face_sturdy(&game, [3, 71, 5], BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+        // A deferred client block notice overrides the player's own level state without
+        // affecting viewed levels.
+        game.client_block_notice.set(Some((POCKET, BlockStateId(0))));
+        assert_eq!(
+            own.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(false)
+        );
+        game.client_block_notice
+            .set(Some(([3, 71, 5], BlockStateId(1))));
+        assert_eq!(
+            own.block_face_sturdy(&game, [3, 71, 5], BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+        game.client_block_notice
+            .set(Some(([3, 71, 5], BlockStateId(0))));
+        assert_eq!(
+            viewed.block_face_sturdy(&game, [3, 71, 5], BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+        game.client_block_notice.set(None);
+        assert_eq!(
+            own.block_face_sturdy(&game, [16, POCKET[1], 5], BlockFace::Up, SupportType::Full),
+            None
+        );
+        assert_eq!(
+            viewed.block_face_sturdy(&game, [16, POCKET[1], 5], BlockFace::Up, SupportType::Full),
+            None
+        );
+        assert_eq!(
+            own.block_face_sturdy(&game, [3, 10000, 5], BlockFace::Up, SupportType::Full),
+            None
+        );
+
+        // Dynamic face support on a client: shulker box closed vs open.
+        let shulker = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:shulker_box")
+            .unwrap();
+        game.world
+            .set(POCKET[0], POCKET[1], POCKET[2], shulker)
+            .unwrap();
+        assert_eq!(
+            own.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+        game.world.shulkers.insert(
+            POCKET,
+            Shulker {
+                status: ShulkerStatus::Opened,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            own.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(false)
+        );
+        assert_eq!(
+            own.block_face_sturdy(&game, POCKET, BlockFace::Down, SupportType::Full),
+            Some(true)
+        );
+
+        let block = game
+            .remote
+            .as_ref()
+            .unwrap()
+            .builtin
+            .get("minecraft:block")
+            .unwrap()
+            .id("minecraft:shulker_box")
+            .unwrap();
+        let event = |b1| {
+            C::BlockEvent(play::BlockEvent {
+                pos: POCKET,
+                block,
+                b0: 1,
+                b1,
+            })
+        };
+        game.handle_packet(run(1, &[set(POCKET, shulker.0), event(1)]))
+            .unwrap();
+        assert_eq!(
+            viewed.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(false)
+        );
+        for _ in 0..10 {
+            game.remote
+                .as_mut()
+                .unwrap()
+                .viewed
+                .tick_shulkers(&game.be_anims);
+        }
+        game.handle_packet(run(1, &[event(0)])).unwrap();
+        for _ in 0..10 {
+            game.remote
+                .as_mut()
+                .unwrap()
+                .viewed
+                .tick_shulkers(&game.be_anims);
+        }
+        assert_eq!(
+            viewed.block_face_sturdy(&game, POCKET, BlockFace::Up, SupportType::Full),
+            Some(true)
+        );
+
+        // Sky visibility: full sky (15) in own Overworld vs block light 15 / sky 14, boundaries, and Nether (no sky layer).
+        let max_y = game.world.shape.min_y + game.world.shape.height;
+        let min_y = game.world.shape.min_y;
+        paint(&mut game.world, POCKET[1], 0xF0);
+        assert_eq!(own.can_see_sky(&game, POCKET), Some(true));
+        paint(&mut game.world, POCKET[1], 0xEF);
+        assert_eq!(own.can_see_sky(&game, POCKET), Some(false));
+        assert_eq!(own.can_see_sky(&game, [3, max_y, 5]), Some(true));
+        assert_eq!(own.can_see_sky(&game, [3, min_y - 1, 5]), Some(false));
+        assert_eq!(own.can_see_sky(&game, [16, POCKET[1], 5]), Some(true));
+
+        let viewed_world = &mut game
+            .remote
+            .as_mut()
+            .unwrap()
+            .viewed
+            .get_mut(1)
+            .unwrap()
+            .world;
+        paint(viewed_world, POCKET[1], 0xFF);
+        // The viewed-worlds fixture's `spawn` names dimension type 0 (the Overworld's) for
+        // every dimension, so this world carries the Overworld shape; a Nether-typed open
+        // sets `sky_light` false through its format shape. Mirror that here: full painted
+        // sky light still cannot see the sky in a dimension without a sky layer.
+        viewed_world.shape.sky_light = false;
+        let viewed_max_y = viewed_world.shape.min_y + viewed_world.shape.height;
+        assert_eq!(viewed.can_see_sky(&game, POCKET), Some(false));
+        assert_eq!(viewed.can_see_sky(&game, [3, viewed_max_y, 5]), Some(false));
+        assert_eq!(viewed.can_see_sky(&game, [16, POCKET[1], 5]), Some(false));
+
+        // Stale handles still return None.
+        let stale = LevelRef::new(WorldEpoch::new(own.epoch().get() + 1), own.dimension());
+        assert_eq!(
+            stale.block_face_sturdy(&game, POCKET, BlockFace::Down, SupportType::Full),
+            None
+        );
+        assert_eq!(stale.can_see_sky(&game, POCKET), None);
+
+        // Client LevelHost matches LevelRef on the player's own level.
+        game.with_level(|_, level, _| {
+            assert_eq!(
+                level.face_sturdy(POCKET, BlockFace::Up, SupportType::Full),
+                Some(false)
+            );
+            assert_eq!(
+                level.face_sturdy(POCKET, BlockFace::Down, SupportType::Full),
+                Some(true)
+            );
+            assert_eq!(
+                level.face_sturdy([16, POCKET[1], 5], BlockFace::Up, SupportType::Full),
+                None
+            );
+            assert_eq!(level.can_see_sky(POCKET), Some(false));
+            assert_eq!(level.can_see_sky([3, max_y, 5]), Some(true));
+            assert_eq!(level.can_see_sky([16, POCKET[1], 5]), Some(true));
+        });
+
+        // Neither read loaded any chunk.
+        assert_eq!(game.world.chunks.len(), 1);
+        let viewed_world = &game.remote.as_ref().unwrap().viewed.get(1).unwrap().world;
+        assert_eq!(viewed_world.chunks.len(), 1);
+    }
+
+    #[test]
+    fn world_can_see_sky_respects_sky_layer_and_storage_boundaries() {
+        use super::world_can_see_sky;
+        use horizon_client::chunk::{Chunk, Light};
+        use horizon_client::world::World;
+        use horizon_world::registry::BlockStateId;
+        use std::sync::Arc;
+
+        fn paint(world: &mut World, y: i32, packed: u8) {
+            let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).expect("column"));
+            let index = chunk.section_index(y).expect("section");
+            Arc::make_mut(&mut chunk.sections[index]).light = Light::Uniform(packed);
+        }
+
+        let mut skylit = World::new(BlockStateId(0), 0);
+        skylit.shape.sky_light = true;
+        skylit.chunks.insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let max_y = skylit.shape.min_y + skylit.shape.height;
+        let min_y = skylit.shape.min_y;
+        paint(&mut skylit, 64, 0xF0);
+        assert!(world_can_see_sky(&skylit, [0, 64, 0]));
+        paint(&mut skylit, 64, 0xEF);
+        assert!(
+            !world_can_see_sky(&skylit, [0, 64, 0]),
+            "block light 15 with sky light 14 does not see sky"
+        );
+        assert!(
+            world_can_see_sky(&skylit, [0, max_y, 0]),
+            "above build height in skylit dimension"
+        );
+        assert!(
+            !world_can_see_sky(&skylit, [0, min_y - 1, 0]),
+            "below build height"
+        );
+        assert!(
+            world_can_see_sky(&skylit, [16, 64, 0]),
+            "unloaded column defaults to full sky in skylit dimension"
+        );
+        assert_eq!(skylit.chunks.len(), 1, "reading sky never loads chunks");
+
+        let mut no_sky = World::new(BlockStateId(0), 0);
+        no_sky.shape.sky_light = false;
+        no_sky.chunks.insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let no_sky_max_y = no_sky.shape.min_y + no_sky.shape.height;
+        paint(&mut no_sky, 64, 0xFF);
+        assert!(!world_can_see_sky(&no_sky, [0, 64, 0]));
+        assert!(!world_can_see_sky(&no_sky, [0, no_sky_max_y, 0]));
+        assert!(!world_can_see_sky(&no_sky, [16, 64, 0]));
+        assert_eq!(no_sky.chunks.len(), 1, "reading sky never loads chunks");
+    }
+
     /// The viewed level's handle reads the viewed world's block where the player's own level
     /// holds another: air against stone at the same position.
     #[test]
@@ -194,8 +460,84 @@ mod tests {
         assert_eq!(state(&game, own, POCKET), Some(1));
         assert_eq!(state(&game, viewed, [3, 71, 5]), Some(1));
         assert_eq!(state(&game, viewed, [3, 80, 5]), Some(0));
+        // `state_is_suffocating`: a constant answer reads on a viewed level, but a shulker
+        // box needs its animation state, which a viewed level does not maintain, so it is
+        // None there rather than a guessed closed box; the player's own level (no block
+        // entity at `POCKET`) counts it closed.
+        let stone = api(1);
+        let shulker: BlockState = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:shulker_box")
+            .unwrap()
+            .try_into_api()
+            .unwrap();
+        assert_eq!(viewed.state_is_suffocating(&game, stone, POCKET), Some(true));
+        assert_eq!(viewed.state_is_suffocating(&game, shulker, POCKET), None);
+        assert_eq!(own.state_is_suffocating(&game, shulker, POCKET), Some(true));
         // A level the server did not open has no handle.
         assert_eq!(game.level("minecraft:the_end"), None);
+    }
+
+    /// The chunk reads see the level a client shows and one it views: the handles and sections
+    /// a server mod reads answer from each world's own chunks, and a column neither holds is
+    /// None.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_reads_the_chunks_of_the_level_it_shows_and_one_it_views() {
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        let (own, viewed) = viewing(&mut game);
+        let own_chunk = game.chunk(own, [0, 0]).unwrap();
+        let viewed_chunk = game.chunk(viewed, [0, 0]).unwrap();
+        assert_eq!(game.chunk(own, [1, 0]), None);
+        assert_eq!(game.chunk(viewed, [1, 0]), None);
+        assert_eq!(
+            game.level_loaded_chunks(viewed).unwrap(),
+            vec![viewed_chunk]
+        );
+        let block = |sections: &[mod_api::SectionData], pos: [i32; 3]| -> String {
+            let section = sections.iter().find(|s| s.y == pos[1] >> 4).unwrap();
+            let index = (((pos[1] & 15) << 8) | ((pos[2] & 15) << 4) | (pos[0] & 15)) as usize;
+            section.block_palette[usize::from(section.blocks[index])].clone()
+        };
+        let own_sections = own_chunk.sections(&game).unwrap();
+        let viewed_sections = viewed_chunk.sections(&game).unwrap();
+        // The pocket: the player's own level has stone there, the viewed one air; just above it,
+        // the other way round.
+        assert_eq!(block(&own_sections, POCKET), "minecraft:stone");
+        assert_eq!(block(&viewed_sections, POCKET), "minecraft:air");
+        let above = [POCKET[0], POCKET[1] + 1, POCKET[2]];
+        assert_eq!(block(&own_sections, above), "minecraft:air");
+        assert_eq!(block(&viewed_sections, above), "minecraft:stone");
+        // The viewed column (0, 0) is stone up to 79, so its motion-blocking height is 80; the
+        // player's own column there is all air and reads the build floor.
+        assert_eq!(
+            game.chunk_heightmap(viewed_chunk, mod_api::Heightmap::MotionBlocking)
+                .unwrap()[0],
+            80
+        );
+        assert_eq!(
+            game.chunk_heightmap(own_chunk, mod_api::Heightmap::MotionBlocking)
+                .unwrap()[0],
+            -64
+        );
+        // Nine stone sections in the viewed column, y -4 to 4; one pocket in the player's own.
+        let stone = game
+            .block_state_id("minecraft:stone")
+            .unwrap()
+            .try_into_api()
+            .unwrap()
+            .block();
+        assert_eq!(
+            game.chunk_sections_with_block(viewed_chunk, stone).unwrap(),
+            (-4..=4).collect::<Vec<i32>>()
+        );
+        assert_eq!(
+            game.chunk_sections_with_block(own_chunk, stone).unwrap(),
+            vec![4]
+        );
     }
 
     /// A ray down onto the viewed level's stone hits its top, while the same ray in the

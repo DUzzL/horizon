@@ -25,8 +25,7 @@ use super::native_post::kept::StageReads;
 use super::native_post::trace::{StageTrace, TraceShape};
 use super::native_post::{NativeFrame, present_constants};
 
-/// What a run of the entity geometry is to the stage, as `EntityInput.kind` numbers it. The
-/// hand has a kind too (3), and reaches the stage once it is drawn through it.
+/// What a run of the entity geometry is to the stage, as `EntityInput.kind` numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum EntityKind {
@@ -36,6 +35,8 @@ pub enum EntityKind {
     BlockEntity = 1,
     /// Dropped items, those in item frames and item displays.
     Item = 2,
+    /// The first-person hand and what it holds (`EntityBatch::stage_hand`).
+    Hand = 3,
     /// The particles (`ParticleEngine.extract`'s camera-facing quads), opaque and translucent.
     Particle = 4,
 }
@@ -233,9 +234,12 @@ const PREFIX: &str = "horizon_vanilla_";
 /// and the stage comes between the steps of `entity_color`. Every name here starts with
 /// `horizon_`, which a pack's files may not declare. It stops at the stage's colour, before
 /// the glint: `shader_source` ends it with `GLINT` and the fog.
-const ENTRIES: &str = "
+const ENTRIES: &str = "@albedo_global@
 // The manifest's `[entity] coverage`: true for `pack`.
 override horizon_entity_coverage_pack: bool = false;
+// The hand's pipeline, drawn over the finished frame at the window's size, not the world's:
+// `screen` comes from the vertex's own projection there.
+override horizon_entity_overlay: bool = false;
 struct horizon_entity_out {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -257,6 +261,8 @@ struct horizon_entity_out {
     // quad as, `EntityInput.kind` + 1, or 0 for one Horizon draws itself. Bit 6: a retained
     // block entity's, which Horizon draws without HDR's mark. From bit 8: entity.wgsl's `tier`.
     @location(10) @interpolate(flat) flags: u32,
+    // The vertex's clip position, for `screen` where the pass isn't the world's size.
+    @location(11) screen_clip: vec4<f32>,
 }
 fn horizon_entity_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec4<u32>, normal: vec4<f32>, glint_uv: vec2<f32>, kind: u32) -> horizon_entity_out {
@@ -297,11 +303,11 @@ fn horizon_entity_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: 
     // Full light in the vertex itself (`mobs::render::FULL_BRIGHT`), whatever a dynamic light
     // adds: how every full-bright layer is drawn.
     let full = u32(light.x == 240u && light.y == 240u);
-    // Blended: a translucent render type, and a translucent item or particle (overlays 32, 33
-    // and 15), which blends without taking the transparency path.
-    let blended = ((layer >> 24u) & 1u) | u32(o == 15u || o == 32u || o == 33u);
+    // Particles and translucent items (including faded foil) also blend outside the OIT path.
+    let blended = ((layer >> 24u) & 1u) | u32(o == 15u || o == 32u || o == 33u || o == 46u);
     out.flags = v.cull | (full << 1u) | (blended << 2u) | (staged << 3u)
         | (((layer >> 16u) & 0xffu) << 8u)@entity_material_flags@;
+    out.screen_clip = out.clip;
     return out;
 }
 @vertex fn horizon_entity_vs(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
@@ -365,10 +371,14 @@ fn horizon_entity_own(in: horizon_entity_out) -> horizon_vanilla_Out {
     // A cutout item run (kind 3, not blended): vanilla tests texel alpha before the tint,
     // so a tint with alpha 0 (a bare-RGB dye default, #22148) never discards it here.
     let cutout_item = kind == 3u && (in.flags & 4u) == 0u;
+    // Translucent and faded items (overlays 32, 33, 46): vanilla's `entity_color` tests
+    // texel alpha before the tint, so a low tint alpha fades smoothly instead of hitting
+    // the 0.1 cutout floor while transparent texels still discard.
+    let translucent_item = o == 32u || o == 33u || o == 46u;
     // Under `[entity] coverage = engine` the cut below needs nothing the stage returns: made
     // before the light, a texel lost to it (a sleeve layer's, an item's clear ones) samples no
     // lightmap and sums no coloured light, and the stage doesn't run.
-    if !horizon_entity_coverage_pack && select(albedo.a * tint.a, albedo.a, cutout_item) < 0.1 { discard; }
+    if !horizon_entity_coverage_pack && select(albedo.a * tint.a, albedo.a, cutout_item || translucent_item) < 0.1 { discard; }
     let shade = select(in.back_color.y, in.back_color.x, front);
     let light = in.light_color.xy;
     let position = in.proj.xyz;
@@ -376,19 +386,23 @@ fn horizon_entity_own(in: horizon_entity_out) -> horizon_vanilla_Out {
     let lightmap = textureSampleLevel(horizon_vanilla_lightmap, horizon_vanilla_lightmap_sampler,
         clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0).rgb;
     let colored = horizon_vanilla_native_colored_light(position);
+    let ndc = in.screen_clip.xy / in.screen_clip.w;
+    let screen = select(in.clip.xy / frame.resolution, vec2(0.5, -0.5) * ndc + 0.5,
+        horizon_entity_overlay);
     let lit = entity(EntityInput(horizon_decode_rgba(albedo), horizon_decode_rgba(tint),
         // Vanilla's texel says how much of the surface is kept, the stage's how much goes.
         vec4(horizon_decode(in.overlay_color.rgb), 1.0 - in.overlay_color.a),
         horizon_decode(lightmap), horizon_decode(vec3(shade)).x, position,
         ((in.flags >> 1u) & 1u) != 0u, horizon_entity_normal(position), kind - 1u,
         horizon_decode(colored), (in.flags & 4u) != 0u, min(light / 240.0, vec2(1.0)),
-        in.uv, in.clip.xy / frame.resolution@entity_material@@light_source@)).color;
+        in.uv, screen@entity_material@@light_source@)).color;
     // `entity_color`'s alpha test and blend weight: the texture's alpha times the layer's
     // opacity (the vertex alpha, 1 past a dissolve mask), unless the pack's `[entity] coverage`
     // is `pack` and its returned alpha decides. A cutout item run blends nothing, so its
     // weight is the texture's alpha alone (above).
     let alpha = select(select(albedo.a * tint.a, albedo.a, cutout_item), lit.a, horizon_entity_coverage_pack);
-    if alpha < 0.1 { discard; }
+    if select(alpha, albedo.a, translucent_item) < 0.1 { discard; }
+@albedo_set@
     // Vanilla's order from here: the glint, then fog, both in vanilla's gamma.
     var color = vec4(horizon_encode(lit.rgb), alpha);
 ";
@@ -397,6 +411,12 @@ fn horizon_entity_own(in: horizon_entity_out) -> horizon_vanilla_Out {
 const GLINT: &str = "    if o == 7u || o == 8u || o == 33u {
         color = horizon_vanilla_glint_over(color, textureSample(horizon_vanilla_glint_tex,
             horizon_vanilla_glint_sampler, in.glint_uv));
+    } else if o == 46u {
+        // A foil item faded by its caller: glint shimmer without its alpha floor.
+        let faded_alpha = color.a;
+        color = horizon_vanilla_glint_over(color, textureSample(horizon_vanilla_glint_tex,
+            horizon_vanilla_glint_sampler, in.glint_uv));
+        color.a = faded_alpha;
     } else if o == 36u {
         color = horizon_vanilla_glint_over(color, textureSample(horizon_vanilla_glint_armor_tex,
             horizon_vanilla_glint_sampler, horizon_vanilla_armor_glint_uv(in.glint_uv)));
@@ -469,7 +489,14 @@ pub(super) const QUADS_GROUP: u32 = 2;
 /// its surfaces itself. `light`: its input has the light-source field
 /// (`CheckedStage::light_source`); `material`, `entity_material`
 /// (`CheckedStage::entity_material`).
+#[cfg(test)]
 pub(super) fn shader_source(source: &str, fog: Fog, light: bool, material: bool) -> String {
+    shader_source_with(source, fog, light, material, false)
+}
+
+/// `shader_source` with the albedo target's value where `albedo` (`[material] surface_albedo`
+/// under `[entity] surface`).
+fn shader_source_with(source: &str, fog: Fog, light: bool, material: bool, albedo: bool) -> String {
     let (unglinted, fog) = match fog {
         Fog::Engine => ("", FOG),
         Fog::Pack => (UNGLINTED, PACK_FOG),
@@ -483,6 +510,7 @@ pub(super) fn shader_source(source: &str, fog: Fog, light: bool, material: bool)
     let entries = horizon_shader_api::stages::entity_material_entries(&entries, material);
     let light = light.then_some(LIGHT_SOURCE);
     let entries = horizon_shader_api::stages::light_source_entries(&entries, light);
+    let entries = albedo_marks(&entries, albedo);
     format!(
         "{source}\n// Horizon's entities (entity.wgsl, static_entity.wgsl)\n{}{quads}\
          const horizon_entity_kind_shift: u32 = {KIND_SHIFT}u;\n\
@@ -502,43 +530,99 @@ const FRAGMENT: &str =
 /// does: `set_surface`'s value (the triangle's normal, 0 and 0 where the stage leaves it
 /// unset) and the fragment's depth, which the post stage's `surface_at` compares with the final
 /// depth. A quad Horizon draws itself writes none (`w` 0, which `surface_at` reads as absent).
-const SURFACE: &str = "struct horizon_entity_surfaced {
+/// `packed`: `[material] surface_material`'s 128 bits. `albedo`: `[material] surface_albedo`'s
+/// target too (texture times tint, the light, `ao` 1).
+fn surface_entries(packed: bool, albedo: bool) -> String {
+    let field = if albedo {
+        "\n    @location(2) albedo: vec2<u32>,"
+    } else {
+        ""
+    };
+    let init = if packed {
+        "    horizon_surface = vec4<u32>(0u);"
+    } else {
+        "    horizon_surface = vec4(0.0);"
+    };
+    let unset = if packed {
+        "        if horizon_surface.w == 0u {\n            set_surface(normal, 0.0, 0.0);\n        }"
+    } else {
+        "        if horizon_surface.w == 0.0 {\n            set_surface(normal, 0.0, 0.0);\n        }"
+    };
+    let surface = if packed {
+        "        out.surface = vec4<u32>(horizon_surface.xyz, bitcast<u32>(in.clip.z));"
+    } else {
+        "        out.surface = bitcast<vec4<u32>>(vec4(horizon_surface.xyz, in.clip.z));"
+    };
+    let albedo = if albedo {
+        "\n        out.albedo = horizon_entity_albedo;"
+    } else {
+        ""
+    };
+    let albedo_init = if albedo.is_empty() {
+        ""
+    } else {
+        "\n    out.albedo = vec2<u32>(0u);"
+    };
+    format!(
+        "\nstruct horizon_entity_surfaced {{
     @location(0) color: vec4<f32>,
     // Its four floats' bits (`SURFACE_FORMAT` is an integer format).
-    @location(1) surface: vec4<u32>,
-}
+    @location(1) surface: vec4<u32>,{field}
+}}
 @fragment fn horizon_entity_fs(in: horizon_entity_out, @builtin(front_facing) front: bool)
-    -> horizon_entity_surfaced {
+    -> horizon_entity_surfaced {{
     // In uniform control flow, before the colour's discards.
     let normal = horizon_entity_normal(in.proj.xyz);
-    horizon_surface = vec4(0.0);
+{init}
     var out: horizon_entity_surfaced;
     out.color = horizon_entity_color(in, front);
-    if ((in.flags >> 3u) & 7u) != 0u {
-        if horizon_surface.w == 0.0 {
-            set_surface(normal, 0.0, 0.0);
-        }
-        out.surface = bitcast<vec4<u32>>(vec4(horizon_surface.xyz, in.clip.z));
-    }
+    out.surface = vec4<u32>(0u);{albedo_init}
+    if ((in.flags >> 3u) & 7u) != 0u {{
+{unset}
+{surface}{albedo}
+    }}
     return out;
-}
+}}
 // The colour alone, for what draws after the entities where the pass has no surface target:
 // translucent items and particles.
 @fragment fn horizon_entity_fs_colour(in: horizon_entity_out, @builtin(front_facing) front: bool)
-    -> @location(0) vec4<f32> {
+    -> @location(0) vec4<f32> {{
     return horizon_entity_color(in, front);
+}}
+"
+    )
 }
-";
 
-/// `shader_source`'s shader writing the surface target too (`SURFACE`), for a pack's
-/// `[entity] surface = true`.
-pub(super) fn surfaced(text: &str) -> String {
+/// `text` (the entity `ENTRIES`) with the albedo target's private value where `albedo`
+/// (`[material] surface_albedo` and `[entity] surface`): the entity's texture times its tint,
+/// its block and sky light, `ao` 1. A pack without the keys gets the text it was before.
+fn albedo_marks(text: &str, albedo: bool) -> String {
+    let global = if albedo {
+        "var<private> horizon_entity_albedo: vec2<u32>;"
+    } else {
+        ""
+    };
+    let set = if albedo {
+        "\n    horizon_entity_albedo = vec2<u32>(\n        \
+         pack4x8unorm(vec4<f32>(horizon_decode(albedo.rgb) * horizon_decode(tint.rgb), 1.0)),\n        \
+         pack4x8unorm(vec4<f32>(min(light / 240.0, vec2(1.0)), 0.0, 1.0)));"
+    } else {
+        ""
+    };
+    text.replace("@albedo_global@", global)
+        .replace("@albedo_set@", set)
+}
+
+/// `shader_source`'s shader writing the surface target too (`surface_entries`), for a pack's
+/// `[entity] surface = true`: `packed` for `[material] surface_material`'s layout, `albedo` for
+/// its `surface_albedo` target.
+pub(super) fn surfaced(text: &str, packed: bool, albedo: bool) -> String {
     let colour = "fn horizon_entity_color(in: horizon_entity_out, front: bool) -> vec4<f32> {";
     assert!(
         text.contains(FRAGMENT),
         "the entries' fragment header moved"
     );
-    text.replacen(FRAGMENT, colour, 1) + SURFACE
+    text.replacen(FRAGMENT, colour, 1) + &surface_entries(packed, albedo)
 }
 
 /// The entities' group 0 (gfx.rs's entity draws, the native shadow pass's): their globals, the
@@ -555,6 +639,9 @@ pub struct EntityPipelines {
     /// Under `[entity] surface`: `entities` without the surface target, for the translucent
     /// items and particles, which draw where the pass has the colour alone.
     colour: Option<wgpu::RenderPipeline>,
+    /// The first-person hand over the finished frame: the colour alone, in the overlays' format.
+    hand: wgpu::RenderPipeline,
+    hand_format: wgpu::TextureFormat,
 }
 
 /// The pack's entity stage: its pipelines, and for a stage that calls a trace function, where
@@ -562,6 +649,8 @@ pub struct EntityPipelines {
 pub struct NativeEntity {
     /// `[entity] surface = true`: the pipelines write the surface target too.
     pub(super) writes_surface: bool,
+    /// `[entity] surface` and `[material] surface_albedo`: they write its albedo target too.
+    pub(super) writes_albedo: bool,
     /// Built with a `trace` that misses: every device, every frame without the scene.
     pipelines: EntityPipelines,
     pub(super) scene: Option<StageTrace<EntityPipelines>>,
@@ -573,12 +662,12 @@ pub struct NativeEntity {
 
 impl NativeEntity {
     /// The pipelines of the pack's entity `stage` with the option values `constants`, into a
-    /// frame of `format`, against the entities' group 0 and the retained block entities' group 1,
+    /// frame of `formats[0]` (the hand's in the overlays' `formats[1]`), against the entities' group 0 and the retained block entities' group 1,
     /// and the kept resources the stage reads (`kept`) with the frame at its group 3.
     /// A tracing stage also builds pipelines against the scene of the given shape.
     pub(super) fn new(
         device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        formats: [wgpu::TextureFormat; 2],
         groups: [&wgpu::BindGroupLayout; 2],
         frame: &NativeFrame,
         (stage, kept, shape): (&CheckedStage, Option<StageReads>, &TraceShape<'_>),
@@ -593,7 +682,7 @@ impl NativeEntity {
         let build = |source: &str, group: &wgpu::BindGroupLayout| {
             Self::pipelines(
                 device,
-                (format, groups, group),
+                (formats, groups, group),
                 frame,
                 (stage, source),
                 constants,
@@ -614,6 +703,7 @@ impl NativeEntity {
         });
         Ok(Self {
             writes_surface: manifest.entity_surface,
+            writes_albedo: manifest.entity_surface && manifest.surface_albedo,
             pipelines,
             scene,
             kept,
@@ -636,8 +726,8 @@ impl NativeEntity {
     /// One set of pipelines, against the scene or the stub.
     fn pipelines(
         device: &wgpu::Device,
-        (format, [entities, retained], frame_group): (
-            wgpu::TextureFormat,
+        ([format, overlay], [entities, retained], frame_group): (
+            [wgpu::TextureFormat; 2],
             [&wgpu::BindGroupLayout; 2],
             &wgpu::BindGroupLayout,
         ),
@@ -646,14 +736,16 @@ impl NativeEntity {
         constants: &[(String, f64)],
         manifest: &horizon_shader_api::Manifest,
     ) -> Result<EntityPipelines, String> {
-        let mut text = shader_source(
+        let albedo = manifest.entity_surface && manifest.surface_albedo;
+        let mut text = shader_source_with(
             source,
             manifest.fog,
             stage.light_source(),
             stage.entity_material(),
+            albedo,
         );
         if manifest.entity_surface {
-            text = surfaced(&text);
+            text = surfaced(&text, manifest.surface_material, albedo);
         }
         let module = naga::front::wgsl::parse_str(&text)
             .map_err(|e| format!("{}: {}", stage.file, e.emit_to_string(&text)))?;
@@ -664,6 +756,17 @@ impl NativeEntity {
         constants.push(("horizon_vanilla_FRAME_LINEAR", linear));
         let pack = manifest.entity_coverage == horizon_shader_api::Coverage::Pack;
         constants.push(("horizon_entity_coverage_pack", f64::from(u8::from(pack))));
+        // The hand's: on the overlays' target, which holds vanilla's gamma (the hand is staged
+        // only on such a frame), and at the window's size.
+        let hand_frame = super::linear_blend::frame_constants(overlay, false);
+        let mut hand_constants = constants.clone();
+        for (name, value) in &mut hand_constants {
+            let own = name.strip_prefix(PREFIX);
+            if let Some(&(_, v)) = hand_frame.iter().find(|(n, _)| own == Some(*n)) {
+                *value = v;
+            }
+        }
+        hand_constants.push(("horizon_entity_overlay", 1.0));
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -693,76 +796,97 @@ impl NativeEntity {
         // Each as the renderer's own pipeline for the same quads (gfx.rs's `entity_pipeline`
         // and `static_entity_pipeline`): its depth bias and its blend. `surface`: writing the
         // surface target too (`[entity] surface`), else the colour alone.
-        let pipeline = |vertex: &str, retained: Option<&wgpu::BindGroupLayout>, surface: bool| {
-            let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
-                Default::default();
-            groups[0] = Some(entities);
-            groups[1] = retained;
-            groups[QUADS_GROUP as usize] = quads.as_ref();
-            groups[GROUP as usize] = Some(frame_group);
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Native shader pack entities"),
-                bind_group_layouts: &groups,
-                ..Default::default()
-            });
-            let options = wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                ..Default::default()
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&stage.label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vertex),
-                    compilation_options: options.clone(),
-                    buffers: &buffers[..1 + usize::from(retained.is_some())],
-                },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: if retained.is_some() { 0 } else { 128 },
-                        ..Default::default()
+        let pipeline =
+            |vertex: &str,
+             retained: Option<&wgpu::BindGroupLayout>,
+             surface: bool,
+             (format, constants): (wgpu::TextureFormat, &[(&str, f64)])| {
+                let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
+                    Default::default();
+                groups[0] = Some(entities);
+                groups[1] = retained;
+                groups[QUADS_GROUP as usize] = quads.as_ref();
+                groups[GROUP as usize] = Some(frame_group);
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Native shader pack entities"),
+                    bind_group_layouts: &groups,
+                    ..Default::default()
+                });
+                let options = wgpu::PipelineCompilationOptions {
+                    constants,
+                    ..Default::default()
+                };
+                let mut targets = vec![Some(wgpu::ColorTargetState {
+                    format,
+                    blend: retained
+                        .is_none()
+                        .then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })];
+                if surface {
+                    // `[entity] surface`: the surface target, the frontmost point's.
+                    targets.push(Some(wgpu::ColorTargetState {
+                        format: super::native_material::SURFACE_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }));
+                }
+                if surface && albedo {
+                    // `[material] surface_albedo` under `[entity] surface`: its target too.
+                    targets.push(Some(wgpu::ColorTargetState {
+                        format: super::native_material::ALBEDO_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }));
+                }
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&stage.label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vertex),
+                        compilation_options: options.clone(),
+                        buffers: &buffers[..1 + usize::from(retained.is_some())],
                     },
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(if manifest.entity_surface && !surface {
-                        "horizon_entity_fs_colour"
-                    } else {
-                        "horizon_entity_fs"
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: wgpu::DepthBiasState {
+                            constant: if retained.is_some() { 0 } else { 128 },
+                            ..Default::default()
+                        },
                     }),
-                    compilation_options: options,
-                    targets: &[
-                        Some(wgpu::ColorTargetState {
-                            format,
-                            blend: retained
-                                .is_none()
-                                .then_some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(if manifest.entity_surface && !surface {
+                            "horizon_entity_fs_colour"
+                        } else {
+                            "horizon_entity_fs"
                         }),
-                        // `[entity] surface`: the surface target, the frontmost point's.
-                        Some(wgpu::ColorTargetState {
-                            format: super::native_material::SURFACE_FORMAT,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        }),
-                    ][..1 + usize::from(surface)],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                        compilation_options: options,
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let surface = manifest.entity_surface;
+        let frame_target = (format, &constants[..]);
         let built = EntityPipelines {
-            entities: pipeline("horizon_entity_vs", None, surface),
-            retained: pipeline("horizon_entity_vs_static", Some(retained), surface),
-            colour: surface.then(|| pipeline("horizon_entity_vs", None, false)),
+            entities: pipeline("horizon_entity_vs", None, surface, frame_target),
+            retained: pipeline(
+                "horizon_entity_vs_static",
+                Some(retained),
+                surface,
+                frame_target,
+            ),
+            colour: surface.then(|| pipeline("horizon_entity_vs", None, false, frame_target)),
+            hand: pipeline("horizon_entity_vs", None, false, (overlay, &hand_constants)),
+            hand_format: overlay,
         };
         let internal = pollster::block_on(internal.pop());
         if let Some(e) = internal.or(pollster::block_on(validation.pop())) {
@@ -778,13 +902,16 @@ impl super::native_pack::NativePack {
     pub fn entity_layers(&self) -> Option<EntityLayers<'_>> {
         let (stage, frame) = self.entities()?;
         let writes = self.entity.as_ref().is_some_and(|e| e.writes_surface);
+        let albedo = self.entity.as_ref().is_some_and(|e| e.writes_albedo);
         let materials = self.entity.as_ref().is_some_and(|e| e.materials);
         Some(EntityLayers {
             entities: &stage.entities,
             retained: &stage.retained,
             colour: stage.colour.as_ref().unwrap_or(&stage.entities),
+            hand: (&stage.hand, stage.hand_format),
             frame,
             surface: writes.then_some(&self.frame.surface_view),
+            albedo: albedo.then_some(&self.frame.albedo_view),
             materials,
         })
     }
@@ -801,6 +928,13 @@ impl super::Renderer {
     /// stage lights them, or its rays read them (`traces_entities`).
     pub fn names_entity_runs(&self) -> bool {
         self.draws_entity_stage() || self.traces_entities()
+    }
+
+    /// Takes where each held item starts in the next frame's hand (`Frame::hand`, first vertex)
+    /// with its `[[entity_materials]]` id, rising; `marks` is left empty.
+    pub fn take_hand_materials(&mut self, marks: &mut Vec<(u32, u32)>) {
+        std::mem::swap(&mut self.hand_materials, marks);
+        marks.clear();
     }
 
     /// Takes the runs of the next frame's entities (`Frame::entities`) that the stage lights,

@@ -71,6 +71,8 @@ READERS = {
     ],
     # The daily Character comparator reads the original public-JDK API helper.
     "horizon-core": ["tools/JavaCharacterTables.java"],
+    # The generated-reference test reads the reference; launch reads the research lock.
+    "horizon-ctl": ["docs/horizon-ctl-commands.md", "research-lock.json"],
     # The build scripts hand the repository root to the generator.
     "horizon-engine-slots": MOD_API_GEN,
     "horizon-game": ["packaging/windows/exe.rs"],
@@ -123,7 +125,17 @@ NOT_READS = {
     "horizon-client": {"crates"}, "horizon-client-lib": {"crates"}, "horizon-mod-package": {"crates"},
     "horizon-mod-vocab": {"."}, "horizon-perf-format": {"crates/horizon-world/src/lib.rs"},
     "horizon-port-pack": {"mods"}, "horizon-prepare": {"crates"},
-    "horizon-server-launch": {"crates"}, "horizon-world": {"Cargo.lock"},
+    "horizon-server-launch": {"crates"},
+    "horizon-stage": {
+        "Cargo.lock",
+        "crates/horizon-client/Cargo.toml",
+        "crates/horizon-client/src/entry.rs",
+        "crates/horizon-client/src/game.rs",
+        "crates/horizon-client/src/lib.rs",
+        "crates/horizon-engine-slots/Cargo.toml",
+        "crates/horizon-mod-api-gen/internals.txt",
+    },
+    "horizon-world": {"Cargo.lock"},
 }
 
 
@@ -149,6 +161,8 @@ class Workspace:
                 folder = max((d for d in home.values() if under(source, d)), key=len, default=None)
                 self.dirs[package["name"]].add(folder or posixpath.dirname(source))
         self.home = home
+        self.libs = {p["name"] for p in metadata["packages"]
+                     if any("lib" in target["kind"] for target in p["targets"])}
         self.dependents = {name: set() for name in names}
         for package in metadata["packages"]:
             for dependency in package["dependencies"]:

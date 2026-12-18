@@ -99,11 +99,14 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             air: 300,
             health: 5,
             following: None,
+            first_tick: false,
+            size_answer: None,
         }
     }
 

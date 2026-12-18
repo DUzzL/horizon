@@ -2,7 +2,6 @@
 import contextlib
 import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -12,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.ci import daily_summary as summary
+from tests.environment import patched_environment
 
 COMMIT = "c" * 40
 LEGS = {leg: {"result": "success"} for leg in summary.LEGS}
@@ -108,7 +108,7 @@ class DailySummaryTests(unittest.TestCase):
                    "GITHUB_SERVER_URL": "https://github.com", "COMMIT": COMMIT, "DRY_RUN": dry_run,
                    "RESULTS": json.dumps(results), "REPORTS": str(Path(folder, "reports")),
                    "GITHUB_STEP_SUMMARY": str(Path(folder, "summary"))}
-            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            with patched_environment(env, clear=True), contextlib.redirect_stdout(io.StringIO()):
                 summary.main(api, contained(ancestors, git_error), closers(fixes or {}))
             return Path(folder, "summary").read_text(encoding="utf-8")
 
@@ -227,6 +227,13 @@ class DailySummaryTests(unittest.TestCase):
                                      "memory_peak_bytes": True, "oom_kills": -1})
         self.assertEqual(text, "a run did not complete; still running past 60 s: `ok::name`")
         self.assertEqual(summary.stopped_text({"shard": "x"}), "`x` did not complete")
+
+    def test_a_split_daily_rows_leg_is_expected_by_its_leg_names(self):
+        with mock.patch.dict(summary.ignored_shards.DAILY_ROWS_COUNTS, {".": 2}):
+            expected = summary.expected_shards()
+        self.assertIn("shards / ignored-tests-shards (daily-rows#1of2)", expected)
+        self.assertIn("shards / ignored-tests-shards (daily-rows#2of2)", expected)
+        self.assertNotIn("shards / ignored-tests-shards (daily-rows)", expected)
 
     def test_every_shard_of_the_matrix_must_report_by_name(self):
         launcher = "shards / ignored-tests-shards (daily-rows-launcher)"
@@ -350,7 +357,7 @@ class DailySummaryTests(unittest.TestCase):
         runs = {5: {"id": 5, "conclusion": "failure", "html_url": "u5", "jobs": [job(f"summary {sha}", "failure")]},
                 6: {"id": 6, "conclusion": "success", "html_url": "u6", "jobs": [job(f"summary {sha} (dry run)")]},
                 7: {"id": 7, "conclusion": "cancelled", "html_url": "u7", "jobs": [job(f"summary {sha}")]}}
-        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "77", "GITHUB_REPOSITORY": "horizon-rust/horizon"}):
+        with patched_environment({"GITHUB_RUN_ID": "77", "GITHUB_REPOSITORY": "horizon-rust/horizon"}):
             self.assertEqual(summary.seen(sha, Api([], runs=runs)), "u5", "a failed real run counts")
             del runs[5]
             self.assertEqual(summary.seen(sha, Api([], runs=runs)), "", "dry and cancelled runs do not")

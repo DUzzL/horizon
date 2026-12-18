@@ -10,6 +10,8 @@ use horizon_world::native_load_context::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 thread_local! {
+    /// Cancel just the carried item's override, leaving plain pickup enabled.
+    pub(crate) static CANCEL_CARRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The server-side jumps the installed `living_jump` heard on this thread. Per thread, as the
     /// hooks are process-wide: every other test's mobs jump through them too.
     static JUMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -93,8 +95,19 @@ pub(crate) fn install() {
             menu_still_valid_listens: |menu| matches!(menu, "test:rules" | "minecraft:generic_9x3"),
             blockless_menu_still_valid: |_, _, _, _, _, _| {},
             blockless_menu_still_valid_listens: |_| false,
-            item_stacked_on_other: |context, _, canceled| {
-                *canceled = context.setting("rules_mod", "stack").is_some();
+            block_interaction_range: |context, _, pos, _, within| {
+                if context.setting("rules_mod", "reach").is_some() {
+                    if pos == horizon_core::position::BlockPos::new(10, 64, 0) {
+                        *within = true;
+                    } else if pos == horizon_core::position::BlockPos::new(2, 64, 0) {
+                        *within = false;
+                    }
+                }
+            },
+            item_stacked_on_other: |context, event, canceled| {
+                *canceled = context.setting("rules_mod", "stack").is_some()
+                    || (CANCEL_CARRIED.get()
+                        && event.direction == mod_api::StackedOnOtherDirection::CarriedOnOther);
             },
             living_heal: |context, _, amount, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {
@@ -103,20 +116,6 @@ pub(crate) fn install() {
                 }
             },
             living_heal_cause: |_, _, _, _| {},
-            living_breathe: |context, _, kind, air, can_breathe, consume, refill| {
-                if context.setting("rules_mod", "stack").is_some() {
-                    // A zombie's refill reports the air and maximum it was told.
-                    if kind == "minecraft:zombie" {
-                        *refill = air[0] + air[1];
-                    }
-                    // A cod breathes on land; a salmon loses all its air at once.
-                    *can_breathe = kind == "minecraft:cod";
-                    *consume = match kind {
-                        "minecraft:salmon" => i32::MAX,
-                        _ => *consume + 4,
-                    };
-                }
-            },
             player_login_profile: |player, name, properties| {
                 if mod_api::__private::listened(mod_api::HookId::PlayerLoginProfile) {
                     mod_api::dispatch_player_login_profile(player, name, properties);
@@ -140,7 +139,7 @@ pub(crate) fn install() {
             farmland_trample: |context, _, _, _, _, cancel| {
                 *cancel = context.setting("rules_mod", "stack").is_some();
             },
-            has_mods: || false,
+            has_mods: || CANCEL_CARRIED.get(),
             player_name_format: |context, _, displayname| {
                 if let Some(value) = context.setting("rules_mod", "stack") {
                     *displayname = crate::text::Text::literal(&value);
@@ -225,7 +224,19 @@ pub(crate) fn install() {
                     && cause == mod_api::BlockSoundCause::Step
                 {
                     sound.step = "rules_mod:block.rules.step".into();
-                    sound.volume = 2.0;
+                }
+            },
+            sound_type_v2: |level, pos, state, entity, cause, sound| {
+                crate::block_sounds::native_sound_type(
+                    level.loop_context,
+                    pos,
+                    state,
+                    entity,
+                    cause,
+                    sound,
+                );
+                if sound.step.as_ref() == "rules_mod:block.rules.step" {
+                    sound.volume *= 2.0;
                 }
             },
             can_grindstone_repair: |context, stack, can_repair| {
@@ -237,7 +248,11 @@ pub(crate) fn install() {
             can_fit_inside_container_items: |context, stack, fits| {
                 item_part(context, "can_fit_inside_container_items", stack, fits);
             },
-            max_stack_size: |_, _, _| {},
+            max_stack_size: |context, _, max| {
+                if let Some(value) = context.setting("item_parts", "max_stack_size") {
+                    *max = value.parse().unwrap();
+                }
+            },
             // Every match is listed, so the matcher's choosing path runs in every test (unless
             // a test turns `NOT_LISTENING` on); the choice stays the first unless a test's
             // `recipe_choice` setting names a recipe.

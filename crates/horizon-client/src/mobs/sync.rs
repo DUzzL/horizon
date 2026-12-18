@@ -17,13 +17,15 @@
 //!   with the server's `ai_step` where the server computes the same.
 use super::{
     Mob, MobEvent, Species, allay, armadillo, axolotl, breeze, camel, copper_golem, creaking,
-    equine, frog, goat, golem, guardian, piglin, ravager, shulker, sniffer, tame, undead, villager,
-    warden,
+    equine, frog, goat, golem, guardian, phantom, piglin, ravager, shulker, sniffer, tame, undead,
+    villager, warden,
 };
 
 // `Pose.id` of the poses mobs take.
 pub const STANDING: u8 = 0;
 pub const SLEEPING: u8 = 2;
+/// `Pose.DYING`: what `LivingEntity.die` ends in.
+pub const DYING: u8 = 7;
 pub const CROUCHING: u8 = 5;
 pub const LONG_JUMPING: u8 = 6;
 pub const CROAKING: u8 = 8;
@@ -40,16 +42,19 @@ pub const INHALING: u8 = 17;
 /// `Entity.DATA_POSE` (index 6) of a mob of a server: the pose its species
 /// keeps in its own fields.
 pub fn pose_id(m: &Mob) -> u8 {
+    // `LivingEntity.die` ends in `setPose(DYING)`, whatever the species keeps.
+    if !m.alive() {
+        return DYING;
+    }
     match m.species() {
         Species::Warden => warden::pose_id(m),
         Species::Breeze => breeze::pose_id(m),
         Species::Camel | Species::CamelHusk if camel::sitting(m) => SITTING,
-        Species::Frog | Species::Cat | Species::Ocelot | Species::Goat => m.extra.pose,
         // LivingEntity.startSleeping: the pose, with the bed in index 14.
         Species::Villager if villager::sleeping(m) => SLEEPING,
         // Mannequin.setPose from its `pose` field.
         Species::Mannequin => m.extra.avatar_pose.id() as u8,
-        _ => STANDING,
+        _ => m.extra.pose,
     }
 }
 
@@ -94,6 +99,9 @@ pub fn client_tick(m: &mut Mob, game_time: i64, events: &mut Vec<MobEvent>) {
             m.anim.vo = m.anim.v;
             guardian::tail_and_spikes(m);
         }
+        // Phantom.tick's flap is a local sound: a server never sends it, so
+        // this copy plays its own when a wingbeat begins.
+        Species::Phantom => phantom::flap_sound(m, events),
         // The head spin's sound is the server's.
         Species::CopperGolem if !m.no_ai => {
             copper_golem::animate(m);

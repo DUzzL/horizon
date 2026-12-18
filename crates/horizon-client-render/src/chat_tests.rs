@@ -400,6 +400,57 @@ fn explicit_single_clicks_do_not_turn_into_word_selection() {
 }
 
 #[test]
+fn dragging_in_the_chat_box_selects_the_dragged_range() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
+    let x0 = f64::from(screen.input.x);
+    let x = |text: &str| x0 + f64::from(font.width(text));
+    let y = f64::from(screen.input.y) + 2.0;
+
+    assert!(screen.click_event(&m, &c, x("hello "), y, false));
+    assert_eq!((screen.input.highlight, screen.input.cursor), (6, 6));
+    screen.drag(&m, x("hello world"));
+    assert_eq!((screen.input.highlight, screen.input.cursor), (6, 11));
+    assert_eq!(screen.input.selected_text(), "world");
+
+    screen.release();
+    screen.drag(&m, x("he"));
+    assert_eq!(screen.input.selected_text(), "world");
+
+    assert!(screen.click_event(&m, &c, x(""), y, false));
+    screen.drag(&m, 10_000.0);
+    assert_eq!(screen.input.selected_text(), "hello world");
+    screen.release();
+
+    assert!(screen.click_event(&m, &c, x("hello world"), y, false));
+    screen.drag(&m, -10_000.0);
+    assert_eq!(screen.input.selected_text(), "hello world");
+}
+
+#[test]
+fn a_drag_that_started_outside_the_chat_box_does_not_select() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
+    let x0 = f64::from(screen.input.x);
+    assert!(!screen.click_event(&m, &c, x0 + 4.0, 300.0, false));
+    screen.drag(&m, x0);
+    assert_eq!((screen.input.highlight, screen.input.cursor), (11, 11));
+    assert_eq!(screen.input.selected_text(), "");
+}
+
+#[test]
 fn history_arrows_recall_messages_and_restore_the_draft() {
     use winit::keyboard::KeyCode::{ArrowDown, ArrowUp};
 
@@ -871,6 +922,58 @@ fn the_chat_option_decides_what_may_be_sent() {
             }
         }
     }
+}
+
+/// `Minecraft.computeChatAbilities`: on a multiplayer server the launcher
+/// and profile restrictions take the messages and player messages (as
+/// Commands Only does) and leave the commands and system messages; off one
+/// they do not apply, whatever the launcher and profile say.
+#[test]
+fn the_launcher_and_profile_restrictions_take_only_the_chat() {
+    let fields = |a: &ChatAbilities| {
+        (
+            a.send_messages,
+            a.send_commands,
+            a.receive_player_messages,
+            a.receive_system_messages,
+        )
+    };
+    // Single player: the option alone, profile and launcher flags aside.
+    for (allows_chat, chat_allowed) in [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let abilities =
+            ChatAbilities::compute(ChatVisibility::Full, false, allows_chat, chat_allowed);
+        assert_eq!(
+            fields(&abilities),
+            (true, true, true, true),
+            "single player"
+        );
+        assert!(!abilities.any_restriction());
+    }
+    // Multiplayer with chat allowed by both: the option alone.
+    let abilities = ChatAbilities::compute(ChatVisibility::Full, true, true, true);
+    assert_eq!(fields(&abilities), (true, true, true, true));
+    assert!(!abilities.any_restriction());
+    // Either restriction alone takes the chat and player messages only.
+    for (allows_chat, chat_allowed) in [(false, true), (true, false), (false, false)] {
+        let abilities =
+            ChatAbilities::compute(ChatVisibility::Full, true, allows_chat, chat_allowed);
+        assert_eq!(
+            fields(&abilities),
+            (false, true, false, true),
+            "launcher {allows_chat}, profile {chat_allowed}"
+        );
+        assert!(abilities.any_restriction());
+        assert!(!abilities.allows("hi"));
+        assert!(abilities.allows("/time set day"));
+        assert!(!abilities.shows(ChatSource::Player));
+        assert!(abilities.shows(ChatSource::Server));
+    }
+    // The option's stronger restrictions still take what they take on top.
+    let abilities = ChatAbilities::compute(ChatVisibility::Hidden, true, true, false);
+    assert_eq!(fields(&abilities), (false, false, false, false));
+    let abilities = ChatAbilities::compute(ChatVisibility::System, true, false, true);
+    assert_eq!(fields(&abilities), (false, true, false, true));
 }
 
 /// The restriction the option sets is a usage line: red, under the input, for

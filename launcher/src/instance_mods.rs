@@ -44,6 +44,10 @@ pub(super) struct ModRow {
     pub(super) internals: Vec<String>,
     /// What the package is and its mod id, for a Horizon mod; None for a Java jar.
     pub(super) kind: Option<(ModKind, String)>,
+    /// Titles of other installed mods in this instance that require this mod.
+    pub(super) required_by: Vec<String>,
+    /// Required dependencies of this mod that are missing or disabled.
+    pub(super) missing_deps: Vec<String>,
 }
 
 impl ModRow {
@@ -68,6 +72,15 @@ impl ModRow {
     pub(super) fn has_switch(&self) -> bool {
         self.native.as_ref().is_none_or(|n| n.switch)
     }
+
+    /// Its file on disk: a turned-off Java jar is stored with `.disabled`.
+    pub(super) fn actual_file(&self) -> String {
+        if !self.on && self.file.ends_with(".jar") {
+            format!("{}{OFF}", self.file)
+        } else {
+            self.file.clone()
+        }
+    }
 }
 
 /// How long a failed icon request waits before its ids may be asked again, so a
@@ -86,6 +99,10 @@ pub(super) struct ProjectIcons {
 }
 
 impl ProjectIcons {
+    pub(super) fn url(&self, project: &str) -> Option<&str> {
+        self.urls.get(project).map(String::as_str)
+    }
+
     /// The ids worth asking for now: not cached, not already asked (or in
     /// flight), and past any failed ask's retry deadline.
     fn todo(&mut self, ids: Vec<String>, now: Instant) -> Vec<String> {
@@ -135,7 +152,26 @@ pub(super) struct InstanceMods {
     pub(super) cull: cull::Cull,
     pub(super) shown: (usize, String),
     fingerprint: String,
+    /// Rows ticked for removal together, by file. Pruned to the list on every read, and
+    /// reset with the rest of the state when the instance changes.
+    pub(super) selected: HashSet<String>,
+    /// Remove selected was clicked once: the next click removes for good.
+    pub(super) confirm_remove_selected: bool,
+    /// When the fingerprint last changed: a read only starts once it has settled, so a
+    /// burst of file writes (a build finishing) does not retrigger a full rescan per draw.
+    fingerprint_since: Option<Instant>,
+    /// Set by explicit invalidation (a toggle, install end, instance switch) so the next
+    /// read bypasses the settle window even when the action itself changes the fingerprint.
+    force_read: bool,
+    /// One pending redraw scheduled for the end of the settle window; dropped when the
+    /// instance switches, the fingerprint moves again, or a read begins.
+    settle_wake: Option<gpui::Task<()>>,
 }
+
+/// How long the native-file fingerprint must stay unchanged before a rescan starts: file
+/// writes landing during one would otherwise retrigger a full re-read of every `.hmod`
+/// on every draw until they settle (#24532).
+const FINGERPRINT_SETTLE: Duration = Duration::from_millis(250);
 
 impl InstanceMods {
     pub(super) fn pending_list(&self, scroll: &gpui::ScrollHandle) -> Div {
@@ -156,19 +192,43 @@ impl InstanceMods {
     fn invalidate(&mut self) {
         self.fresh = false;
         self.failed = None;
+        // An explicit invalidation (the player toggled a mod, an install ended) reads at once,
+        // even when the action itself rewrites a fingerprinted file before the next draw.
+        self.force_read = true;
+        self.fingerprint_since = None;
+        self.settle_wake = None;
+    }
+
+    /// Time left in the settle window before a read may start, or `None` when due now.
+    /// Explicit invalidation is due at once; a background fingerprint change waits out
+    /// [`FINGERPRINT_SETTLE`] so one burst of writes is one rescan, not many.
+    fn settle_remaining(&self, now: Instant) -> Option<Duration> {
+        if self.force_read {
+            return None;
+        }
+        let since = self.fingerprint_since?;
+        FINGERPRINT_SETTLE
+            .checked_sub(now.saturating_duration_since(since))
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// Invalidates the cached list when the native-file fingerprint changes.
-    fn observe_fingerprint(&mut self, fingerprint: String) {
+    fn observe_fingerprint(&mut self, fingerprint: String, now: Instant) {
         if self.fingerprint != fingerprint {
             self.fingerprint = fingerprint;
-            self.invalidate();
+            self.fresh = false;
+            self.failed = None;
+            self.fingerprint_since = Some(now);
+            self.settle_wake = None;
         }
     }
 
     /// Marks a read pending and returns the fingerprint its result must match.
     fn begin_read(&mut self) -> String {
         self.reading = true;
+        self.force_read = false;
+        self.fingerprint_since = None;
+        self.settle_wake = None;
         self.cull.reset();
         self.pending_names.clear();
         self.fingerprint.clone()
@@ -180,6 +240,11 @@ impl InstanceMods {
         if self.home.as_deref() == Some(home) {
             self.pending_names.clear();
             self.cull.reset();
+            let (selected, changed) = selection_after_read(&self.selected, &self.list, &list);
+            if changed || selected.is_empty() {
+                self.confirm_remove_selected = false;
+            }
+            self.selected = selected;
             self.list = list;
             self.failed = None;
             self.fresh = self.fingerprint == fingerprint;
@@ -199,6 +264,68 @@ impl InstanceMods {
         } else {
             None
         }
+    }
+}
+
+/// The ticked files that are still rows of `list`: a mod removed or renamed since it was
+/// ticked drops out of the selection instead of being removed by a stale name.
+fn prune_selected(selected: &HashSet<String>, list: &[ModRow]) -> HashSet<String> {
+    list.iter()
+        .map(|r| &r.file)
+        .filter(|f| selected.contains(*f))
+        .cloned()
+        .collect()
+}
+
+fn selection_after_read(
+    selected: &HashSet<String>,
+    old: &[ModRow],
+    new: &[ModRow],
+) -> (HashSet<String>, bool) {
+    let pruned = prune_selected(selected, new);
+    let changed = &pruned != selected
+        || old
+            .iter()
+            .filter(|row| selected.contains(&row.file))
+            .any(|old_row| {
+                new.iter()
+                    .find(|new_row| new_row.file == old_row.file)
+                    .is_some_and(|new_row| new_row.missing != old_row.missing)
+            });
+    (pruned, changed)
+}
+
+/// Ticks or unticks `file` for removal together.
+fn toggle_selected(selected: &mut HashSet<String>, file: &str) {
+    if !selected.remove(file) {
+        selected.insert(file.to_string());
+    }
+}
+
+impl InstanceMods {
+    /// Ticks or unticks one row; any change disarms Remove selected's confirmation.
+    pub(super) fn toggle_select(&mut self, file: &str) {
+        toggle_selected(&mut self.selected, file);
+        self.confirm_remove_selected = false;
+    }
+
+    /// Unticks one row; disarms Remove selected's confirmation only if it was ticked.
+    pub(super) fn untick(&mut self, file: &str) {
+        if self.selected.remove(file) {
+            self.confirm_remove_selected = false;
+        }
+    }
+
+    /// Ticks every visible row, or unticks them all when they are all ticked already.
+    pub(super) fn select_visible(&mut self, visible: &[ModRow]) {
+        if visible.iter().all(|r| self.selected.contains(&r.file)) {
+            for row in visible {
+                self.selected.remove(&row.file);
+            }
+        } else {
+            self.selected.extend(visible.iter().map(|r| r.file.clone()));
+        }
+        self.confirm_remove_selected = false;
     }
 }
 
@@ -249,6 +376,8 @@ fn read_reporting(
                         native: None,
                         internals: Vec::new(),
                         kind: None,
+                        required_by: Vec::new(),
+                        missing_deps: Vec::new(),
                     }
                 })
             })
@@ -287,6 +416,8 @@ fn read_reporting(
                         .as_ref()
                         .ok()
                         .map(|p| (ModKind::of(&p.manifest), p.manifest.id.clone())),
+                    required_by: Vec::new(),
+                    missing_deps: Vec::new(),
                 }
             })
             .inspect(|row| found(&row.name))
@@ -316,9 +447,12 @@ fn read_reporting(
                 kind: kind.map(|kind| (kind, native.id.clone())),
                 internals: native.internals.clone(),
                 native: Some(native),
+                required_by: Vec::new(),
+                missing_deps: Vec::new(),
             }
         }));
     }
+    populate_row_dependencies(home, &mut rows);
     rows.sort_by_key(|r| r.name.to_lowercase());
     Ok(rows)
 }
@@ -354,6 +488,75 @@ fn java_fingerprint(home: &Path) -> String {
         out += &names.join("\n");
     }
     out
+}
+
+/// Computes `required_by` and `missing_deps` for each `ModRow` from tracked entry metadata,
+/// local `.hmod` `horizon-mod.toml` `[dependencies]`, and Horizon's in-memory registry index.
+fn populate_row_dependencies(home: &Path, rows: &mut [ModRow]) {
+    let index = horizon::known_index();
+    let mods: Vec<installed::InstalledModDeps> = rows
+        .iter()
+        .map(|row| {
+            let mut ids = Vec::new();
+            if let Some(e) = &row.entry {
+                ids.push(e.project.clone());
+                if !e.slug.is_empty() && !ids.contains(&e.slug) {
+                    ids.push(e.slug.clone());
+                }
+                if let Some(mid) = horizon::mod_id(e) {
+                    if !ids.iter().any(|id| id == mid) {
+                        ids.push(mid.to_owned());
+                    }
+                }
+            }
+            if let Some((_, id)) = &row.kind {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            if let Some(n) = &row.native {
+                if !ids.contains(&n.id) {
+                    ids.push(n.id.clone());
+                }
+            }
+            let mut requires = match &row.entry {
+                Some(e) => installed::entry_required_deps(home, e),
+                None => Vec::new(),
+            };
+            if row.entry.is_none() {
+                if let Ok(pkg) =
+                    horizon_platform::mod_package::manifest::Package::read(&home.join(&row.file))
+                {
+                    for (id, dep) in &pkg.manifest.dependencies {
+                        if !dep.details().optional && !requires.contains(id) {
+                            requires.push(id.clone());
+                        }
+                    }
+                }
+            }
+            installed::InstalledModDeps {
+                source: row
+                    .entry
+                    .as_ref()
+                    .map_or(horizon_launcher::browser::SourceId::Horizon, |e| e.source),
+                ids,
+                title: row.name.clone(),
+                active: row.on && !row.missing,
+                requires,
+            }
+        })
+        .collect();
+    let statuses = installed::compute_dependency_status(&mods, &|source, id| {
+        (source == horizon_launcher::browser::SourceId::Horizon).then(|| {
+            index
+                .as_ref()
+                .and_then(|idx| idx.project(id).map(|p| p.name.clone()))
+        })?
+    });
+    for (row, status) in rows.iter_mut().zip(statuses) {
+        row.required_by = status.required_by;
+        row.missing_deps = status.missing_deps;
+    }
 }
 
 /// What a missing-only removal did, for the notice.
@@ -416,6 +619,7 @@ impl Launcher {
         if m.home.as_ref() != Some(&home) {
             *m = InstanceMods {
                 home: Some(home.clone()),
+                force_read: true,
                 ..InstanceMods::default()
             };
         }
@@ -429,8 +633,21 @@ impl Launcher {
         } else {
             native_status::fingerprint(&home, None)
         };
-        m.observe_fingerprint(fingerprint);
+        let now = Instant::now();
+        m.observe_fingerprint(fingerprint, now);
         if m.fresh || m.reading || m.failed.is_some() {
+            return;
+        }
+        if let Some(remaining) = m.settle_remaining(now) {
+            if m.settle_wake.is_none() {
+                m.settle_wake = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(remaining).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.instance_mods.settle_wake = None;
+                        cx.notify();
+                    });
+                }));
+            }
             return;
         }
         let read_fingerprint = m.begin_read();
@@ -731,12 +948,31 @@ impl Launcher {
                 self.instance_mods.cull.clone(),
                 self.content_scroll.handle.clone(),
             );
+            let native_snapshot = rows
+                .iter()
+                .any(|r| matches!(r.kind, Some((ModKind::Native, _))) && r.has_switch())
+                .then(|| self.native_row_snapshot(cx));
+            let mods_list = rows
+                .iter()
+                .any(|r| !r.missing && r.native.is_some())
+                .then(|| java::mods_list(&self.mods.home()));
             cull.column(
                 &scroll,
                 rows.len(),
                 0.,
                 |_| false,
-                |i| rule(self.mod_row(rows[i].clone(), busy, cx).into_any_element()),
+                |i| {
+                    rule(
+                        self.mod_row(
+                            rows[i].clone(),
+                            native_snapshot.as_ref(),
+                            mods_list.as_deref(),
+                            busy,
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                },
             )
         };
         let native = self.mods.java.is_none()
@@ -775,7 +1011,14 @@ impl Launcher {
         )
     }
 
-    fn mod_row(&mut self, row: ModRow, busy: bool, cx: &mut Context<Self>) -> Div {
+    fn mod_row(
+        &mut self,
+        row: ModRow,
+        native_snapshot: Option<&build_mode::NativeRowSnapshot>,
+        mods_list: Option<&str>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let n = t.night;
         let icon = self.mod_icon(row.entry.as_ref(), row.icon.clone(), 40.);
@@ -785,7 +1028,7 @@ impl Launcher {
             .filter(|(kind, _)| *kind == ModKind::Native)
             // Its menu can turn the mod off: not from a row that may not switch that id.
             .filter(|_| row.has_switch())
-            .and_then(|(_, id)| self.route_chip(id, cx));
+            .and_then(|(_, id)| native_snapshot.and_then(|snap| self.route_chip_in(id, snap, cx)));
         let controls = if row.missing {
             // A missing file has nothing to switch: its one action is Remove.
             let doomed = row.clone();
@@ -803,7 +1046,7 @@ impl Launcher {
                 })),
             })
         } else if let Some(native) = &row.native {
-            self.native_mod_actions(native, busy, cx)
+            self.native_mod_actions(native, mods_list, busy, cx)
         } else {
             let switch_row = row.clone();
             div().child(
@@ -920,6 +1163,38 @@ mod tests {
 
     fn read(home: &Path, java_instance: bool) -> Vec<ModRow> {
         read_reporting(home, java_instance, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn a_fingerprint_change_defers_rereads_until_it_settles() {
+        let mut mods = InstanceMods::default();
+        let now = Instant::now();
+        // A background fingerprint change starts the settle window.
+        mods.observe_fingerprint("a".to_string(), now);
+        assert_eq!(mods.settle_remaining(now), Some(FINGERPRINT_SETTLE));
+        assert_eq!(
+            mods.settle_remaining(now + FINGERPRINT_SETTLE / 2),
+            Some(FINGERPRINT_SETTLE - FINGERPRINT_SETTLE / 2)
+        );
+        assert_eq!(mods.settle_remaining(now + FINGERPRINT_SETTLE), None);
+        // Another change restarts the window; explicit invalidation ends it.
+        mods.observe_fingerprint("b".to_string(), now + FINGERPRINT_SETTLE / 2);
+        assert_eq!(
+            mods.settle_remaining(now + FINGERPRINT_SETTLE),
+            Some(FINGERPRINT_SETTLE / 2)
+        );
+        mods.invalidate();
+        assert_eq!(mods.settle_remaining(now + FINGERPRINT_SETTLE), None);
+        // A toggle or install end calls invalidate() before the next draw observes the new
+        // fingerprint; the read stays due immediately until begin_read() consumes the flag.
+        let toggle_at = now + FINGERPRINT_SETTLE;
+        mods.observe_fingerprint("c".to_string(), toggle_at);
+        assert_eq!(mods.settle_remaining(toggle_at), None);
+        assert_eq!(mods.begin_read(), "c");
+        // After begin_read() consumes force_read, later background writes settle again.
+        let later = toggle_at + Duration::from_millis(10);
+        mods.observe_fingerprint("d".to_string(), later);
+        assert_eq!(mods.settle_remaining(later), Some(FINGERPRINT_SETTLE));
     }
 
     #[test]
@@ -1126,14 +1401,14 @@ mod tests {
             home: Some(home.clone()),
             ..InstanceMods::default()
         };
-        mods.observe_fingerprint(native_status::fingerprint(home, None));
+        mods.observe_fingerprint(native_status::fingerprint(home, None), Instant::now());
         assert!(!mods.fresh);
         let read_fingerprint = mods.begin_read();
         let old_list = read(home, false);
         assert_eq!(old_list.len(), 1);
 
         std::fs::write(installed.join("second.hmod"), b"unreadable").unwrap();
-        mods.observe_fingerprint(native_status::fingerprint(home, None));
+        mods.observe_fingerprint(native_status::fingerprint(home, None), Instant::now());
         assert!(!mods.fresh);
         assert!(mods.reading, "the first read must still be pending");
 
@@ -1168,7 +1443,7 @@ mod tests {
         };
         // A Java instance's fingerprint names its manifest and jars, so a
         // repaired manifest is a change even with no launcher action.
-        mods.observe_fingerprint(java_fingerprint(home));
+        mods.observe_fingerprint(java_fingerprint(home), Instant::now());
         let read_fingerprint = mods.begin_read();
         assert_eq!(
             mods.fail_read(home, &read_fingerprint, error.clone()),
@@ -1180,7 +1455,7 @@ mod tests {
 
         std::fs::write(home.join("mod-browser.json"), "{\"entries\":[]}").unwrap();
         assert_ne!(java_fingerprint(home), mods.fingerprint);
-        mods.observe_fingerprint(java_fingerprint(home));
+        mods.observe_fingerprint(java_fingerprint(home), Instant::now());
         assert!(mods.failed.is_none(), "a changed fingerprint retries");
 
         let read_fingerprint = mods.begin_read();
@@ -1287,6 +1562,119 @@ mod tests {
         }
         seen.sort();
         seen
+    }
+
+    #[test]
+    fn selection_ticks_unticks_and_prunes_rows_that_left_the_list() {
+        let scratch = TestHome::new();
+        let home = &scratch.0;
+        let mods = home.join("horizon-mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("alpha.hmod"), b"alpha").unwrap();
+        std::fs::write(mods.join("beta.hmod"), b"beta").unwrap();
+        let rows = read(home, false);
+        assert_eq!(rows.len(), 2);
+        let mut selected = HashSet::new();
+        toggle_selected(&mut selected, &rows[0].file);
+        toggle_selected(&mut selected, &rows[1].file);
+        toggle_selected(&mut selected, &rows[1].file);
+        assert_eq!(selected, HashSet::from([rows[0].file.clone()]));
+        // A ticked row that left the list drops out; the rest stays ticked.
+        toggle_selected(&mut selected, &rows[1].file);
+        assert_eq!(
+            prune_selected(&selected, &rows[..1]),
+            HashSet::from([rows[0].file.clone()])
+        );
+        assert!(prune_selected(&selected, &[]).is_empty());
+    }
+
+    #[test]
+    fn pruning_one_of_two_selected_disarms_remove_confirmation() {
+        let scratch = TestHome::new();
+        let home = &scratch.0;
+        let dir = home.join("horizon-mods");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.hmod"), b"alpha").unwrap();
+        std::fs::write(dir.join("beta.hmod"), b"beta").unwrap();
+        let rows = read(home, false);
+        let mut mods = InstanceMods {
+            home: Some(home.clone()),
+            list: rows.clone(),
+            selected: HashSet::from([rows[0].file.clone(), rows[1].file.clone()]),
+            confirm_remove_selected: true,
+            ..InstanceMods::default()
+        };
+        let fingerprint = mods.fingerprint.clone();
+        mods.complete_read(home, &fingerprint, rows[..1].to_vec());
+        assert!(!mods.confirm_remove_selected);
+        assert_eq!(mods.selected, HashSet::from([rows[0].file.clone()]));
+    }
+
+    #[test]
+    fn selected_missing_row_becoming_present_disarms_remove_confirmation() {
+        let scratch = TestHome::new();
+        let home = &scratch.0;
+        let back = entry("back", "horizon-mods/back.hmod");
+        installed::Installed {
+            entries: vec![back],
+        }
+        .save(home)
+        .unwrap();
+        let missing = read(home, false);
+        assert!(missing[0].missing);
+        std::fs::create_dir_all(home.join("horizon-mods")).unwrap();
+        std::fs::write(home.join("horizon-mods/back.hmod"), b"back").unwrap();
+        let present = read(home, false);
+        assert!(!present[0].missing);
+        let file = missing[0].file.clone();
+        let mut mods = InstanceMods {
+            home: Some(home.clone()),
+            list: missing,
+            selected: HashSet::from([file.clone()]),
+            confirm_remove_selected: true,
+            ..InstanceMods::default()
+        };
+        mods.complete_read(home, "", present);
+        assert!(!mods.confirm_remove_selected);
+        assert_eq!(mods.selected, HashSet::from([file]));
+    }
+
+    #[test]
+    fn untick_disarms_confirmation_only_for_a_selected_file() {
+        let mut mods = InstanceMods::default();
+        mods.selected.insert("mods/a.jar".to_string());
+        mods.confirm_remove_selected = true;
+        mods.untick("mods/b.jar");
+        assert!(mods.confirm_remove_selected);
+        assert_eq!(mods.selected, HashSet::from(["mods/a.jar".to_string()]));
+        mods.untick("mods/a.jar");
+        assert!(!mods.confirm_remove_selected);
+        assert!(mods.selected.is_empty());
+    }
+
+    #[test]
+    fn java_rows_resolve_the_actual_file_of_a_disabled_jar() {
+        let scratch = TestHome::new();
+        let home = &scratch.0;
+        let dir = home.join("mods");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zeta-1.0.jar"), b"not a zip").unwrap();
+        std::fs::write(dir.join("alpha-2.0.jar.disabled"), b"not a zip").unwrap();
+        let rows = read(home, true);
+        let disabled = rows.iter().find(|r| r.name == "alpha-2.0").unwrap();
+        assert_eq!(
+            (disabled.file.as_str(), disabled.on, disabled.actual_file()),
+            (
+                "mods/alpha-2.0.jar",
+                false,
+                "mods/alpha-2.0.jar.disabled".to_string()
+            )
+        );
+        let enabled = rows.iter().find(|r| r.name == "zeta-1.0").unwrap();
+        assert_eq!(
+            (enabled.file.as_str(), enabled.on, enabled.actual_file()),
+            ("mods/zeta-1.0.jar", true, "mods/zeta-1.0.jar".to_string())
+        );
     }
 
     #[test]

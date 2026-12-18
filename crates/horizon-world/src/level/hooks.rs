@@ -31,8 +31,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<super::orientation::Orientation>,
         moved: bool,
     ) {
-        self.level
-            .observe_neighbor_changed(self.ticks, pos, state, changed, moved);
+        if self
+            .level
+            .observe_neighbor_changed(self.ticks, pos, state, changed, moved)
+            && self.state(pos) != state
+        {
+            return;
+        }
         if self.level.template_suppressed(state) {
             self.level.send_block_updated(pos);
             return;
@@ -795,6 +800,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         let b = self.b;
         let state = self.state(pos);
@@ -803,6 +809,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             || b.table.text(state, b.props.tilt) != "none"
             || !(on_ground && feet_y > f64::from(pos.y) + f64::from(0.6875_f32))
             || self.has_neighbor_signal(pos)
+            || !self
+                .level
+                .allow_big_dripleaf_tilt(pos, state, "unstable", entity)
         {
             return;
         }
@@ -811,11 +820,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `BigDripleafBlock.onProjectileHit`: FULL immediately, even while
     /// powered; setTiltAndScheduleTick plays the down sound and resets in 100.
-    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos) -> bool {
+    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos, projectile: u32) -> bool {
         let b = self.b;
         let state = self.state(pos);
         if !b.data(state).is(Class::BigDripleaf) {
             return false;
+        }
+        if !self
+            .level
+            .allow_big_dripleaf_tilt(pos, state, "full", projectile)
+        {
+            return true;
         }
         let next = b.table.set_text(state, b.props.tilt, "full");
         self.set_block(pos, next, 2);

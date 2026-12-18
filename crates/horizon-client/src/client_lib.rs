@@ -48,13 +48,13 @@ pub use horizon_client_render::{
     jigsaw_block, json_folder, level_loading, light, lod, logging, mark_sprite, menu_blur,
     menu_style, mesher, minimap, mipmap, mod_browser, mod_chunk_tickets, mod_list, mod_pipelines,
     model_library, models, mods_screen, monitor, multiline_edit, native_emissive, options_file,
-    options_fixes, options_ui, overlay, pack_browser, pack_formats, pack_hooks, pack_palette,
-    pack_screen, packs, pad_cursor, pad_glyph, par, particles, poi_sections,
-    polytone_creative_tabs, polytone_post, post_chain, potent_sulfur, preedit, providers, pvp,
-    pvp_hud, random_source, report, resource_source, screen_draw, screen_effects, sculk,
-    section_mask, server_terrain, settings, shader_options, shader_pack_list, signs, skins, social,
-    sound_engine, sound_events, sound_preview, spans, split_layout, split_map, split_profiles,
-    sprites, spyglass_polar_look, streaming, structure_block, tab_list, terrain_model, test_block,
+    options_fixes, options_ui, overlay, pack_browser, pack_hooks, pack_palette, pack_screen, packs,
+    pad_cursor, pad_glyph, par, particles, poi_sections, polytone_creative_tabs, polytone_post,
+    post_chain, potent_sulfur, preedit, providers, pvp, pvp_hud, random_source, report,
+    resource_source, screen_draw, screen_effects, sculk, section_mask, server_terrain, settings,
+    shader_options, shader_pack_list, signs, skins, social, sound_engine, sound_events,
+    sound_preview, spans, split_layout, split_map, split_profiles, sprites, spyglass_polar_look,
+    streaming, structure_block, tab_list, terrain_model, terrain_tiers, test_block,
     test_instance_block, testgen, title_edition, trims, ui, vault, weather, widgets, world,
     worldborder, zip,
 };
@@ -89,6 +89,7 @@ pub mod debug_chart;
 pub mod debug_entries;
 pub mod debug_keys;
 pub mod debug_overlay;
+pub mod debug_subscriber;
 pub mod debugworld;
 pub mod desktop;
 pub mod dialog;
@@ -110,13 +111,13 @@ pub mod fluid_tooltip;
 pub mod furnace;
 pub mod game_mode_switcher;
 pub mod game_rules_screen;
+pub mod gameplay_knobs;
 pub mod gizmos;
 pub mod gossip;
 pub mod gui_layers;
 pub mod health;
 pub mod hotbar;
 pub mod hunger;
-pub mod inv_sort;
 pub mod item_activation;
 pub mod item_attributes;
 pub mod item_render;
@@ -234,6 +235,7 @@ pub use horizon_client_core::snbt;
 pub use horizon_client_core::text;
 pub use horizon_client_input::actions;
 pub use horizon_client_input::clipboard;
+pub use horizon_client_input::flickstick;
 pub use horizon_client_input::gamepad;
 pub use horizon_client_input::gameplay_guide;
 pub use horizon_client_input::held;

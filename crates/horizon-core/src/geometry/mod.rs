@@ -18,7 +18,10 @@ pub use movement::{
 pub use shape::{ShapeError, ShapeOp, ShapeRotation, VoxelShape};
 pub use summed_volume::SummedVolume;
 pub use sweep::sweep_intersected_blocks;
-pub use traversal::{TraversalError, traverse_blocks, traverse_blocks_in_height};
+pub use traversal::{
+    TraversalError, TraversalStep, traverse_blocks, traverse_blocks_in_height,
+    traverse_blocks_skipping,
+};
 
 pub const COLLISION_EPSILON: f64 = 1.0e-7;
 
@@ -323,6 +326,12 @@ impl Aabb {
                 java_max(min.z, max.z),
             ),
         }
+    }
+    /// An `Aabb` from corners already ordered (`min` no greater than `max` on
+    /// every axis): stored as given, without `new`'s per-axis Java min/max.
+    #[inline]
+    pub const fn new_ordered(min: Vec3, max: Vec3) -> Self {
+        Self { min, max }
     }
     #[inline]
     pub fn block(pos: BlockPos) -> Self {

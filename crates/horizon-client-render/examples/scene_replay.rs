@@ -708,6 +708,7 @@ fn remesh(
                         leaf_culling,
                         hidden_states: &[],
                         part_tables: Default::default(),
+                        model_data: &[],
                     };
                     let mut scratch = MeshScratch::default();
                     let mut out = Vec::new();
@@ -870,7 +871,7 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
             }
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::Full(data);
+        section.light = Light::from_slice(&data);
         section.compact();
     }
     chunk.lit = true;

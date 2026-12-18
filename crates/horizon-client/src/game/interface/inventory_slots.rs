@@ -9,8 +9,28 @@ impl Game<'_> {
     pub(super) fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
         // `GuiGraphicsExtractor.item`: the resolved item model (tints, foil and
         // special renderers included), then the decorations.
-        self.draw_item_model(batch, stack, x, y);
+        self.draw_item_icon(batch, stack, x, y, -1, false);
         self.draw_item_decorations(batch, stack, x, y, None);
+    }
+    /// The icon of `stack` at (x, y): the resolved item model, unless an `item_icon_draw`
+    /// listener cancels it and draws its own. `slot` is the container screen slot the icon
+    /// is drawn for, `-1` for none; `carried` marks the stack on the cursor.
+    pub(in crate::game) fn draw_item_icon(
+        &self,
+        batch: &mut HudBatch,
+        stack: &ItemStack,
+        x: f32,
+        y: f32,
+        slot: i32,
+        carried: bool,
+    ) {
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::ItemIconDraw) {
+            self.native_item_icon_draw(stack, [x, y], slot, carried, batch, &mut canceled);
+        }
+        if !canceled {
+            self.draw_item_model(batch, stack, x, y);
+        }
     }
     /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
     /// craft drag a dragged slot shows what it would hold over a white
@@ -42,7 +62,7 @@ impl Game<'_> {
             None => (stack.as_ref(), false),
         };
         if let Some(stack) = shown {
-            self.draw_item_model(batch, stack, x, y);
+            self.draw_item_icon(batch, stack, x, y, i32::try_from(slot).unwrap_or(-1), false);
             let text = capped.then(|| format!("\u{a7}e{}", stack.count));
             self.draw_item_decorations(batch, stack, x, y, text);
         } else if stack.is_none()
@@ -63,7 +83,9 @@ impl Game<'_> {
             }
             stack.count = left;
         }
-        self.draw_item(batch, &stack, self.cursor.0 - 8.0, self.cursor.1 - 8.0);
+        let (x, y) = (self.cursor.pixel().0 - 8.0, self.cursor.pixel().1 - 8.0);
+        self.draw_item_icon(batch, &stack, x, y, -1, true);
+        self.draw_item_decorations(batch, &stack, x, y, None);
     }
     /// The quick craft drag in progress, as the menu engine previews it.
     pub(super) fn drag_view(&mut self) -> Option<DragView> {
@@ -176,10 +198,14 @@ impl Game<'_> {
         let x = x + self.recipe_book_shift(batch.width) - self.screen_room_shift(batch);
         (x, y)
     }
-    /// InventoryMenu / CraftingMenu slot layouts.
+    /// InventoryMenu / CraftingMenu slot layouts, where a mod moved a slot
+    /// (`set_screen_slot`) there.
     pub(super) fn slot_position(&self, i: usize) -> (f32, f32) {
         #[cfg(test)]
         SLOT_POSITIONS.with(|count| count.set(count.get() + 1));
+        if let Some(Some(moved)) = self.moved_slot(i) {
+            return moved;
+        }
         if self.creative_inventory_open()
             && let Some(position) = Creative::inventory_slot_position(i)
         {
@@ -216,11 +242,14 @@ impl Game<'_> {
                 inventory_x + ((i - 9) % 9) as f32 * 18.0,
                 84.0 + shift + ((i - 9) / 9) as f32 * 18.0,
             ),
-            500..504 => (8.0, 8.0 + (i - 500) as f32 * 18.0),
+            560..564 => {
+                let (x, y) = self.native_screen_armor().unwrap_or((8.0, 8.0));
+                (x, y + (i - 560) as f32 * 18.0)
+            }
             // InventoryMenu: the shield slot.
-            504 => (77.0, 62.0),
-            300..500 if let Some(p) = self.native_screen_slot(i - 300) => p,
-            300..500 => match self.container_kind() {
+            564 => self.native_screen_offhand().unwrap_or((77.0, 62.0)),
+            300..560 if let Some(p) = self.native_screen_slot(i - 300) => p,
+            300..560 => match self.container_kind() {
                 Some(BlockEntity::Furnace(_)) => {
                     [(56.0, 17.0), (56.0, 53.0), (116.0, 35.0)][(i - 300).min(2)]
                 }
@@ -326,7 +355,7 @@ impl Game<'_> {
         ox: f32,
         oy: f32,
     ) {
-        let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(batch, self.cursor.pixel().0, self.cursor.pixel().1) else {
             return;
         };
         if slot == 309 && matches!(self.container_kind(), Some(BlockEntity::Crafter(_))) {
@@ -342,10 +371,10 @@ impl Game<'_> {
         if i >= stations::INPUT {
             return self.station_slot_mut(i);
         }
-        if (500..504).contains(&i) {
-            return &mut self.armor[i - 500];
+        if (560..564).contains(&i) {
+            return &mut self.armor[i - 560];
         }
-        if i == 504 {
+        if i == 564 {
             return &mut self.offhand;
         }
         if i >= 300 {
@@ -366,8 +395,8 @@ impl Game<'_> {
             }
             i if i >= mount_menu::SADDLE => self.mount_slot(i).clone(),
             i if i >= stations::INPUT => self.station_slot(i).clone(),
-            500..=503 => self.armor[i - 500].clone(),
-            504 => self.offhand.clone(),
+            560..=563 => self.armor[i - 560].clone(),
+            564 => self.offhand.clone(),
             i if i >= 300 => self.container_slot(i - 300).clone(),
             100..=108 => self.craft_grid[i - 100].clone(),
             _ => self.inventory[i].clone(),
@@ -414,7 +443,7 @@ impl Game<'_> {
         let drag = self.drag_view();
         for i in self.slots() {
             let (sx, sy) = self.slot_position(i);
-            if i == 504 && self.offhand.is_none() {
+            if i == 564 && self.offhand.is_none() {
                 batch.sprite(
                     &self.gui.atlas,
                     "gui/sprites/container/slot/shield",
@@ -422,8 +451,8 @@ impl Game<'_> {
                     oy + sy,
                 );
             }
-            if (500..504).contains(&i) && self.armor[i - 500].is_none() {
-                let icon = ["helmet", "chestplate", "leggings", "boots"][i - 500];
+            if (560..564).contains(&i) && self.armor[i - 560].is_none() {
+                let icon = ["helmet", "chestplate", "leggings", "boots"][i - 560];
                 batch.sprite(
                     &self.gui.atlas,
                     &format!("gui/sprites/container/slot/{icon}"),
@@ -436,6 +465,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn draw_inventory(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         screen_info::begin_container("container");
         if self.draw_station(batch) {
             return;
@@ -616,7 +646,6 @@ impl Game<'_> {
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         self.draw_inventory_slots(batch, ox, oy);
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
-        self.draw_sort_buttons(batch, ox, oy);
         let book_tip = self.draw_recipe_book(batch);
         let effect_tip = if self.container.is_none() && self.craft_size == 2 && !self.mount_active()
         {
@@ -627,13 +656,13 @@ impl Game<'_> {
         let browser_tip = self.draw_mod_browser(batch);
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         if let Some(lines) = book_tip {
-            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         }
         self.draw_carried(batch);
         self.draw_slot_tooltip(batch);
         self.draw_native_screen_tooltip(batch);
         if let Some(lines) = effect_tip {
-            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);
@@ -648,9 +677,14 @@ impl Game<'_> {
             .and_then(|k| self.world.block_entities.get(&k))
     }
     /// How many slots `slots` lists, counted without building the list: the
-    /// screen render hook asks once a frame and must not allocate. Same
-    /// branches in the same order, so the two stay in step.
+    /// screen render hook asks once a frame and must not allocate.
     pub(super) fn slot_count(&self) -> usize {
+        self.layout_slot_count()
+            .saturating_sub(self.hidden_screen_slots())
+    }
+    /// How many slots `layout_slots` lists. Same branches in the same order,
+    /// so the two stay in step.
+    fn layout_slot_count(&self) -> usize {
         if self.creative_inventory_open() {
             return Creative::inventory_slots().count();
         }
@@ -710,8 +744,17 @@ impl Game<'_> {
         };
         inventory + container
     }
-    /// 300.. are the open container's slots.
+    /// 300.. are the open container's slots; one a mod hid
+    /// (`set_screen_slot`) is not listed.
     pub(super) fn slots(&self) -> Vec<usize> {
+        let mut slots = self.layout_slots();
+        if self.hidden_screen_slots() > 0 {
+            slots.retain(|&slot| !self.screen_slot_hidden(slot));
+        }
+        slots
+    }
+    /// The slots the open screen's own layout shows.
+    fn layout_slots(&self) -> Vec<usize> {
         if self.creative_inventory_open() {
             return Creative::inventory_slots().collect();
         }
@@ -769,7 +812,7 @@ impl Game<'_> {
                 v.extend((0..self.craft_size * self.craft_size).map(|i| 100 + i));
                 v.push(200);
                 if self.craft_size == 2 {
-                    v.extend(500..505);
+                    v.extend(560..565);
                 }
             }
         }

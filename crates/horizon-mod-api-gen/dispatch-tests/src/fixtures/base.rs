@@ -204,6 +204,57 @@ fn menu_button_mutates_entity_and_cursor_once() {
 }
 
 #[test]
+fn menu_button_click_mutates_entity_and_cursor_once() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_parts(Parts {
+        menus: vec![part(1, &calls)],
+        ..Parts::default()
+    });
+    let context = generated::mod_api::item::menu::MenuButtonClickContext {
+        player: 123,
+        player_entity_id: 42,
+        pos: Some([1, 2, 3]),
+        id: 9,
+    };
+    let mut entity = ModBlockEntity::new("machine");
+    let mut carried = None;
+    dispatch_menu_button_click(
+        &mut TestHost,
+        "example:machine_menu",
+        &context,
+        Some(&mut entity),
+        &mut carried,
+    );
+    assert_eq!(entity.id(), "machine");
+    assert_eq!(entity.data, [9]);
+    assert_eq!(carried.unwrap().item.as_ref(), "bucket");
+}
+
+#[test]
+fn menu_button_click_blockless_mutates_cursor_without_entity() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    install_parts(Parts {
+        menus: vec![part(1, &calls)],
+        ..Parts::default()
+    });
+    let context = generated::mod_api::item::menu::MenuButtonClickContext {
+        player: 123,
+        player_entity_id: 42,
+        pos: None,
+        id: 9,
+    };
+    let mut carried = None;
+    dispatch_menu_button_click(
+        &mut TestHost,
+        "example:portable_menu",
+        &context,
+        None,
+        &mut carried,
+    );
+    assert_eq!(carried.unwrap().item.as_ref(), "bucket");
+}
+
+#[test]
 fn general_entity_tick_tells_each_part_of_the_row_in_order() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     install_parts(Parts {
@@ -399,7 +450,7 @@ fn placement_replacement_can_refuse_and_stops_later_mods() {
             &Level,
             LevelDimension,
             state,
-            &PlacementContext,
+            &PlacementContext { item: None },
             generated::mod_api::FluidState {
                 fluid: generated::mod_api::FluidKey,
                 amount: 0,
@@ -415,7 +466,7 @@ fn placement_replacement_can_refuse_and_stops_later_mods() {
         &Level,
         LevelDimension,
         BlockState::new(BlockKey::Test, 0),
-        &PlacementContext,
+        &PlacementContext { item: None },
         generated::mod_api::FluidState {
             fluid: generated::mod_api::FluidKey,
             amount: 0,
@@ -430,7 +481,7 @@ fn placement_replacement_can_refuse_and_stops_later_mods() {
         &Level,
         LevelDimension,
         BlockState::new(BlockKey::Test, 0),
-        &PlacementContext,
+        &PlacementContext { item: None },
         generated::mod_api::FluidState {
             fluid: generated::mod_api::FluidKey,
             amount: 0,
@@ -725,7 +776,9 @@ fn dispatch_contracts() {
 mod stubs {
     #[derive(Clone, Copy)]
     pub(super) struct FluidState;
-    pub(super) struct PlacementContext;
+    pub(super) struct PlacementContext {
+        pub(super) item: Option<super::ItemKey<'static>>,
+    }
     #[derive(Clone, Copy)]
     pub(super) struct BlockId;
     pub(super) struct Ticks;
@@ -785,6 +838,8 @@ mod stubs {
 }
 
 mod api {
+    #[derive(Clone)]
+    pub struct ModPostEffect;
     #[derive(Clone, Copy)]
     #[non_exhaustive]
     pub struct FluidState {

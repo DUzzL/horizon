@@ -96,6 +96,116 @@ fn look(hub: &Hub) -> [f32; 2] {
 }
 
 #[test]
+fn a_missing_displacement_echo_resynchronizes_instead_of_reapplying_the_move() {
+    let mut hub = standing(false, vec![at(1.0)]);
+    hub.guests.update(0, |g| {
+        g.record_player_displacement(1, 10, g.position, [1.0, 64.0, 0.0], true);
+    });
+    hub.ticks = 31;
+    drain(&mut hub);
+    assert_eq!(hub.guests[0].position, [1.0, 64.0, 0.0]);
+    assert!(hub.guests[0].awaiting_teleport.is_some());
+}
+
+#[test]
+fn recheck_displaced_report_refusal_keeps_last_reported_at_guest_position() {
+    use super::ground_claim_tests::air_only;
+    use horizon_core::geometry::{Aabb, Vec3};
+    use horizon_world::{
+        block_collision::BlockCollisionRegistry, collision::CachedCollisionRegistry,
+        registry::BlockStateId,
+    };
+    use std::sync::Arc;
+
+    let (registry, table) = air_only();
+    let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
+    let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
+    let world = World::new(BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+
+    let mut hub = standing(true, vec![at(0.5)]);
+    let conn = hub.guests[0].conn;
+    assert_eq!(moves(&drain(&mut hub)), [conn]);
+
+    hub.guests.update(0, |g| {
+        g.record_player_displacement(1, 10, g.position, [2.0, 64.0, 0.0], true);
+    });
+    // Place a solid obstacle across the translated walk remainder [2.0 -> 2.5].
+    hub.entity_colliders.push(Aabb::new(
+        Vec3::new(2.3, 64.0, -1.0),
+        Vec3::new(3.3, 66.0, 1.0),
+    ));
+    hub.recheck_displaced_report(conn, &world, &collision, border.geometry());
+
+    let pending = hub.guests[0].pending_move.as_ref().unwrap();
+    assert_eq!(pending.report.to, [2.0, 64.0, 0.0]);
+    assert_eq!(hub.guests[0].last_reported.0, [2.0, 64.0, 0.0]);
+
+    hub.resolve_move(conn, true);
+    assert_eq!(hub.guests[0].position, [2.0, 64.0, 0.0]);
+    assert_eq!(hub.guests[0].last_reported.0, [2.0, 64.0, 0.0]);
+
+    // After acknowledging the displacement, a stationary report at the true position
+    // must not be held as a change against a stale baseline.
+    let ack = 1u64.to_be_bytes();
+    hub.guests.update(0, |g| {
+        g.acknowledge_player_displacement(&ack);
+        g.inbox.push_back(InboxItem::uncredited(at(2.0)));
+    });
+    assert!(moves(&drain(&mut hub)).is_empty());
+}
+
+#[test]
+fn recheck_displaced_report_refusal_restores_horizontal_collision_flag() {
+    use super::ground_claim_tests::air_only;
+    use horizon_core::geometry::{Aabb, Vec3};
+    use horizon_world::{
+        block_collision::BlockCollisionRegistry, collision::CachedCollisionRegistry,
+        registry::BlockStateId,
+    };
+    use std::sync::Arc;
+
+    let (registry, table) = air_only();
+    let cached = CachedCollisionRegistry::from_nbt(&table, &registry).unwrap();
+    let collision = BlockCollisionRegistry::new(Arc::new(cached)).unwrap();
+    let world = World::new(BlockStateId(0), 0);
+    let border = crate::worldborder::WorldBorder::default();
+
+    for (initial_ground, initial_horizontal, packet_flags) in
+        [(true, true, 0u8), (false, false, 3u8)]
+    {
+        let packet = S::MovePlayerPos(play::MovePlayerPos {
+            x: 0.5,
+            y: 64.0,
+            z: 0.0,
+            flags: packet_flags,
+        });
+        let mut hub = standing(true, vec![packet]);
+        hub.guests.update(0, |g| {
+            g.on_ground = initial_ground;
+            g.rests_on_ground = initial_ground;
+            g.horizontal_collision = initial_horizontal;
+        });
+        let conn = hub.guests[0].conn;
+        assert_eq!(moves(&drain(&mut hub)), [conn]);
+
+        hub.guests.update(0, |g| {
+            g.record_player_displacement(1, 10, g.position, [2.0, 64.0, 0.0], initial_ground);
+        });
+        hub.entity_colliders.push(Aabb::new(
+            Vec3::new(2.3, 64.0, -1.0),
+            Vec3::new(3.3, 66.0, 1.0),
+        ));
+        hub.recheck_displaced_report(conn, &world, &collision, border.geometry());
+        hub.resolve_move(conn, true);
+
+        let g = &hub.guests[0];
+        assert_eq!(g.on_ground, initial_ground);
+        assert_eq!(g.horizontal_collision, initial_horizontal);
+    }
+}
+
+#[test]
 fn loading_blocks_movement_and_attacks_until_the_load_timeout_expires() {
     for (timeout, accepted) in [(2, false), (0, true)] {
         let mut hub = standing(false, vec![S::Attack(play::Attack { id: 7 }), walking(1.0)]);
@@ -117,6 +227,192 @@ fn loading_blocks_movement_and_attacks_until_the_load_timeout_expires() {
         );
         assert!(!hub.guests[0].loaded);
     }
+}
+
+#[test]
+fn landing_blocks_actions_as_well_as_movement_until_cleared() {
+    let dig = S::PlayerAction(play::PlayerAction {
+        action: 0,
+        pos: [1, 64, 0],
+        direction: 1,
+        sequence: 1,
+    });
+    for (landing, accepted) in [(true, false), (false, true)] {
+        let mut hub = standing(false, vec![dig.clone(), walking(1.0)]);
+        hub.guests.update(0, |g| {
+            g.loaded = true;
+            g.load_timeout = 0;
+            g.landing = landing;
+        });
+        let mut events = drain(&mut hub);
+        events.extend(drain(&mut hub));
+        assert_eq!(
+            events.iter().any(|event| matches!(event,
+                HostEvent::Packet(_, packet) if matches!(&**packet, S::PlayerAction(_)))),
+            accepted
+        );
+        assert_eq!(
+            hub.guests[0].position,
+            [if accepted { 1.0 } else { 0.0 }, 64.0, 0.0]
+        );
+    }
+}
+
+#[test]
+fn landing_preserves_sprint_reports_but_blocks_other_player_commands() {
+    let cmd = |action| {
+        S::PlayerCommand(play::PlayerCommand {
+            id: 1,
+            action,
+            data: 0,
+        })
+    };
+    let mut hub = standing(false, vec![cmd(2), cmd(0), cmd(3), cmd(4), cmd(5), cmd(6)]);
+    hub.guests.update(0, |g| {
+        g.loaded = true;
+        g.load_timeout = 0;
+        g.landing = true;
+        g.sprinting = true;
+        g.client_sprinting = true;
+    });
+    let events = drain(&mut hub);
+    assert!(!hub.guests[0].sprinting);
+    assert!(!hub.guests[0].client_sprinting);
+    let actions: Vec<i32> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::Packet(_, packet) => match &**packet {
+                S::PlayerCommand(p) => Some(p.action),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, vec![2]);
+
+    hub.guests
+        .update(0, |g| g.inbox.push_back(InboxItem::uncredited(cmd(1))));
+    let events = drain(&mut hub);
+    assert!(hub.guests[0].sprinting);
+    assert!(hub.guests[0].client_sprinting);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HostEvent::Packet(_, packet) if matches!(&**packet, S::PlayerCommand(p) if p.action == 1)
+    )));
+}
+
+#[test]
+fn landing_acknowledges_discarded_predicted_interactions_without_running_them() {
+    let cases = [
+        (
+            S::PlayerAction(play::PlayerAction {
+                action: 0,
+                pos: [1, 64, 0],
+                direction: 1,
+                sequence: 4,
+            }),
+            4,
+        ),
+        (
+            S::UseItemOn(play::UseItemOn {
+                hand: 0,
+                pos: [1, 64, 0],
+                face: 1,
+                cursor: [0.5, 1.0, 0.5],
+                inside: false,
+                world_border: false,
+                sequence: 7,
+            }),
+            7,
+        ),
+        (
+            S::UseItem(play::UseItem {
+                hand: 0,
+                sequence: 9,
+                yaw: 0.0,
+                pitch: 0.0,
+            }),
+            9,
+        ),
+        (
+            S::PlayerAction(play::PlayerAction {
+                action: 4,
+                pos: [0; 3],
+                direction: 0,
+                sequence: 0,
+            }),
+            -1,
+        ),
+    ];
+    for (packet, expected_ack) in cases {
+        let mut hub = standing(false, vec![packet]);
+        hub.guests.update(0, |g| {
+            g.loaded = true;
+            g.load_timeout = 0;
+            g.landing = true;
+        });
+        let events = drain(&mut hub);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HostEvent::Packet(_, _))),
+            "landing hold must keep discarded interaction effects blocked"
+        );
+        assert_eq!(hub.guests[0].ack_up_to.get(), expected_ack);
+    }
+}
+
+#[test]
+fn respawn_clears_stale_landing_and_tp_held() {
+    let mut hub = standing(false, vec![]);
+    hub.guests.update(0, |g| {
+        g.landing = true;
+        g.tp_held = true;
+    });
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert!(!hub.guests[0].landing);
+    assert!(!hub.guests[0].tp_held);
+}
+
+#[test]
+fn respawn_clears_stale_collision_flags() {
+    let mut hub = standing(false, vec![]);
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
+
+    // Credits return skips `prepare_respawn` inside `respawn_with`, so it must clear them too.
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    hub.begin_credits_respawn(0, [0.5, 64.0, 0.5]);
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
+
+    hub.guests.update(0, |g| {
+        g.horizontal_collision = true;
+        g.vertical_collision = true;
+        g.vertical_collision_below = true;
+    });
+    with_input_context(|ctx| {
+        hub.respawn_with(0, [0.5, 64.0, 0.5], None, ctx, false);
+    });
+    assert!(!hub.guests[0].horizontal_collision);
+    assert!(!hub.guests[0].vertical_collision);
+    assert!(!hub.guests[0].vertical_collision_below);
 }
 
 #[test]
@@ -433,6 +729,50 @@ fn waiting_packets_are_dropped_when_the_guest_is_frozen_for_a_transfer() {
         "a frozen guest is not heard"
     );
     assert!(hub.guests[0].move_packet_queue.is_empty());
+}
+
+/// `handlePlayerPositionChange` calls `jumpFromGround` on a move up off the
+/// ground with no spectator exemption: a spectator's server copy jumps too
+/// (its jump statistic and exhaustion are the copy's, as any player's).
+#[test]
+fn a_spectator_move_up_off_the_ground_jumps() {
+    let up = S::MovePlayerPos(play::MovePlayerPos {
+        x: 0.0,
+        y: 64.5,
+        z: 0.0,
+        flags: 0,
+    });
+    let mut hub = standing(false, vec![up]);
+    hub.guests.update(0, |g| {
+        g.on_ground = true;
+        g.change_game_mode(3);
+    });
+    assert!(hub.guests[0].spectator());
+    let events = drain(&mut hub);
+    assert!(
+        events.iter().any(|e| matches!(e, HostEvent::Jump { .. })),
+        "a spectator's move up off the ground jumps"
+    );
+}
+
+/// The packet's `horizontalCollision` claim (flags bit 1) reaches the server
+/// body's `setOnGroundWithMovement`, kept on the committed move.
+#[test]
+fn the_packet_horizontal_collision_claim_is_kept_on_the_move() {
+    for (flags, want) in [(3, true), (1, false)] {
+        let packet = S::MovePlayerPos(play::MovePlayerPos {
+            x: 1.0,
+            y: 64.0,
+            z: 0.0,
+            flags,
+        });
+        let mut hub = standing(false, vec![packet]);
+        let _ = drain(&mut hub);
+        let moves = &hub.guests[0].moves;
+        assert_eq!(moves.len(), 1, "flags {flags}");
+        assert_eq!(moves[0].horizontal_collision, want, "flags {flags}");
+        assert_eq!(moves[0].on_ground, flags & 1 != 0, "flags {flags}");
+    }
 }
 
 #[test]

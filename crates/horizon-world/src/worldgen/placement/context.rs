@@ -107,6 +107,10 @@ pub trait PlacementContext {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// The level's dimension id (`minecraft:overworld`), when known.
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     /// Set the entity type of the spawner block entity at `position`, when one
     /// exists. The caller has already drawn the native entity choice.
     fn configure_spawner(
@@ -295,6 +299,11 @@ pub trait PlacementContext {
         _position: [i32; 3],
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
+    }
+    /// Canonical biome id (`minecraft:plains`) for a [`BiomeId`] returned by
+    /// [`Self::biome_identity`].
+    fn biome_name(&self, _biome: crate::worldgen::biome::BiomeId) -> Option<&str> {
+        None
     }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         None

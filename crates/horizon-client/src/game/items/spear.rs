@@ -15,7 +15,7 @@ use horizon_client::{
     first_person::Hand,
     items::ItemStack,
     mobs::{Damage, Mob, equine},
-    spear::{HIT_FEEDBACK_TICKS, Kinetic, REACH},
+    spear::{HIT_FEEDBACK_TICKS, Kinetic},
 };
 use horizon_core::{
     geometry::{Aabb, Vec3, traverse_blocks},
@@ -51,17 +51,20 @@ pub(super) fn shares_root_vehicle(
     root_vehicle_of(mobs, a.0, a.1) == root_vehicle_of(mobs, b.0, b.1)
 }
 
-/// What a stab reaches along the view: a mob (its index in `mobs`) or
-/// another player (its index in `stab_players`).
+/// What a stab reaches along the view: a mob (its index in `mobs`), another
+/// player (its index in `stab_players`), or a redirectable projectile (its
+/// index in `creatures.projectiles`).
 #[derive(Clone, Copy)]
 enum Target {
     Mob(usize),
     Player(usize),
+    Projectile(usize),
 }
 
 impl Game<'_> {
-    /// `Item.use` of a kinetic weapon: `startUsingItem` with a new
-    /// `recentKineticEnemies`, and `KineticWeapon.makeSound` at the user.
+    /// `Item.use` of a kinetic weapon: `startUsingItem` (which starts with
+    /// a new `recentKineticEnemies` for a stack carrying one), and
+    /// `KineticWeapon.makeSound` at the user.
     pub(super) fn use_spear(&mut self, stack: &ItemStack) -> bool {
         let Some(kinetic) = Kinetic::of(&stack.item) else {
             return false;
@@ -69,6 +72,7 @@ impl Game<'_> {
         if self.start_using_item() {
             let actor = self.lan_acting;
             self.stabbed.retain(|(who, _), _| *who != actor);
+            self.stabbed_projectiles.retain(|(who, _)| *who != actor);
             if let Some(p) = &self.player {
                 let at = [p.position.x, p.position.y, p.position.z];
                 self.audio.play(kinetic.sound, Some(at), 1.0, 1.0);
@@ -161,40 +165,62 @@ impl Game<'_> {
             .filter(|(_, m)| {
                 m.alive()
                     && !m.removed
-                    && !shares_root_vehicle(
-                        &self.mobs,
-                        (own, self.riding),
-                        (m.id, m.extra.mount),
-                    )
+                    && !shares_root_vehicle(&self.mobs, (own, self.riding), (m.id, m.extra.mount))
             })
             .map(|(i, m)| (i, m.bounds()))
             .collect()
     }
 
-    /// `ProjectileUtil.getHitEntitiesAlong` with the spear's `AttackRange`:
-    /// the mobs and the other players along the view, nearest first.
-    fn stab_targets(&self, eye: Vec3, look: Vec3, movement: Vec3) -> Vec<Target> {
-        // AttackRange.effectiveMinRange and effectiveMaxRange for a player.
-        let (min, max) = if self.creative {
-            (REACH.min_creative, REACH.max_creative)
-        } else {
-            (REACH.min, REACH.max)
-        };
-        let reach = (min, max, REACH.hitbox_margin);
+    /// `ProjectileUtil.getHitEntitiesAlong` with `LivingEntity.getAttackRangeWith(stack)`
+    /// (`KineticWeapon.damageEntities`, `PiercingWeapon.attack`): the `attack_range`
+    /// of the stack stabbed with — a component patch on the spear replaces the
+    /// builtin reach, and one removed (`!minecraft:attack_range`) falls back to
+    /// `AttackRange.defaultFor` (0 to the entity interaction range, no margin).
+    /// The mobs, the other players and the redirectable projectiles along the
+    /// view, nearest first (`PiercingWeapon.canHitEntity` over every entity).
+    fn stab_targets(
+        &self,
+        stack: &ItemStack,
+        eye: Vec3,
+        look: Vec3,
+        movement: Vec3,
+    ) -> Vec<Target> {
+        let reach = self
+            .attack_range_component(stack)
+            .map(|range| super::hand::attack_reach(&range, self.creative))
+            .unwrap_or((0.0, self.entity_interaction_range() as f32, 0.0));
         let clip = |from, to| self.clip_collider(from, to);
         let mobs = self.mobs.len();
+        let players = self.stab_players.len();
         let mut boxes = self.hittable_mob_boxes();
         boxes.extend((self.stab_players.iter().enumerate()).map(|(k, p)| (mobs + k, p.bounds)));
+        let redirectables = self.redirectable_types();
+        boxes.extend(
+            (self.creatures.projectiles.iter().enumerate())
+                .filter(|(_, p)| super::deflect::redirectable_in(p, &redirectables))
+                .map(|(i, p)| (mobs + players + i, p.bounds())),
+        );
         hits_in_reach(&boxes, eye, look, movement, reach, clip)
             .into_iter()
             .map(|(i, _)| {
                 if i < mobs {
                     Target::Mob(i)
-                } else {
+                } else if i < mobs + players {
                     Target::Player(i - mobs)
+                } else {
+                    Target::Projectile(i - mobs - players)
                 }
             })
             .collect()
+    }
+
+    /// `Player.stabAttack`'s scaling of a stab's damage: unless the weapon
+    /// is in the hand being used, the base damage takes
+    /// `baseDamageScaleFactor` and the magic boost the attack strength.
+    /// `hand` is the spear's hand (the main hand for a jab, the used hand
+    /// for a charge).
+    pub(super) fn stab_scales(&self, hand: Hand) -> bool {
+        super::item_use::hand_of(self.using) != Some(hand)
     }
 
     /// `KineticWeapon.damageEntities`: one tick of the spear in use, `ticks`
@@ -220,14 +246,20 @@ impl Game<'_> {
         let attacker_speed = look.dot(movement.scale(20.0));
         let now = self.world.game_time;
         let actor = self.lan_acting;
+        // `KineticWeapon.damageEntities` stabs with the used hand's slot.
+        let used_hand = super::item_use::hand_of(self.using).unwrap_or(Hand::Main);
         let mut affected = false;
         let mut on_players = Vec::new();
-        for target in self.stab_targets(eye, look, movement) {
+        for target in self.stab_targets(stack, eye, look, movement) {
             let (entity, target_motion) = match target {
                 Target::Mob(i) => (self.mobs[i].id, self.mob_speed(i)),
                 Target::Player(k) => {
                     let p = &self.stab_players[k];
                     (p.entity_id as u32, p.movement.scale(20.0))
+                }
+                Target::Projectile(i) => {
+                    let p = &self.creatures.projectiles[i];
+                    (p.id, p.velocity.scale(20.0))
                 }
             };
             let key = (actor, entity);
@@ -249,15 +281,23 @@ impl Game<'_> {
                 let amount = 1.0 + (relative * f64::from(kinetic.damage_multiplier)).floor() as f32;
                 match target {
                     Target::Mob(i) => {
-                        if self.stab_mob(i, amount, damages, pushes, dismounts) {
+                        if self.stab_mob(i, amount, damages, pushes, dismounts, used_hand) {
                             self.stabbed.insert(key, now);
                             affected = true;
                         }
                     }
                     Target::Player(k) => {
                         self.stabbed.insert(key, now);
-                        on_players
-                            .extend(self.queue_player_stab(k, amount, damages, pushes, dismounts));
+                        on_players.extend(
+                            self.queue_player_stab(
+                                k, amount, damages, pushes, dismounts, used_hand,
+                            ),
+                        );
+                    }
+                    Target::Projectile(i) => {
+                        self.stabbed.insert(key, now);
+                        self.stabbed_projectiles.insert(key);
+                        affected |= self.stab_projectile(i, pushes);
                     }
                 }
             }
@@ -286,18 +326,92 @@ impl Game<'_> {
         }
         let who = actor.map_or(OWN, |conn| conn as i32);
         self.kinetic_hit_feedback(who, kinetic, [feet.x, feet.y, feet.z]);
-        let stabbed = self.stabbed.keys().filter(|(who, _)| *who == actor).count();
-        self.trigger_spear_mobs(stabbed);
+        self.trigger_spear_mobs(self.living_stabbed_count(actor));
+    }
+
+    /// `LivingEntity.stabbedEntities(e -> e instanceof LivingEntity)` of
+    /// this use by `actor`: the stabbed keys that are not projectiles (the
+    /// cooldown remembers those too, but the spear_mobs trigger does not
+    /// count them).
+    pub(super) fn living_stabbed_count(&self, actor: Option<u32>) -> usize {
+        self.stabbed
+            .keys()
+            .filter(|key| key.0 == actor && !self.stabbed_projectiles.contains(key))
+            .count()
+    }
+
+    /// `Player.stabAttack` on the projectile at `index`, with
+    /// `dealsKnockback` as `pushes`: a redirectable projectile turns along
+    /// the view (`deflectProjectile`) and the stab is spent on it alone. One
+    /// that refuses the turn (a wind charge in its first five ticks) takes
+    /// `causeExtraKnockback`'s pushes instead — but a wind charge's
+    /// `push` is empty, so its motion is unchanged (the attacker's own
+    /// slowdown with each push still runs), and the stab's tail still
+    /// runs: with no living target there is no wear, stats or damage
+    /// indicator (`itemAttackInteraction`/`damageStatsAndHearts` are
+    /// living-gated), but `setLastHurtMob`'s clear and the exhaustion
+    /// land. True when it was affected.
+    pub(super) fn stab_projectile(&mut self, index: usize, deals_knockback: bool) -> bool {
+        if !deals_knockback {
+            return false;
+        }
+        if self.redirectable_projectile(&self.creatures.projectiles[index])
+            && self.turn_projectile(index)
+        {
+            // `deflectProjectile`'s no-damage sound, at the attacker.
+            let from = self
+                .player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z]);
+            self.audio
+                .play("minecraft:entity.player.attack.nodamage", from, 1.0, 1.0);
+            return true;
+        }
+        let kind = self.creatures.projectiles[index].entity_type();
+        // causeExtraKnockback twice, as stabAttack calls it: 0.4, then the
+        // weapon's Knockback. A non-living target is pushed, not knocked
+        // back — except a wind charge, whose `push` does nothing.
+        let wind_charge = matches!(
+            self.creatures.projectiles[index].kind,
+            horizon_client::projectiles::ProjectileKind::WindCharge
+                | horizon_client::projectiles::ProjectileKind::BreezeWindCharge
+        );
+        let victim = self.creatures.projectiles[index].position;
+        let (strength, _) = self.extra_knockback(kind, Some([victim.x, victim.y, victim.z]), 0.0);
+        let (xd, zd) = self.extra_knockback_direction();
+        for amount in [0.4f32, strength] {
+            if amount > 0.0 {
+                if !wind_charge {
+                    let push = Vec3::new(-xd * f64::from(amount), 0.1, -zd * f64::from(amount));
+                    self.creatures.projectiles.update(index, |p| {
+                        p.velocity = p.velocity.add_vector(push);
+                        p.needs_sync = true;
+                    });
+                }
+                self.special_attack_slowdown(amount);
+            }
+        }
+        // The stabAttack tail on the dealsKnockback path: `setLastHurtMob`
+        // nulls the last hurt mob for a non-living target, then the
+        // exhaustion.
+        self.combat.last_hurt_mob = None;
+        if let Some(p) = self.player.as_mut()
+            && !self.creative
+        {
+            p.cause_food_exhaustion(0.1);
+        }
+        true
     }
 
     /// `Player.stabAttack` on the mob at `index`: whether it was affected.
-    fn stab_mob(
+    pub(super) fn stab_mob(
         &mut self,
         index: usize,
         base_damage: f32,
         deals_damage: bool,
         deals_knockback: bool,
         dismounts: bool,
+        hand: Hand,
     ) -> bool {
         let kind = format!(
             "minecraft:{}",
@@ -323,9 +437,9 @@ impl Game<'_> {
         let attack = self.attack_of(p.entity_id);
         let from = [p.position.x, p.position.y, p.position.z];
         // The enchantments' share, scaled by the attack strength unless the
-        // weapon is in use.
+        // weapon is the item in use (`getUsedItemHand`'s slot is `hand`).
         let magic_boost = self.enchant_damage_bonus(&kind, Some(id));
-        let (base_damage, magic_boost) = if self.using.is_none() {
+        let (base_damage, magic_boost) = if self.stab_scales(hand) {
             let scale = self.attack_strength_scale();
             (
                 base_damage * (0.2 + scale * scale * 0.8),
@@ -344,18 +458,18 @@ impl Game<'_> {
         if hurt && old_health > 0.0 && !self.mobs[index].alive() {
             self.native_kill_event(index);
         }
-        // causeExtraKnockback: a push of 0.4, then the weapon's Knockback.
+        // causeExtraKnockback twice: a push of 0.4, then the weapon's
+        // Knockback, each followed by the attacker's own 0.6 horizontal
+        // slowdown and sprint stop.
         if deals_knockback {
             let (xd, zd) = self.extra_knockback_direction();
             let source = Damage::spear(from);
             let level = crate::game::entity::damage_level_of!(self, &attack);
             self.mobs[index].knockback_full(level, 0.4, xd, zd, &source, total, false);
+            self.special_attack_slowdown(0.4);
             let victim = self.mobs[index].position;
-            let (strength, _) = self.extra_knockback(
-                &kind,
-                Some([victim.x, victim.y, victim.z]),
-                0.0,
-            );
+            let (strength, _) =
+                self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), 0.0);
             if strength > 0.0 {
                 let level = crate::game::entity::damage_level_of!(self, &attack);
                 self.mobs[index].knockback_full(
@@ -367,9 +481,8 @@ impl Game<'_> {
                     total,
                     true,
                 );
+                self.special_attack_slowdown(strength);
             }
-            // ...and the attacker stops sprinting.
-            self.stop_sprint_after_extra_knockback();
         }
         // `Player.stabAttack`: `!target.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)`.
         let dismounted = dismounts
@@ -391,13 +504,13 @@ impl Game<'_> {
         if magic_boost > 0.0 {
             self.critical_hit(self.lan_acting, id as i32, feet, width, height, true);
         }
-        self.combat.last_hurt_mob = Some((id, self.world.game_time));
+        self.set_player_hurt_target(Some(id));
         // itemAttackInteraction: hurtEnemy (statistic, wear), and the
         // post-attack enchantments when the target was hurt.
         if let Some(stack) = self.held().cloned() {
             self.award_stat("used", &stack.item, 1);
             if hurt {
-                self.post_attack(index);
+                self.post_attack(index, Some(&stack), "minecraft:spear");
             }
             self.weapon_wear(&stack);
         }
@@ -459,7 +572,8 @@ impl Game<'_> {
     /// (Lunge), the hit sound and the swing. Gives the sound of the jab
     /// (`makeSound`), which everyone but the user hears from the server.
     pub(super) fn jab(&mut self) -> Option<&'static str> {
-        let kinetic = self.held().and_then(|s| Kinetic::of(&s.item))?;
+        let stack = self.held()?.clone();
+        let kinetic = Kinetic::of(&stack.item)?;
         let eye = self.eye_position()?;
         let eye = Vec3::new(eye[0], eye[1], eye[2]);
         let look = view_vector(self.yaw, self.pitch);
@@ -469,12 +583,21 @@ impl Game<'_> {
         let movement = self.known_player_movement();
         let mut hit = false;
         let mut on_players = Vec::new();
-        for target in self.stab_targets(eye, look, movement) {
+        for target in self.stab_targets(&stack, eye, look, movement) {
             match target {
-                Target::Mob(i) => hit |= self.stab_mob(i, damage, true, true, false),
-                Target::Player(k) => {
-                    on_players.extend(self.queue_player_stab(k, damage, true, true, false))
-                }
+                Target::Mob(i) => hit |= self.stab_mob(i, damage, true, true, false, Hand::Main),
+                Target::Player(k) => on_players.extend(self.queue_player_stab(
+                    k,
+                    damage,
+                    true,
+                    true,
+                    false,
+                    Hand::Main,
+                )),
+                // `PiercingWeapon.attack` stabs with `dealsKnockback` from the
+                // spear's piercing component (true for the vanilla spears), so
+                // a redirectable projectile turns instead of taking the blow.
+                Target::Projectile(i) => hit |= self.stab_projectile(i, true),
             }
         }
         // Player.onAttack, then postPiercingAttack.
@@ -585,7 +708,7 @@ mod tests {
             rider.extra.mount = Some(2);
             game.mobs = [vehicle, rider].into_iter().collect();
             let health = game.mobs[1].health;
-            let affected = game.stab_mob(1, 2.0, true, true, true);
+            let affected = game.stab_mob(1, 2.0, true, true, true, Hand::Main);
             assert!(affected, "immune={immune}");
             assert!(
                 game.mobs[1].health < health,

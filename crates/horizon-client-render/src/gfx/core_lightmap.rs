@@ -293,15 +293,7 @@ mod tests {
             &|name| name == "LightmapInfo",
         )
         .expect("the lightmap shaders translate");
-        let instance = crate::gfx::test_gpu::instance();
-        let Some((device, queue)) =
-            pollster::block_on(instance.request_adapter(&Default::default()))
-                .ok()
-                .and_then(|adapter| {
-                    pollster::block_on(adapter.request_device(&Default::default())).ok()
-                })
-        else {
-            eprintln!("no GPU: skipping");
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let lightmap = PackLightmap::new(&device, &program).expect("the lightmap pipeline");
@@ -318,6 +310,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // The readback rows sit 256 bytes apart: a copy's row stride must be
         // a multiple of 256.

@@ -45,6 +45,15 @@ impl Progress {
     pub(super) fn line(&self) -> &'static str {
         self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
     }
+    /// The checkpoint once: its stage, line and fraction all describe one value.
+    pub(super) fn checkpoint(&self) -> (u32, &'static str, f32) {
+        let value = self.value.load(Ordering::Relaxed);
+        (
+            value,
+            self.lines[(value as usize).min(self.lines.len() - 1)],
+            value as f32 / (self.lines.len() - 1) as f32,
+        )
+    }
 }
 
 /// Harness and dedicated runs keep the fully-synchronous startup so their
@@ -167,6 +176,26 @@ pub(super) struct GameplayTables {
     pub(super) motion: MotionResources,
 }
 
+/// `occlusion.nbt`, read once: the face visibility and the light tables both
+/// resolve it, and each used to decode it on its own thread.
+type SharedOcclusion = std::sync::OnceLock<
+    std::result::Result<horizon_world::collision::CachedCollisionRegistry<'static>, String>,
+>;
+
+fn shared_occlusion<'a>(
+    root: &std::path::Path,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    shared: &'a SharedOcclusion,
+) -> std::result::Result<&'a horizon_world::collision::CachedCollisionRegistry<'static>, String> {
+    shared
+        .get_or_init(|| {
+            startup::time("core.occlusion", || models::load_occlusion(root, registry))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
 /// the block models and sprites (then the item models, which share their
 /// parsed models), the face visibility, the collisions, the biomes and the
@@ -217,6 +246,8 @@ pub(super) fn load_core(
     let item_data =
         Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
     let registry = assets.registry;
+    let occlusion = SharedOcclusion::default();
+    let occlusion = &occlusion;
     let entity_models_for_render = entity_models.clone();
     let (render, gameplay, visibility, biomes, environment, collision) = std::thread::scope(
         |scope| {
@@ -265,8 +296,9 @@ pub(super) fn load_core(
                 if headless {
                     return Ok(horizon_world::block_render::FaceVisibility::empty());
                 }
+                let occlusion = shared_occlusion(root, registry, occlusion)?;
                 startup::time("core.visibility", || {
-                    models::load_visibility(root, registry)
+                    models::load_visibility_with_occlusion(root, occlusion)
                 })
                 .map_err(|e| e.to_string())
             });
@@ -305,7 +337,7 @@ pub(super) fn load_core(
                 startup::time("core.collision", || collisions::load(root, registry))
                     .map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, progress);
+            let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);
             (
                 render.join(),
                 gameplay,
@@ -344,6 +376,7 @@ pub(super) fn gameplay_tables(
     assets: &Assets,
     parallel: bool,
     progress: &Progress,
+    occlusion: &SharedOcclusion,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
     // The game folder's snapshot when it matches this build and these
@@ -375,8 +408,9 @@ pub(super) fn gameplay_tables(
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
         let light = Step::spawn(scope, parallel, "light", || {
+            let occlusion = shared_occlusion(root, assets.registry, occlusion)?;
             startup::time("core.light", || {
-                LightTables::load(root, assets.registry, &facts)
+                LightTables::load_with_occlusion(occlusion, &facts)
             })
             .map_err(|e| e.to_string())
         });
@@ -567,7 +601,7 @@ pub(super) fn take_modified_attribute_rows(
 /// the launch opens, whose data is preloaded meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_resources(
-    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
     launch_world: Option<&str>,
     vanilla_root: &std::path::Path,
@@ -577,6 +611,37 @@ pub(super) fn load_resources(
     role: impl Into<mods::LoadRole>,
     progress: &Progress,
     publish: &mut dyn FnMut(UiResources, &std::path::Path),
+) -> Result<Loaded> {
+    load_resources_with_source(
+        resolved,
+        additional_data,
+        launch_world,
+        vanilla_root,
+        settings,
+        started,
+        menu,
+        role,
+        progress,
+        &mut |ui, root, _| publish(ui, root),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_resources_with_source(
+    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
+    launch_world: Option<&str>,
+    vanilla_root: &std::path::Path,
+    settings: &Settings,
+    started: Instant,
+    menu: bool,
+    role: impl Into<mods::LoadRole>,
+    progress: &Progress,
+    publish: &mut dyn FnMut(
+        UiResources,
+        &std::path::Path,
+        &horizon_assets::resource_source::ResourceSource,
+    ),
 ) -> Result<Loaded> {
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
@@ -628,13 +693,15 @@ pub(super) fn load_resources(
     // in either starts both again with the game's own resources
     // (Minecraft.rollbackResourcePacks).
     let parallel = threads > 1;
-    let mut offer = |ui: UiResources, root: &std::path::Path| {
+    let mut offer = |ui: UiResources,
+                     root: &std::path::Path,
+                     source: &horizon_assets::resource_source::ResourceSource| {
         if menu {
             log::info!(
                 "Horizon: UI bundle ready after {} ms",
                 started.elapsed().as_millis()
             );
-            publish(ui, root);
+            publish(ui, root, source);
             None
         } else {
             Some(ui)
@@ -659,7 +726,7 @@ pub(super) fn load_resources(
                     )
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root));
+            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root, resolved.source()));
             (ui, core.join())
         });
         let failure = match (ui, core) {

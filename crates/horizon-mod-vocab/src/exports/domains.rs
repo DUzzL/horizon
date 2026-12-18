@@ -11,11 +11,11 @@ pub mod text;
 pub mod wire;
 pub mod world;
 pub use backend::{
-    ActionOutcome, ActionRefused, AttackRefused, BackendMutRef, BackendRef, ClientBackendMutRef,
-    NoBackend,
-    backend_mut_of, backend_of, client_backend_mut_of,
+    AccessRefusal, ActionOutcome, ActionRefused, AttackRefused, BackendMutRef, BackendRef,
+    ClientBackendMutRef, NoBackend, backend_mut_of, backend_of, client_backend_mut_of,
 };
 pub use block::types::*;
+pub use client::sound_effects::{SoundEffects, SoundPlay};
 pub use client::types::*;
 pub use command::types::*;
 pub use entity::armor_stand::{ArmorStandFlags, ArmorStandPose};

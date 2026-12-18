@@ -1,17 +1,23 @@
 //! Resumable borrowed mob-tick region; the caller owns final restoration.
 use super::*;
 /// Route each player event to the player selected when it was emitted.
-/// Untagged events retain the previous per-tick guest binding.
+/// Untagged events go to the tick's guest binding, or to the player a goal
+/// switched to (`MobEvent::SeePlayer`) from that marker on.
 fn route_player_events(
     events: &mut Vec<MobEvent>,
     from: usize,
-    seen_guest: Option<u32>,
+    mut seen_guest: Option<u32>,
     guest_ids: &[(u32, u32)],
     guest_events: &mut Vec<(u32, u32, MobEvent)>,
     mob: u32,
 ) {
     let mut k = from;
     while k < events.len() {
+        if let MobEvent::SeePlayer { conn } = events[k] {
+            seen_guest = conn;
+            events.remove(k);
+            continue;
+        }
         let (conn, tagged) = match &events[k] {
             MobEvent::ForPlayer { conn, .. } => (*conn, true),
             _ => (seen_guest, false),
@@ -26,6 +32,11 @@ fn route_player_events(
         // not the receiver's independently selected player, nor the source's
         // binding when the batch is delivered (an earlier alert may rebind it).
         if let MobEvent::HoglinAttackTarget {
+            target: Who::Player,
+            player,
+            ..
+        }
+        | MobEvent::PiglinAngerTarget {
             target: Who::Player,
             player,
             ..
@@ -180,7 +191,12 @@ impl Game<'_> {
                 villager_slots.push(i as u32);
             }
         }
+        enum TickPause {
+            Breathing(horizon_client::mobs::ai::BreathingPause, usize),
+            Consumption(horizon_client::mobs::fox::Consumption),
+        }
         let mut cursor = 0;
+        let mut retained_through = 0;
         let mut resuming = false;
         // An invalid removed vehicle is retried once at this rider's own
         // eligible entity tick, never from the later global positioning pass.
@@ -188,14 +204,22 @@ impl Game<'_> {
         let mut resume_from = 0;
         let mut resume_credit_expiring = false;
         let mut resume_was_on_fire = false;
+        let mut resume_breathing: Option<(
+            horizon_client::mobs::ai::BreathingPause,
+            Option<horizon_client::breathing::Breath>,
+        )> = None;
         let mut resume_sampled = None;
         let mut resume_guest = None;
+        // The paused mob's selection: whether its player was pinned, and the
+        // player a goal switched it to.
+        let mut resume_pinned = false;
+        let mut resume_selected = None;
         let mut pre_done_for: Option<u32> = None;
         // The template mobs that hear `general_entity_tick` (#20596): no part
         // subscribed resolves nothing, and a vanilla type never hears it.
         let mut template_ticks = super::template_tick::TemplateTicks::resolve();
         loop {
-            let mut pause = None;
+            let mut pause: Option<TickPause> = None;
             let mut retry_rider = None;
             let mut tick_pre_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
             let mut tick_post_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
@@ -213,11 +237,8 @@ impl Game<'_> {
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
                 self.leash_boats.clear();
-                self.leash_boats.extend(
-                    self.boats
-                        .iter()
-                        .map(super::super::boat_leads::boat_state),
-                );
+                self.leash_boats
+                    .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
                 self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
@@ -236,6 +257,54 @@ impl Game<'_> {
                 .with_epoch(self.native_lifecycle.epoch())
                 .with_entity_attachments(&self.entity_attachments);
                 let path_changes = horizon_client::mobs::collision_changes(&base, &path_writes);
+                // Vanilla's goals and sensors scan every player of the level
+                // (`mobs/level_players.rs`): with two players or more, each
+                // mob's tick sees all their views, built once for the pass. A
+                // target-change listener may redirect a mob to any real player
+                // in this level, so it gets them too. The views are immutable
+                // for the pass, so changing selection never invalidates a view
+                // a goal already borrowed.
+                let selection = {
+                    use horizon_client::mobs::player_selection::{PlayerSelection, TickPlayer};
+                    let listened =
+                        mod_api::__private::listened(mod_api::HookId::LivingChangeTarget);
+                    let mut players = Vec::new();
+                    if let (Some(view), Some((_, entity_id))) = (&base.player, base.player_identity)
+                    {
+                        players.push(TickPlayer {
+                            entity_id,
+                            connection: None,
+                            view: view.clone(),
+                        });
+                    }
+                    if listened || !guests.is_empty() {
+                        for (conn, view) in guests.iter() {
+                            if let Some((_, entity_id)) = self.guest_identity(*conn) {
+                                players.push(TickPlayer {
+                                    entity_id,
+                                    connection: Some(*conn),
+                                    view: view.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if players.len() >= 2 || listened && !players.is_empty() {
+                        // `lastHurtByPlayer` of the mobs, for the players here.
+                        let credits = player_credit
+                            .iter()
+                            .filter_map(|(&victim, credit)| {
+                                let uuid = horizon_client::lan::playerdata::uuid_ints(credit.0);
+                                players
+                                    .iter()
+                                    .find(|p| p.view.uuid == uuid)
+                                    .map(|p| (victim, p.entity_id))
+                            })
+                            .collect();
+                        PlayerSelection::new(players, None).map(|s| s.with_credits(credits))
+                    } else {
+                        None
+                    }
+                };
                 laps.lap("creature_prepare");
                 let mut cached_difficulty: Option<((i32, i32), spawning::LocalDifficulty)> = None;
                 // The moon brightness of each biome sampled this tick: the
@@ -258,6 +327,7 @@ impl Game<'_> {
                                 // tick view must answer a removed handle with nothing.
                                 snapshot[slot].removed = true;
                                 resuming = false;
+                                resume_breathing = None;
                                 resume_sampled = None;
                                 cursor += 1;
                                 continue;
@@ -296,6 +366,7 @@ impl Game<'_> {
                     if blocked.contains(&m.id) {
                         cursor += 1;
                         resuming = false;
+                        resume_breathing = None;
                         continue;
                     }
                     if m.removed && !resuming {
@@ -342,6 +413,7 @@ impl Game<'_> {
                                 [m.width().to_bits(), m.height().to_bits()],
                             ))
                         && !mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                        && !mod_api::__private::listened(mod_api::HookId::LivingBreathe)
                     {
                         if !base.world.loaded(bx, bz) || !ticking(bx, bz) {
                             keep[slot] = true;
@@ -398,13 +470,18 @@ impl Game<'_> {
                             }
                         }
                     }
+                    // A fresh mob takes its pin from `player_for` below (or
+                    // none, with no guests); only a resumed tick keeps the
+                    // paused one's.
+                    let mut pinned = resuming && resume_pinned;
                     let seen_guest = if resuming {
                         resume_guest
                     } else if guests.is_empty() {
                         None
                     } else {
                         let bound = bindings.get(&m.id).copied();
-                        let conn = super::super::lan_mobs::player_for(
+                        let conn;
+                        (conn, pinned) = super::super::lan_mobs::player_for(
                             m,
                             base.player.as_ref(),
                             &guests,
@@ -583,6 +660,30 @@ impl Game<'_> {
                     }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
                     horizon_client::mobs::blocks_changed(m, &path_changes);
+                    if !resuming
+                        && let Some((id, _)) = mobs[i].last_hurt_mob
+                    {
+                        // LivingEntity.baseTick: lastHurtMob is a live object,
+                        // not the selected opponent or the last damage source.
+                        // Check the live mob list rather than the tick-start
+                        // snapshot so a target killed earlier in this pass is
+                        // forgotten before this attacker's goal tick.
+                        let alive = if let Some(target_i) = match &positions {
+                            Some(pos) => pos.get(&id).copied(),
+                            None => index.get(&id).map(|&slot| slot as usize),
+                        } {
+                            let kept = index.get(&id).is_none_or(|&slot| keep[slot as usize]);
+                            kept && mobs[target_i].alive() && !mobs[target_i].removed
+                        } else if index.contains_key(&id) {
+                            false
+                        } else {
+                            self.hurt_target_alive(id)
+                        };
+                        if !alive {
+                            mobs[i].last_hurt_mob = None;
+                        }
+                    }
+                    let m = &mut mobs[i];
                     if !resuming {
                         // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
                         super::super::inventory_tick::equipment_inventory_tick(
@@ -610,75 +711,23 @@ impl Game<'_> {
                         None => base.player_identity,
                         Some(conn) => self.guest_identity(conn),
                     };
-                    // A listener can redirect to any real player in this level. Keep
-                    // immutable views for this tick so changing selection never
-                    // invalidates a view a goal already borrowed. No allocation is
-                    // made when nobody listens for target changes — except for a
-                    // tame pet in a level with several players: its owner-defence
-                    // goals resolve the owner and the hurt player by UUID among
-                    // every player (and switch the selection to the victim), which
-                    // the one lent view cannot answer when they are not the
-                    // selected player.
-                    let tame_pet = m.extra.tame
-                        && matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot);
-                    let several_players = || {
-                        let mut count = usize::from(active_identity.is_some());
-                        if seen_guest.is_some() && base.player_identity.is_some() {
-                            count += 1;
-                        }
-                        if count < 2 {
-                            count += guests
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, _)| Some(*index) != lent)
-                                .filter(|(_, (conn, _))| self.guest_identity(*conn).is_some())
-                                .count();
-                        }
-                        count > 1
-                    };
-                    let selection =
-                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
-                            || (tame_pet && several_players())
+                    // The pass's views of every player, starting with this mob's
+                    // own; a resumed tick keeps the player a goal switched it to.
+                    // The pass builds them whenever the level holds two players
+                    // or more, which also carries a mob leashed to a mob holder:
+                    // its holder's known movement is the holder's rider's, who
+                    // need not be the player this tick lent.
+                    let tick_selection = match (&selection, active_identity) {
+                        (Some(selection), Some((_, entity_id)))
+                            if selection.reset(entity_id, pinned) =>
                         {
-                            use horizon_client::mobs::player_selection::{
-                                PlayerSelection, TickPlayer,
-                            };
-                            let mut players = Vec::new();
-                            if let (Some(view), Some((_, entity_id))) =
-                                (&active_player, active_identity)
-                            {
-                                players.push(TickPlayer {
-                                    entity_id,
-                                    connection: seen_guest,
-                                    view: view.clone(),
-                                });
+                            if resuming && let Some(id) = resume_selected.take() {
+                                selection.select(id);
                             }
-                            if seen_guest.is_some()
-                                && let (Some(view), Some((_, entity_id))) =
-                                    (&base.player, base.player_identity)
-                            {
-                                players.push(TickPlayer {
-                                    entity_id,
-                                    connection: None,
-                                    view: view.clone(),
-                                });
-                            }
-                            for (index, (conn, view)) in guests.iter().enumerate() {
-                                if Some(index) == lent {
-                                    continue;
-                                }
-                                if let Some((_, entity_id)) = self.guest_identity(*conn) {
-                                    players.push(TickPlayer {
-                                        entity_id,
-                                        connection: Some(*conn),
-                                        view: view.clone(),
-                                    });
-                                }
-                            }
-                            PlayerSelection::new(players, active_identity.map(|(_, id)| id))
-                        } else {
-                            None
-                        };
+                            Some(selection)
+                        }
+                        _ => None,
+                    };
 
                     let mut w = MobWorld {
                         others: &snapshot,
@@ -692,7 +741,7 @@ impl Game<'_> {
                         nearest_player,
                         player: active_player,
                         player_identity: active_identity,
-                        player_selection: selection.as_ref(),
+                        player_selection: tick_selection,
                         teams: std::sync::Arc::clone(&base.teams),
                         section_writer: None,
                         ..base
@@ -706,27 +755,44 @@ impl Game<'_> {
                     };
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
+                    let pos = mobs[i].position;
                     let sampled = if resuming {
+                        horizon_threads::work::set_chunk(
+                            horizon_core::jmath::floor_i32(pos.x) >> 4,
+                            horizon_core::jmath::floor_i32(pos.z) >> 4,
+                        );
                         horizon_threads::work::set_entity(horizon_threads::work::entity_id(
                             &mobs[i].kind.id,
                         ));
                         resume_sampled.take()
                     } else {
-                        super::super::tick_profile::start_mob(&mobs[i].kind)
+                        super::super::tick_profile::start_mob(&mobs[i].kind, pos)
                     };
                     let run_tick = || {
                         if resuming {
                             resuming = false;
-                            horizon_client::mobs::ai::TickProgress::Complete(
-                                horizon_client::mobs::riders::resume_after_consumption(
+                            if let Some((breathing, answer)) = resume_breathing.take() {
+                                horizon_client::mobs::riders::resume_after_breathing(
                                     &mut mobs,
                                     i,
                                     &w,
                                     &mut level,
-                                    resume_was_on_fire,
+                                    breathing,
+                                    answer,
                                     &mut events,
-                                ),
-                            )
+                                )
+                            } else {
+                                horizon_client::mobs::ai::TickProgress::Complete(
+                                    horizon_client::mobs::riders::resume_after_consumption(
+                                        &mut mobs,
+                                        i,
+                                        &w,
+                                        &mut level,
+                                        resume_was_on_fire,
+                                        &mut events,
+                                    ),
+                                )
+                            }
                         } else {
                             horizon_client::mobs::riders::tick_until_consumption(
                                 &mut mobs,
@@ -762,11 +828,34 @@ impl Game<'_> {
                                     mobs[i].id,
                                 );
                                 dispatch_panic = Some(payload);
+                                horizon_threads::work::clear_work();
                                 break;
                             }
                         };
                     let kept = match progress {
                         horizon_client::mobs::ai::TickProgress::Complete(kept) => kept,
+                        horizon_client::mobs::ai::TickProgress::Breathing(breathing) => {
+                            // Return every player loan before ending the world borrow.
+                            if seen_guest.is_none() {
+                                base.player = w.player;
+                            } else if let Some(k) = lent
+                                && let Some(player) = w.player
+                            {
+                                guests[k].1 = player;
+                            }
+                            resume_from = from;
+                            resume_credit_expiring = credit_expiring;
+                            resume_sampled = sampled;
+                            resume_guest = seen_guest;
+                            resume_pinned = pinned;
+                            resume_selected = tick_selection
+                                .filter(|s| s.has_switched())
+                                .and_then(|s| s.selected())
+                                .map(|p| p.entity_id);
+                            pause = Some(TickPause::Breathing(breathing, i));
+                            horizon_threads::work::clear_work();
+                            break;
+                        }
                         horizon_client::mobs::ai::TickProgress::Consumption {
                             decision,
                             was_on_fire,
@@ -784,7 +873,12 @@ impl Game<'_> {
                             resume_was_on_fire = was_on_fire;
                             resume_sampled = sampled;
                             resume_guest = seen_guest;
-                            pause = Some(decision);
+                            resume_pinned = pinned;
+                            resume_selected = tick_selection
+                                .filter(|s| s.has_switched())
+                                .and_then(|s| s.selected())
+                                .map(|p| p.entity_id);
+                            pause = Some(TickPause::Consumption(decision));
                             horizon_threads::work::clear_work();
                             break;
                         }
@@ -820,7 +914,7 @@ impl Game<'_> {
                             }
                         }
                     }
-                    if let Some(selection) = &selection
+                    if let Some(selection) = tick_selection
                         && selection.has_switched()
                         && let Some(player) = selection.selected()
                     {
@@ -840,8 +934,17 @@ impl Game<'_> {
                         spare = w.player.map(|v| std::mem::replace(&mut guests[k].1, v));
                     }
                     // A killed mob's body is removed: its effects that act on
-                    // death run (`LivingEntity.remove` with KILLED).
-                    if !kept && !m.alive() && !m.removed && !m.extra.effects.is_empty() {
+                    // death run (`LivingEntity.remove` with KILLED). A sulfur
+                    // cube whose fuse ran out is discarded the same tick
+                    // (`removed`), which vanilla still runs through
+                    // `triggerOnDeathMobEffects(KILLED)` and `dropLeash`
+                    // before the discard, so it joins the corpses with its
+                    // effects or its lead.
+                    if !kept
+                        && ((!m.alive() && !m.removed && !m.extra.effects.is_empty())
+                            || (m.extra.fuse_discarded
+                                && (!m.extra.effects.is_empty() || m.extra.leash.is_some())))
+                    {
                         corpses.push(m.clone());
                     }
                     horizon_client::mobs::take_mob_pushes(&mut events, from, &mut pushes);
@@ -937,20 +1040,32 @@ impl Game<'_> {
             // Earlier mobs' pushes become visible before a real pause callback
             // can read or replace another actor's velocity. A section-only
             // yield must not change the normal end-of-pass push ordering.
-            if pause.is_some() || retry_rider.is_some() {
-                for m in &mut mobs {
-                    horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
-                }
+            if (pause.is_some() || retry_rider.is_some()) && !pushes.is_empty() {
+                pushes.apply_indexed(
+                    &mut mobs,
+                    |id| match &positions {
+                        Some(current) => current.get(&id).copied(),
+                        None => index.get(&id).map(|&slot| slot as usize),
+                    },
+                    |m| snapshot[index[&m.id] as usize].velocity = m.velocity,
+                );
             }
-            mobs.retain(|m| {
-                index
-                    .get(&m.id)
-                    .and_then(|&slot| keep.get(slot as usize))
-                    .copied()
-                    .unwrap_or(true)
-            });
+            // Only completed slots can have left since the previous yield.
+            let compact = keep[retained_through..cursor].contains(&false);
+            retained_through = cursor;
+            if compact {
+                mobs.retain(|m| {
+                    index
+                        .get(&m.id)
+                        .and_then(|&slot| keep.get(slot as usize))
+                        .copied()
+                        .unwrap_or(true)
+                });
+            }
+            let stable_slots = !compact && self.mobs.is_empty();
             self.mobs
                 .restore(mobs, horizon_client::join_seq::RestoreOrder::SpawnsFirst);
+            let before_callback = self.mobs.stamp();
             std::mem::swap(&mut self.last_hurt_by_player, &mut player_credit);
             std::mem::swap(&mut self.died, &mut died);
             std::mem::swap(&mut self.creatures.ticked, &mut ticked);
@@ -968,8 +1083,23 @@ impl Game<'_> {
                 }
                 if let Some(id) = retry_rider {
                     self.dismount_mob(id);
-                } else if let Some(decision) = pause.as_ref() {
-                    self.apply_fox_consumption(decision);
+                } else if let Some(tick_pause) = pause.as_ref() {
+                    match tick_pause {
+                        TickPause::Breathing(breathing, i) => {
+                            let actor = if stable_slots {
+                                Some(*i)
+                            } else {
+                                self.mobs.iter().position(|m| m.id == breathing.mob)
+                            };
+                            let answer = actor.and_then(|i| {
+                                self.fire_mob_breathing(i, breathing.mob, breathing.decision.step)
+                            });
+                            resume_breathing = Some((*breathing, answer));
+                        }
+                        TickPause::Consumption(decision) => {
+                            self.apply_fox_consumption(decision);
+                        }
+                    }
                 } else if let Some((id, kind)) = tick_pre_each.take() {
                     let mut canceled = false;
                     self.native_entity_tick_pre(self.dim.id(), id, &kind.id, &mut canceled);
@@ -996,6 +1126,7 @@ impl Game<'_> {
             if retry_rider.is_some() {
                 blocked = std::borrow::Cow::Owned(self.mobs_below_off_level());
             }
+            let unchanged = stable_slots && self.mobs.stamp() == before_callback;
             mobs = self.mobs.lift();
             std::mem::swap(&mut self.last_hurt_by_player, &mut player_credit);
             std::mem::swap(&mut self.died, &mut died);
@@ -1021,6 +1152,22 @@ impl Game<'_> {
                 })
                 .unwrap_or_default();
             spare = guests.first().map(|g| g.1.clone());
+            if let Some(writes) = self.world.path_writes.as_mut() {
+                path_writes.append(writes);
+            }
+            lent = horizon_client::health::LentLevel::take(&mut self.world);
+            resuming = pause.is_some() && retry_rider.is_none() && !section_yield;
+            retried_rider = retry_rider;
+            // A passive breathing listener changes no rows. The paused mob
+            // itself has advanced through the first half of baseTick; refresh
+            // just its view. Any untracked mutable loan invalidates the stamp.
+            if unchanged && let Some(TickPause::Breathing(_, i)) = pause {
+                let fresh = seen(&mobs[i], uuid, world_items!(self));
+                village.mark(cursor, &snapshot[cursor], &fresh);
+                grid.update(cursor, fresh.bounds);
+                snapshot[cursor] = fresh;
+                continue;
+            }
             let current: horizon_client::fast_hash::FxHashMap<u32, usize> =
                 mobs.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
             for (slot, s) in snapshot.iter_mut().enumerate() {
@@ -1054,14 +1201,6 @@ impl Game<'_> {
             }
             grid.rebuild(snapshot.iter().map(|s| s.bounds));
             positions = Some(current);
-            if let Some(writes) = self.world.path_writes.as_mut() {
-                path_writes.append(writes);
-            }
-            lent = horizon_client::health::LentLevel::take(&mut self.world);
-            // Only a consumption pause stopped a mob mid-tick: a per-entity Pre yields
-            // before the mob's tick starts and a Post after it ends, so neither resumes.
-            resuming = pause.is_some() && retry_rider.is_none() && !section_yield;
-            retried_rider = retry_rider;
         }
         laps.lap("creature_loop");
         if dispatch_panic.is_none() {
@@ -1283,6 +1422,33 @@ mod hoglin_routing_tests {
             }];
             route_player_events(&mut events, 0, seen_guest, &[], &mut Vec::new(), 9000);
             assert!(matches!(events[0], MobEvent::HoglinAttackTarget {
+                player, ..
+            } if player == expected));
+        }
+    }
+
+    #[test]
+    fn piglin_anger_broadcast_keeps_source_player_connection() {
+        for (seen_guest, tag, expected) in [
+            (Some(12), None, Some(12)),
+            (None, None, None),
+            (Some(12), Some(Some(13)), Some(13)),
+            (Some(12), Some(None), None),
+        ] {
+            let event = MobEvent::PiglinAngerTarget {
+                mob: 9001,
+                target: Who::Player,
+                player: None,
+            };
+            let mut events = vec![match tag {
+                Some(conn) => MobEvent::ForPlayer {
+                    conn,
+                    event: Box::new(event),
+                },
+                None => event,
+            }];
+            route_player_events(&mut events, 0, seen_guest, &[], &mut Vec::new(), 9000);
+            assert!(matches!(events[0], MobEvent::PiglinAngerTarget {
                 player, ..
             } if player == expected));
         }

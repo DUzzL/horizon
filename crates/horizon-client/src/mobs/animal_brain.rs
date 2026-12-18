@@ -11,7 +11,7 @@
 //! built.
 use super::{
     Mob, MobEvent, MobWorld, Species, Who, allay,
-    brain::{Timed, living_near},
+    brain::Timed,
     path::{Path, PathNode},
     sniffer,
 };
@@ -65,6 +65,12 @@ impl<T> Slot<T> {
     pub fn clear(&mut self) {
         self.v = None;
         self.ttl = NEVER;
+    }
+    /// Takes the value out (the slot reads absent until it is set again):
+    /// lets a sensor refill the same allocation instead of cloning it.
+    fn take(&mut self) -> Option<T> {
+        self.ttl = NEVER;
+        self.v.take()
     }
     pub fn get(&self) -> Option<&T> {
         self.v.as_ref()
@@ -543,7 +549,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w);
+    tick_sensors(m, w, events);
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
@@ -639,7 +645,7 @@ const EXPLORED_MAX: usize = 20;
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let n = brain_mut(m).sensors.len();
     for i in 0..n {
         let (sensor, fire) = {
@@ -668,8 +674,8 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
                 mem(m).nearest_visible_adult.set_opt(found);
             }
             Sensor::HurtBy => sense_hurt(m, w),
-            Sensor::Players => sense_players(m, w),
-            Sensor::Tempting => sense_tempting(m, w),
+            Sensor::Players => sense_players(m, w, events),
+            Sensor::Tempting => sense_tempting(m, w, events),
             Sensor::AdultAnyType => sense_adult(m, w),
         }
     }
@@ -677,13 +683,27 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
 /// `NearestLivingEntitySensor`: everything alive within the follow range,
 /// nearest first.
 fn sense_living(m: &mut Mob, w: &MobWorld) {
-    let list = living_near(m, w);
+    // Refill the two memories' own lists (the visible cache starts empty):
+    // same contents and order as building both from the scan, without
+    // allocating or cloning.
+    let (mut mobs_buf, mut visible) = {
+        let mm = mem(m);
+        (
+            mm.mobs.take().unwrap_or_default(),
+            mm.visible_mobs.take().unwrap_or_default(),
+        )
+    };
+    visible.cache.clear();
+    super::brain::living_near_into(m, w, &mut visible.list);
+    mobs_buf.clear();
+    mobs_buf.extend_from_slice(&visible.list);
     let mm = mem(m);
-    mm.mobs.set_list(list.clone());
-    mm.visible_mobs.set(Visible {
-        list,
-        cache: Vec::new(),
-    });
+    if mobs_buf.is_empty() {
+        mm.mobs.clear();
+    } else {
+        mm.mobs.set(mobs_buf);
+    }
+    mm.visible_mobs.set(visible);
 }
 /// `Sensor.isEntityTargetable`: `TargetingConditions.forNonCombat()` within
 /// the follow range, in sight. The range is scaled by the target's
@@ -739,9 +759,16 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m)?.visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    // By index, copying each `Who` out, instead of cloning the list (the
+    // visibility cache is filled as it goes); same order, same first match.
+    let n = mem_ref(m)?.visible_mobs.get()?.list.len();
+    for i in 0..n {
+        let who = mem_ref(m)?.visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -750,30 +777,26 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         .is_some_and(|v| v.list.contains(&who));
     listed && visible_test(m, w, who)
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, range, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        false,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, range, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
 fn sense_hurt(m: &mut Mob, w: &MobWorld) {
@@ -798,9 +821,20 @@ fn sense_hurt(m: &mut Mob, w: &MobWorld) {
         mm.hurt_by_entity.clear();
     }
 }
-/// `TemptingSensor.forAnimal`: the nearest player within the tempt range
-/// holding the animal's food (and not riding it).
-fn sense_tempting(m: &mut Mob, w: &MobWorld) {
+/// `TemptingSensor.forAnimal`: of every player of the level (`level.players()`),
+/// the nearest within the tempt range holding the animal's food and not
+/// riding it; the tick's player becomes that one.
+fn sense_tempting(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    let at = m.position;
+    let found = w.nearest_player_to_select(m, at, |m, w| tempts(m, w));
+    if let Some(key) = found {
+        w.see_player(m, key, super::level_players::SENSOR_HOLD, events);
+    }
+    mem(m).tempting_player.set_opt(found.map(|_| Who::Player));
+}
+/// `TemptingSensor.doTick`'s filters for the tick's player: not spectating,
+/// within the tempt range, holding the food, not riding the animal.
+pub(super) fn tempts(m: &Mob, w: &MobWorld) -> bool {
     // Attributes.TEMPT_RANGE: 10 for animals, 16 for the happy ghast.
     let range = if m.species() == Species::HappyGhast {
         16.0
@@ -812,16 +846,15 @@ fn sense_tempting(m: &mut Mob, w: &MobWorld) {
         item.as_deref()
             .is_some_and(|i| food.iter().any(|f| f.as_str() == i))
     };
-    let tempting = w.selected_player().is_some_and(|p| {
+    w.selected_player().is_some_and(|p| {
         p.alive
             && !p.spectator
             && m.distance_sqr(p.position) <= range * range
             && (holds(&p.main_hand) || holds(&p.off_hand))
-            && m.rider.is_none()
-    });
-    mem(m)
-        .tempting_player
-        .set_opt(tempting.then_some(Who::Player));
+            // `!body.hasPassenger(player)`: this player, not any rider.
+            && p.riding_vehicle != Some(m.id)
+            && m.extra.rider.is_none_or(|rider| w.selected_key().and_then(|k| k.0) != Some(rider))
+    })
 }
 /// `AdultSensorAnyType`: the nearest visible adult of a followable friendly
 /// type.
@@ -2142,17 +2175,26 @@ fn can_dig(m: &mut Mob, w: &MobWorld) -> bool {
     can_dig_at(m, w, [head[0], head[1] - 1, head[2]])
 }
 /// `Sniffer.calculateDigPosition`: the first of five ever wider land
-/// positions whose block below can be dug.
+/// positions inside the world border whose block below can be dug.
 fn dig_position(m: &mut Mob, w: &MobWorld) -> Option<[i32; 3]> {
     for idx in 0..5 {
         let Some(p) = m.land_random_pos(w, 10 + 2 * idx, 3) else {
             continue;
         };
-        let below = [
+        let at = [
             p[0].floor() as i32,
-            p[1].floor() as i32 - 1,
+            p[1].floor() as i32,
             p[2].floor() as i32,
         ];
+        // The stream's border filter runs on the candidate itself, before
+        // the block below it is dug: `WorldBorder.isWithinBounds(BlockPos)`
+        // reads the block's corner, no margin.
+        if w.border
+            .is_some_and(|b| !b.is_within_bounds(f64::from(at[0]), f64::from(at[2]), 0.0))
+        {
+            continue;
+        }
+        let below = [at[0], at[1] - 1, at[2]];
         if can_dig_at(m, w, below) {
             return Some(below);
         }
@@ -2501,7 +2543,7 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
             if !cx
                 .w
                 .target_info(target)
-                .is_some_and(|t| t.alive && !t.creative)
+                .is_some_and(|t| t.alive && !t.creative && t.can_be_seen_as_enemy)
             {
                 return false;
             }
@@ -2524,7 +2566,7 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
                 .is_some_and(|t| cx.now - t > 200);
             let valid =
                 cx.w.target_info(target)
-                    .is_some_and(|t| t.alive && !t.creative)
+                    .is_some_and(|t| t.alive && !t.creative && t.can_be_seen_as_enemy)
                     && match target {
                         Who::Mob(id) => cx.w.seen(id).is_some_and(|s| !s.playing_dead),
                         Who::Player => true,
@@ -3353,4 +3395,62 @@ fn close_doors(m: &mut Mob, cx: &mut Bx, from: [i32; 3], to: [i32; 3]) {
         });
     }
     mem(m).doors_to_close.set(kept);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Sniffer.calculateDigPosition` filters its candidates by
+    /// `getWorldBorder().isWithinBounds` before the block below is dug: a
+    /// sniffer standing well outside a small border finds no dig spot,
+    /// however diggable and reachable the ground is, while the same
+    /// sniffer and seed without the border finds one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sniffer_dig_spot_stays_inside_the_world_border() {
+        let border =
+            horizon_core::geometry::border::BorderGeometry::new([0.0, 0.0], 10.0, 29_999_984)
+                .unwrap();
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            for cx in -2..=3 {
+                for cz in -2..=1 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                    );
+                }
+            }
+            let dirt = registry.default_state("minecraft:dirt").unwrap();
+            for x in -20..=54 {
+                for z in -20..=21 {
+                    world.set(x, 63, z, dirt).unwrap();
+                }
+            }
+        };
+        crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let kind = std::sync::Arc::new(types.types["minecraft:sniffer"].clone());
+            // East of the border (its in-bounds blocks are -5..5 on both
+            // axes): every candidate within 18 blocks is outside it.
+            let at = Vec3::new(34.5, 64.0, 0.5);
+            let mut bordered = Mob::new(1, kind.clone(), at, 0.0);
+            bordered.on_ground = true;
+            let walled = MobWorld {
+                border: Some(&border),
+                ..w.clone()
+            };
+            assert_eq!(
+                dig_position(&mut bordered, &walled),
+                None,
+                "no dig spot outside the world border"
+            );
+            let mut free = Mob::new(1, kind, at, 0.0);
+            free.on_ground = true;
+            assert!(
+                dig_position(&mut free, w).is_some(),
+                "without the border the same ground gives a dig spot"
+            );
+        });
+    }
 }

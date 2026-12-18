@@ -573,9 +573,17 @@ impl Game<'_> {
             .get(&stack.item)
             .is_some_and(|i| i.is("minecraft:fishing_rod"))
     }
+    /// Whether `stack` acts as a cast fishing rod (`fishing_rod_cast`).
+    pub(super) fn can_cast_rod(&self, stack: &ItemStack) -> bool {
+        self.stack_can_perform(
+            stack,
+            super::item_abilities::ability::FISHING_ROD_CAST,
+            self.is_rod(stack),
+        )
+    }
     fn holds_rod(&self) -> bool {
-        self.held().is_some_and(|s| self.is_rod(s))
-            || self.offhand.as_ref().is_some_and(|s| self.is_rod(s))
+        self.held().is_some_and(|s| self.can_cast_rod(s))
+            || self.offhand.as_ref().is_some_and(|s| self.can_cast_rod(s))
     }
     /// `FishingRodItem.use`.
     pub(super) fn use_fishing_rod(&mut self, stack: &ItemStack) -> bool {
@@ -1229,6 +1237,7 @@ impl Game<'_> {
                     }
                 } else if let Some(hit) = block_hit.filter(|_| !canceled && hit.is_none()) {
                     let projectile = ProjectileHitter {
+                        id: h.id,
                         owner: Some(horizon_client::mobs::Who::Player),
                         guest: self.lan_acting,
                         arrow: false,
@@ -1242,7 +1251,7 @@ impl Game<'_> {
                     {
                         log::error!("fishing block impact: {error}");
                     }
-                    self.target_block_hit(&projectile, pos, hit.location, face);
+                    self.target_block_hit(&projectile, None, pos, hit.location, face);
                     // Projectile.onHit on a block: PROJECTILE_LAND.
                     self.projectile_landed_event(
                         h.id,
@@ -1466,7 +1475,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn main_hand_rod(&self) -> bool {
-        self.held().is_some_and(|s| self.is_rod(s))
+        self.held().is_some_and(|s| self.can_cast_rod(s))
     }
     /// The hook's position this frame.
     fn hook_position(&self, alpha: f64) -> Option<glam::DVec3> {
@@ -1480,30 +1489,36 @@ impl Game<'_> {
     }
     /// FishingHookRenderer: the bobbers (this player's and the others' a
     /// server tracks), camera-facing half-block quads centred on the hooks.
-    pub(super) fn fishing_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
-        let hooks: Vec<glam::DVec3> = self
-            .hook_position(alpha)
-            .into_iter()
-            .chain(self.remote_hook_ends(alpha).into_iter().map(|(h, _)| h))
-            .collect();
-        if hooks.is_empty() {
-            return;
-        }
-        let Some(r) = self
+    pub(super) fn fishing_geometry(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+    ) -> impl Fn(Option<&RemoteHook>, &mut Vec<Vertex>) + '_ {
+        let sprite = self
             .gui
             .atlas
             .sprites
             .get("entity/fishing/fishing_hook")
-            .copied()
-        else {
-            return;
-        };
+            .copied();
         let forward = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         let s = 0.25;
-        let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
-        for p in hooks {
+        move |hook, out| {
+            let Some(r) = sprite else { return };
+            let p = if let Some(h) = hook {
+                if !self.mobs.iter().any(|m| m.id == h.owner) {
+                    return;
+                }
+                let p = h.previous.lerp(h.position, alpha);
+                glam::DVec3::new(p.x, p.y, p.z)
+            } else {
+                let Some(p) = self.hook_position(alpha) else {
+                    return;
+                };
+                p
+            };
+            let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
             let light =
                 self.world
                     .light(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
@@ -1618,7 +1633,13 @@ fn rod_hand_offset(invert: f32, body_yaw: f32, crouching: bool, scale: f32) -> g
     let angle = f64::from(body_yaw * (std::f64::consts::PI / 180.0) as f32);
     let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
     let right = f64::from(invert) * 0.35 * scale;
-    let crouch = if crouching { -0.1875 } else { 0.0 };
+    // The dip approximates vanilla's arms sinking 3.2 model pixels; 1.8.9's crouch
+    // pose leaves them where they are, so no dip applies.
+    let crouch = if crouching && !horizon_client::mobs::anim::legacy_crouch_pose() {
+        -0.1875
+    } else {
+        0.0
+    };
     glam::DVec3::new(
         -cos * right - sin * (0.8 * scale),
         crouch - 0.45 * scale,
@@ -1645,12 +1666,24 @@ impl Game<'_> {
             })
             .collect()
     }
-    /// The local player's fishing hook: its position and whether a fish is biting
+    /// The local player's fishing hook: its position, whether a fish is biting
     /// (`nibble > 0` -- the server's DATA_BITING on a server, the local bite timer in a
-    /// single-player world). None when no hook is out.
-    pub(in crate::game) fn local_fishing_hook(&self) -> Option<(Vec3, bool)> {
+    /// single-player world), and whether its block is in open water right now
+    /// (`FishingHook.calculateOpenWater`, live at read time, not the loot-time tracked
+    /// flag the bobbing tick forces back to true during the lure wait). None when no
+    /// hook is out.
+    pub(in crate::game) fn local_fishing_hook(&self) -> Option<(Vec3, bool, bool)> {
         let hook = self.hook.as_ref()?;
-        Some((hook.position, hook.nibble > 0))
+        let block = [
+            hook.position.x.floor() as i32,
+            hook.position.y.floor() as i32,
+            hook.position.z.floor() as i32,
+        ];
+        Some((
+            hook.position,
+            hook.nibble > 0,
+            self.calculate_open_water(block),
+        ))
     }
     /// The cast hooks of the level in place and who cast each: the player in
     /// place, then the guests here. A guest displaced by a nested swap holds
@@ -1853,6 +1886,7 @@ impl Game<'_> {
 /// that another player cast: drawn where the server puts it, its line
 /// running to that player's hand.
 pub(super) struct RemoteHook {
+    join: horizon_client::join_seq::JoinSeq,
     pub(super) id: u32,
     uuid: [i32; 4],
     pub(super) owner: u32,
@@ -1866,6 +1900,8 @@ pub(super) struct RemoteHook {
     pub(super) random: EntityRandom,
 }
 
+horizon_client::impl_joined!(RemoteHook);
+
 fn push_remote_hook(
     hooks: &mut Vec<RemoteHook>,
     id: u32,
@@ -1878,6 +1914,7 @@ fn push_remote_hook(
         h.owner_fishing = false;
     }
     hooks.push(RemoteHook {
+        join: horizon_client::join_seq::JoinSeq::next(),
         id,
         uuid,
         owner,
@@ -2438,38 +2475,38 @@ impl Game<'_> {
     /// Other players' hooks: the bobber and its line to the owner's hand
     /// (`FishingHookRenderer.getPlayerHandPos` in third person), as
     /// (hook, hand) this frame.
-    fn remote_hook_ends(&self, alpha: f64) -> Vec<(glam::DVec3, glam::DVec3)> {
-        let lerp = |a: Vec3, b: Vec3| {
+    fn remote_hook_ends(
+        &self,
+        alpha: f64,
+    ) -> impl Iterator<Item = (glam::DVec3, glam::DVec3)> + '_ {
+        let lerp = move |a: Vec3, b: Vec3| {
             glam::DVec3::new(
                 a.x + (b.x - a.x) * alpha,
                 a.y + (b.y - a.y) * alpha,
                 a.z + (b.z - a.z) * alpha,
             )
         };
-        self.remote_hooks
-            .iter()
-            .filter_map(|h| {
-                let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
-                let feet = lerp(owner.previous, owner.position);
-                let body = mod_api::client::camera::lerp(
-                    alpha as f32,
-                    owner.previous_body_yaw,
-                    owner.body_yaw,
-                );
-                // `getPlayerHandPos` for any owner: the right arm, scaled
-                // by the owner's `minecraft:scale`, from its eye height
-                // (lower crouching, as `eye_y` already is).
-                let offset = rod_hand_offset(
-                    1.0,
-                    body,
-                    owner.pose() == mod_api::Pose::Crouching,
-                    owner.model_scale(),
-                );
-                let eye = owner.eye_y() - owner.position.y;
-                let hand = feet + glam::DVec3::new(offset.x, eye + offset.y, offset.z);
-                Some((lerp(h.previous, h.position), hand))
-            })
-            .collect()
+        self.remote_hooks.iter().filter_map(move |h| {
+            let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
+            let feet = lerp(owner.previous, owner.position);
+            let body = mod_api::client::camera::lerp(
+                alpha as f32,
+                owner.previous_body_yaw,
+                owner.body_yaw,
+            );
+            // `getPlayerHandPos` for any owner: the right arm, scaled
+            // by the owner's `minecraft:scale`, from its eye height
+            // (lower crouching, as `eye_y` already is).
+            let offset = rod_hand_offset(
+                1.0,
+                body,
+                owner.pose() == mod_api::Pose::Crouching,
+                owner.model_scale(),
+            );
+            let eye = owner.eye_y() - owner.position.y;
+            let hand = feet + glam::DVec3::new(offset.x, eye + offset.y, offset.z);
+            Some((lerp(h.previous, h.position), hand))
+        })
     }
 }
 
@@ -2773,6 +2810,7 @@ mod tests {
             previous: Vec3::ZERO,
             velocity: Vec3::new(0.2, 0.0, -0.1),
             on_ground: true,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -2782,6 +2820,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
 
         pull_item(&mut item, Vec3::new(0.5, 0.1, -0.2));

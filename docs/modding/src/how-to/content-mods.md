@@ -478,6 +478,25 @@ The flagged states are also climbable, like scaffolding, without adding the bloc
 `#minecraft:climbable`. For movement, the flag takes the place of `collision_shapes`; the outline,
 rendering and lighting are unchanged.
 
+`"suspicious_stew_effects"` (native: `suspicious_stew_effects: Vec<SuspiciousStewEffect>` on
+`mod_api::Block`) declares the suspicious stew effects supplied by the block (`SuspiciousEffectHolder`):
+
+```json
+{
+  "template": "minecraft:poppy",
+  "suspicious_stew_effects": [
+    { "id": "minecraft:night_vision", "duration": 100 },
+    { "id": "minecraft:glowing" }
+  ]
+}
+```
+
+Each entry names a vanilla or mod mob effect `id` and an optional positive `duration` in ticks
+(default `160`). Unknown effect IDs and nonpositive durations are rejected at load. Declared effects feed brown
+mooshroom feeding, client interaction prediction, and creative inventory suspicious stew variants
+(one stack per distinct ordered effect list in item registration order, for blocks that have an item).
+Suspicious stew crafting uses ordinary shapeless recipes in `data/<namespace>/recipe/`.
+
 ### Entity-context shape declarations
 
 Native declarations use the same fields on `mod_api::Block`, with API-owned
@@ -569,6 +588,12 @@ gets its own damage and durability, or a tool its mining speed:
       "operation": "add_value", "slot": "mainhand" }],
     "!minecraft:repairable": {} } }
 ```
+
+A spawn egg copied from a vanilla spawn-egg template inherits that template's
+`minecraft:entity_data`, so it spawns the template's type unless `components`
+sets its own: `{ "template": "minecraft:pig_spawn_egg", "components":
+{ "minecraft:entity_data": { "id": "mymod:vulture" } } }` spawns
+`mymod:vulture`, not a pig.
 
 A held item's third-person arm pose follows its use animation, as vanilla's `AvatarRenderer.getArmPose` reads it: the
 `minecraft:consumable` component's `animation` (`eat`, `drink`, `block`, `bow`, `trident`, `crossbow`, `spyglass`,
@@ -672,27 +697,82 @@ chorus plant's (10 pixels across) unless it sets `"thickness"`, 2 to 14
 pixels: its outline and collision are then built as `PipeBlock` builds its
 own, a core and an arm to each joined side.
 
-A mod's creative inventory tabs are `data/<id>/horizon/creative_tab/*.json`:
-a title, the item on the tab's button, and its items in order (items the game
-doesn't have are left out):
+Content-only, native, and Wasm mods all declare new creative inventory tabs in
+`data/<id>/horizon/creative_tab/*.json`. A file such as `creative_tab/gems.json`
+defines `<id>:gems`. It supplies a title, the item on the tab's button, and the
+item IDs to display in order. Items the game doesn't have are left out.
 
 ```json
 { "title": "Ruby", "icon": "ruby:ruby", "items": ["ruby:ruby", "ruby:ruby_block"] }
 ```
 
-They come after vanilla's tabs, ten to a page; the
-buttons above the inventory turn the pages. The title is a lang key or English
-text: `"title": "itemGroup.ruby"` uses that key from the mod's lang files, and a
-lang file's `itemGroup.<mod id>.<file name>` (`creative_tab/gems.json` →
+For an icon with item components, use an object instead of an item ID string.
+The icon is a stack of one; `components` is an optional map from namespaced
+component IDs to JSON values. One icon's components do not change the item
+listed in `items` or its defaults elsewhere.
+
+```json
+{
+  "title": "Ruby Gems",
+  "icon": {
+    "id": "ruby:ruby",
+    "components": {
+      "minecraft:enchantment_glint_override": true
+    }
+  },
+  "items": ["ruby:ruby", "ruby:ruby_block"],
+  "before": "gem_tools:extras"
+}
+```
+
+Custom tabs appear after vanilla's tabs, ten to a page. The buttons above the
+inventory turn the pages. Use `before` or `after` (or both) to name another
+custom tab by its full ID. Vanilla positions are unchanged. When several tabs
+can be placed next, the game uses mod load order, then file path order within
+each mod. An anchor in your own namespaces must exist; other mods' anchors are
+optional and ignored if the named tab isn't loaded. Cycles are errors.
+
+The title is a lang key or English text: `"title": "itemGroup.ruby"` uses that
+key from the mod's lang files. A lang file's `itemGroup.<mod id>.<file name>`
+(`creative_tab/gems.json` →
 `itemGroup.ruby.gems`) translates any title. A mod's items join the search tab
 under their names.
 
-A file only makes new tabs. To put items into a tab the mod doesn't own, such as
-vanilla's `minecraft:ingredients` or another mod's, a native mod listens to the
-client hook `build_creative_mode_tab_contents` (NeoForge's
-`BuildCreativeModeTabContentsEvent`) and pushes its stacks for that `tab`.
+A declaration only makes a new tab. To edit any tab, including vanilla tabs
+such as `minecraft:ingredients` or a tab declared by another mod, native and
+Wasm code can listen to `edit_creative_mode_tab_contents` on either logical side.
+Push `CreativeTabEdit` values to `edits` to append a stack, insert it before or
+after an anchor stack, or remove a stack. Matching uses the item and components,
+not stack count. Search, Hotbar, and Inventory can be edited too; this changes
+their catalog contents, not a player's inventory or saved toolbars.
+Insertions with no matching anchor or with a stack already in the tab do
+nothing. Category inserts also reach Search near the same anchor if it is
+there. A category removal drops the matching stack from Search only when no
+other category still shows it. Search-specific edits run after the category
+edits and can change Search without changing those tabs. Hotbar edits also
+apply to the saved toolbar grid while it is open; they do not change the
+saved toolbar file. Inventory catalog entries do not modify the survival
+inventory grid.
 
-Unknown component types fail content loading unless a code mod registers them.
+`build_creative_mode_tab_contents` (NeoForge's `BuildCreativeModeTabContentsEvent`)
+still works for both native and Wasm mods. It only appends to item tabs on the
+client; it does not run on the server or for Search, Hotbar, or Inventory.
+Its appends participate in the built catalog once the client has refreshed the
+creative screen. The newer hook runs when the catalog is published, whether or
+not the player opens the screen. Both lanes use the client's creative mode,
+game-master permissions and Operator Items Tab setting for its operator view.
+
+On either side, `ItemsHost::creative_tabs()` reads the active catalog before
+code edits; `ItemsHost::built_creative_tabs()` reads the last completed catalog
+with those edits. The server's snapshots do not require an inventory screen and
+use non-operator permissions. Each method returns a `CreativeModeTabs` snapshot
+or `CreativeTabReadError::Unavailable` if that catalog isn't available.
+Use `tab(&id)` for a specific tab or `tabs_showing(&stack)` to find tabs
+displaying an item and its components. Tab entries expose `display_name`,
+`display_items`, and the full `icon` stack. `ItemsClientHost::creative_search_items()`
+reads the client's unfiltered Search stacks in order.
+
+Unknown component types in block and item declarations fail content loading unless a code mod registers them.
 Item-id-specific behaviour does not follow a template: a copy of the trident does not throw.
 
 A mod effect is declared in `data/<id>/horizon/mob_effect/<name>.json` with what vanilla's `MobEffect` takes: its
@@ -729,7 +809,9 @@ namespaced `attribute`, a unique namespaced modifier `id`, a finite `amount`, an
 It is the effect `<id>:<name>`: `/effect give @s ruby:glow 30` gives it, saves and mobs keep it, and it reaches LAN and
 dedicated server players who run the same mods (its network id follows vanilla's). Its name is the translation
 `effect.<id>.<name>` from the mod's `assets/<id>/lang/`, its icon `assets/<id>/textures/mob_effect/<name>.png` (18x18,
-as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour. A world opened without the mod drops the effect from its players and mobs. Clients join a server
+as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour: a code mod's
+`apply_effect_tick` hook gives it one. There `event.heal`, `hurt`, `add_exhaustion` and `eat` act on the holder, and on a
+mob `set_delta_movement`, `stop_navigation` and `set_target` do too, applied when the hook returns. A world opened without the mod drops the effect from its players and mobs. Clients join a server
 only with the same mods' effects, as with its blocks.
 
 Code mods read a registered type's classification with `effect_key.category(host)`,
@@ -811,6 +893,10 @@ does:
 ```json
 { "template": "minecraft:zombie", "width": 0.6, "height": 1.8 }
 ```
+
+A living type can set optional `allowed_in_peaceful` to `true` or `false` (`EntityType.isAllowedInPeaceful`). Left out,
+it inherits its template's Peaceful eligibility; `null` and non-booleans are refused, and thrown types cannot set the
+key. The flag governs ordinary spawning, Peaceful despawn, spawn egg use/dispensing/prediction, `/summon`, and tooltips.
 
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
 
@@ -991,6 +1077,12 @@ mod can decide what a slot takes in code with `menu_slot_rules` ([hook notes](ht
 and how far away the menu stays open with `menu_still_valid` ([hook notes](https://github.com/horizon-rust/horizon/blob/main/crates/horizon-mod-vocab/src/hooks/menu_still_valid.rs)).
 The declaration specifies per-slot rules through `results`; clicks are handled by the server.
 
+To animate a lid, listen for `mod_container_viewers` on the server. Open it when `previous` is zero
+and close it when `viewers` reaches zero. The count includes non-spectator players and copper golems.
+Opening and closing change it immediately. While the container is open, a recheck every five ticks
+catches viewers who leave without closing. Sculk sensors can hear `minecraft:container_open` on the
+first open and `minecraft:container_close` on the last close if the block is still there.
+
 ##### Lending ingredients and linking containers
 
 For a mod crafting menu, a server `recipe_sources` listener can lend the chest
@@ -1060,11 +1152,17 @@ and its `farmersdelight:` block entity type without changing saved-world IDs.
 The namespace collision fence applies. `minecraft`, `c` and
 `horizon` cannot be listed. Two mods that are on may not own the same namespace (one's id or listed namespace being
 the other's): the game keeps the first in load order and leaves the other's content out, with "mods A and B both use
-the namespace N; turn one of them off" in the log. Paths use vanilla's resource characters, at most 262,144 files, 16
+the namespace N; turn one of them off" in the log. Paths use vanilla's resource characters, at most 262,144 files (override with `HORIZON_MAX_CONTENT_FILES`; an invalid or zero value falls back to 262,144), 16
 MiB each and 512 MiB in all. A mod whose content is refused is left out, with the reason in the log. The game reads
 this content into its block and item tables (`horizon_client::mod_content`, [modpacks.md](https://github.com/horizon-rust/horizon/blob/main/docs/modpacks.md)). A tag entry
 naming an id nobody registers (a block a port left out, another mod's item) is dropped, so the rest of the tag
 loads; vanilla would drop the whole tag.
+
+Common convention tags have default members even without a content mod. For example, `#c:ingots/gold`
+includes gold ingots, `#c:rods/wooden` includes sticks, and an enchantment provider can use
+`#c:increase_block_drops` for Fortune. Mods can borrow the names from `mod_api::convention_tags`
+(`tags.key(&convention_tags::item::INGOTS_IRON)`). The names stay the same across reloads;
+membership follows the active packs. Replacing a material tag also changes its parent, such as `#c:ingots`.
 
 Tags merge as a data pack's do. Every mod's file for one tag (vanilla's `data/minecraft/tags/`, the convention
 `data/c/tags/`, or another mod's) adds its values after vanilla's and the mods' before it, in load order. A file with

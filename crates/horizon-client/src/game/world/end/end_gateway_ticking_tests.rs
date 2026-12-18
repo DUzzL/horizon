@@ -36,6 +36,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         previous: at,
         velocity: Vec3::ZERO,
         on_ground: false,
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         age: 97,
@@ -45,6 +46,7 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         needs_sync: false,
         stuck: Vec3::ZERO,
         was_touching_water: false,
+        size_answer: None,
     }
 }
 

@@ -176,6 +176,9 @@ pub struct Resource {
     pub name: String,
     pub shape: Shape,
     pub keep: Keep,
+    /// 0.2: the option that must not be 0 for the resource to be allocated; while it is 0
+    /// the resource keeps its binding slot with no backing GPU allocation (`switched`).
+    pub option: Option<String>,
 }
 
 impl Resource {
@@ -245,6 +248,7 @@ pub(crate) struct RawResource {
     size: Option<[u32; 2]>,
     scale: Option<f32>,
     keep: String,
+    option: Option<String>,
 }
 
 fn keep(value: &str) -> Result<Keep, String> {
@@ -259,12 +263,17 @@ fn resource(
     r: RawResource,
     ray_tracing: Option<&crate::manifest::RayTracing>,
     motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
 ) -> Result<Resource, String> {
     let name = &r.name;
     let previous = format!("{name}_previous");
     // WGSL's own functions and types too: a global by such a name hides them from the prelude.
     let builtin = |n: &str| naga::keywords::wgsl::BUILTIN_IDENTIFIERS.contains(&n);
-    let free = |n: &str| !crate::manifest::taken(n, ray_tracing, motion) && !builtin(n);
+    let free = |n: &str| {
+        !crate::manifest::taken(n, ray_tracing, motion, surface_material, surface_albedo)
+            && !builtin(n)
+    };
     if !crate::manifest::target_name(name) || !free(name) || !free(&previous) {
         return Err(format!(
             "resource {name:?} is not a free WGSL name ([a-z][a-z0-9_]*, at most 32, and \
@@ -335,7 +344,21 @@ fn resource(
         name: r.name,
         shape,
         keep,
+        option: r.option,
     })
+}
+
+/// Inactive resources keep their binding slot, but have no backing allocation.
+/// A zero-byte buffer is reserved for this runtime state.
+pub fn switched(r: &Resource, on: bool) -> Shape {
+    if on {
+        r.shape
+    } else {
+        Shape::Buffer {
+            element: Element::U32,
+            bytes: 0,
+        }
+    }
 }
 
 /// The invocations a compute entry of a valid shape runs, as whole workgroups (every invocation
@@ -450,6 +473,20 @@ fn access(s: &Stage, resources: &[Resource]) -> Result<(), String> {
             s.file
         ));
     }
+    for r in resources {
+        if let Some(option) = &r.option
+            && s.option.as_ref() != Some(option)
+            && (s.reads.contains(&r.name)
+                || r.is_texture() && s.reads.contains(&format!("{}_previous", r.name))
+                || s.writes.contains(&r.name)
+                || s.output.as_ref() == Some(&r.name))
+        {
+            return Err(format!(
+                "{}: resource {:?} requires the pass to use option {option:?}",
+                s.file, r.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -498,6 +535,8 @@ pub(crate) fn check(
     post: &[Stage],
     ray_tracing: Option<&crate::manifest::RayTracing>,
     motion: bool,
+    surface_material: bool,
+    surface_albedo: bool,
     resets: Vec<(String, String)>,
 ) -> Result<Kept, String> {
     if raw.len() > MAX_RESOURCES {
@@ -508,7 +547,7 @@ pub(crate) fn check(
     }
     let mut resources: Vec<Resource> = Vec::new();
     for r in raw {
-        let r = resource(r, ray_tracing, motion)?;
+        let r = resource(r, ray_tracing, motion, surface_material, surface_albedo)?;
         let clash = |o: &Resource| {
             [&o.name, &format!("{}_previous", o.name)].contains(&&r.name)
                 || format!("{}_previous", r.name) == o.name

@@ -310,24 +310,29 @@ impl Game<'_> {
         }
     }
 
+    /// Gives every stored entity without an id its id, list by list. A list that was not written since a pass
+    /// over it left none without an id (its `ListStamp` is the same) holds none now, and is not walked: a blast
+    /// that drops thousands of items flushes the joins once per item.
     fn assign_pending_join_ids(&mut self) {
         self.assign_dragon_and_crystal_ids();
         use super::entity_residency::assign_resident_ids;
-        assign_resident_ids!(self.tnts, t, &mut self.next_entity, None);
-        assign_resident_ids!(
-            self.falling,
-            f,
-            &mut self.next_entity,
-            Some(&f.attachment_lifetime)
-        );
-        assign_resident_ids!(
-            self.creatures.projectiles,
-            p,
-            &mut self.next_entity,
-            Some(&p.attachment_lifetime)
-        );
-        assign_resident_ids!(self.tridents, t, &mut self.next_entity, None);
-        assign_resident_ids!(self.rockets, r, &mut self.next_entity, None);
+        macro_rules! pass {
+            ($slot:expr, $($list:ident).+, $entity:ident, $lifetime:expr) => {
+                let unwritten =
+                    self.native_lifecycle.ids_assigned[$slot] == Some(self.$($list).+.stamp());
+                if !unwritten {
+                    assign_resident_ids!(self.$($list).+, $entity, &mut self.next_entity, $lifetime);
+                    let all = self.$($list).+.iter().all(|entity| entity.id != 0);
+                    self.native_lifecycle.ids_assigned[$slot] =
+                        all.then(|| self.$($list).+.stamp());
+                }
+            };
+        }
+        pass!(0, tnts, t, None);
+        pass!(1, falling, f, Some(&f.attachment_lifetime));
+        pass!(2, creatures.projectiles, p, Some(&p.attachment_lifetime));
+        pass!(3, tridents, t, None);
+        pass!(4, rockets, r, None);
     }
     /// The entity inserted earliest after `mark` (and, with a `through`, no later than it), but
     /// the `skipped`. Through the resident table's join order when it can say, else by a walk of every list.
@@ -354,6 +359,11 @@ impl Game<'_> {
         use horizon_client::join_seq::JoinSeq;
         let refused = |id: u32| {
             skipped.contains(&id)
+                || self
+                    .persist
+                    .live
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .is_ok()
                 || self
                     .persist
                     .removals
@@ -418,9 +428,21 @@ impl Game<'_> {
         use horizon_client::join_seq::{JoinSeq, Joined};
         let mut best: Option<(Slot, u32, JoinSeq)> = None;
         let mut offer = |slot: Slot, id: u32, seq: JoinSeq| {
-            if skipped.contains(&id) || self.persist.removals.iter().chain(self.persist.destroying_vehicles.iter()).any(|target| {
-                matches!(*target, super::commands::Target::Boat(n) | super::commands::Target::Cart(n) if n == id)
-            }) {
+            if skipped.contains(&id)
+                || self
+                    .persist
+                    .live
+                    .binary_search_by_key(&id, |entry| entry.0)
+                    .is_ok()
+                || self
+                    .persist
+                    .removals
+                    .iter()
+                    .chain(self.persist.destroying_vehicles.iter())
+                    .any(|target| {
+                        matches!(*target, super::commands::Target::Boat(n) | super::commands::Target::Cart(n) if n == id)
+                    })
+            {
                 return;
             }
             if seq > mark
@@ -459,12 +481,9 @@ impl Game<'_> {
     }
 
     fn remember_join(&mut self, id: u32, kind: String) {
-        let index = self
-            .persist
-            .live
-            .binary_search_by_key(&id, |entry| entry.0)
-            .unwrap_or_else(|i| i);
-        self.persist.live.insert(index, (id, kind, true));
+        if let Err(index) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
+            self.persist.live.insert(index, (id, kind, true));
+        }
     }
     /// The type id and position a mod is told of.
     fn slot_kind_and_position(&self, slot: Slot) -> (std::borrow::Cow<'static, str>, Vec3) {
@@ -1075,6 +1094,7 @@ mod tests {
                     color: 0,
                     check_interval: 0,
                     custom_name: None,
+                    size_answer: None,
                 });
                 game.paintings.push(horizon_client::entities::Painting {
                     attachment_lifetime: Default::default(),
@@ -1086,6 +1106,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     check_interval: 0,
+                    size_answer: None,
                 });
                 game.item_frames.push(horizon_client::entities::ItemFrame {
                     attachment_lifetime: Default::default(),
@@ -1104,6 +1125,7 @@ mod tests {
                         horizon_core::random::LegacyRandom::new(0),
                     ),
                     check_interval: 0,
+                    size_answer: None,
                 });
                 let mut dragon = super::super::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
                 dragon.id = base + 8;
@@ -1135,6 +1157,7 @@ mod tests {
                     velocity: Vec3::ZERO,
                     fuse: 80,
                     on_ground: false,
+                    support: Default::default(),
                     in_water: false,
                     stuck: Vec3::ZERO,
                     fall_distance: 0.0,
@@ -1144,6 +1167,7 @@ mod tests {
                     power: 4.0,
                     used_portal: false,
                     block_state: None,
+                    size_answer: None,
                 });
                 game.native_joins_flush(false, 0);
                 game.native_joins_flush(false, 0);

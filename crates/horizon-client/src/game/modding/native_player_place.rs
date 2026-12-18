@@ -16,9 +16,10 @@ fn placement_flags(update_neighbour_shapes: bool) -> BlockUpdateFlags {
 }
 
 impl Game<'_> {
+    /// Runs vanilla `Block.setPlacedBy`; the caller processes the level events it queued
+    /// after the `BlockPart::set_placed_by` hook, as the hand placement path does.
     fn run_set_placed_by(&mut self, at: BlockPos, state: BlockStateId) {
         self.with_level(|b, level, ticks| b.set_placed_by_state(level, ticks, at, state));
-        let _ = self.process_level_events();
     }
 
     /// Writes `state` at `pos` on the level in place with a placement's flags, then runs
@@ -34,7 +35,10 @@ impl Game<'_> {
         if !self.level_set_block(level, pos, state, flags)? {
             return Ok(false);
         }
-        self.run_set_placed_by(BlockPos::new(pos[0], pos[1], pos[2]), state);
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        self.run_set_placed_by(at, state);
+        self.block_set_placed_by(level, at, None, None);
+        let _ = self.process_level_events();
         Ok(true)
     }
 
@@ -94,7 +98,85 @@ impl Game<'_> {
         let at = BlockPos::new(x, y, z);
         let ran = self.native_as_player_handle(player, |game| {
             game.run_set_placed_by(at, state);
+            game.block_set_placed_by_at(at, None, None);
+            let _ = game.process_level_events();
         });
         if ran { Ok(()) } else { Err(Refusal::Stale) }
+    }
+
+    /// Ask `Block.getStateForPlacement` for `block` at `context` without mutating the level,
+    /// notifying neighbours, loading chunks, advancing the level random, or enqueueing ticks.
+    pub(super) fn level_state_for_placement(
+        &mut self,
+        level: LevelRef,
+        block: mod_api::BlockKey,
+        context: &mod_api::PlacementContext,
+    ) -> Result<Option<BlockStateId>, mod_api::LevelReadError> {
+        self.native_level_world_result(level)?;
+        if level.dimension() != self.dim.key() {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        if !context.hit.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let source = match context.source {
+            mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } if yaw.is_finite() && pitch.is_finite() => {
+                horizon_world::level::PlacementSource::Player {
+                    yaw,
+                    pitch,
+                    sneaking,
+                }
+            }
+            mod_api::PlacementSource::Directional { direction } => {
+                horizon_world::level::PlacementSource::Directional { direction }
+            }
+            _ => return Ok(None),
+        };
+        let shape = self.world.shape;
+        let min_y = shape.min_y;
+        let logical_max_y = min_y
+            .saturating_add(shape.logical_height)
+            .min(shape.max_y());
+        let pos = context.pos;
+        if pos.y < min_y
+            || pos.y >= logical_max_y
+            || !(-30_000_000..30_000_000).contains(&pos.x)
+            || !(-30_000_000..30_000_000).contains(&pos.z)
+            || !self.world.loaded(pos.x, pos.z)
+        {
+            return Ok(None);
+        }
+        let Some(block_id) = super::api_values::behavior_block(block, self.res.behaviours()) else {
+            return Ok(None);
+        };
+        let item = match context.item {
+            None => String::new(),
+            Some(key) => {
+                let Some(id) = mod_api::__private::item_key_id(key) else {
+                    return Ok(None);
+                };
+                id.to_owned()
+            }
+        };
+        let engine_ctx = horizon_world::level::PlacementContext {
+            pos: context.pos,
+            hit_pos: context.hit_pos,
+            face: context.face,
+            hit: horizon_core::geometry::Vec3::new(context.hit[0], context.hit[1], context.hit[2]),
+            inside: context.inside,
+            source,
+            item,
+            replace_clicked: context.replace_clicked,
+        };
+        let state = self.with_level_dry(|behaviours, live, ticks| {
+            let mut dry =
+                crate::game::remote::dry_level::DryLevel::new(live).with_max_y(logical_max_y);
+            behaviours.state_for_placement_context(&mut dry, ticks, block_id, &engine_ctx)
+        });
+        Ok(state)
     }
 }

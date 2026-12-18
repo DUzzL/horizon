@@ -73,7 +73,7 @@ is waiting, and closes it once the runners are back.
 | --- | --- | --- |
 | `horizon-light` (bots) | Triage and claim commands, labels, overlap notes, the Mojang check | An organisation owner sets `SELF_HOSTED_CI` to `off` (Settings → Secrets and variables → Actions → Variables). Then everything runs on GitHub |
 | `horizon-checks` | `verify` of pull requests ending in 0, approved forks' included | Same switch (`off` or `light`), then re-run the waiting checks. Forks' pull requests see no repository variable, so they wait for these runners |
-| `horizon-game` | A pull request's own parity job | No current repository runner advertises this label. It isn't required: merge on `verify`, and label pull requests that touch gameplay `needs-proof` |
+| `horizon-game` | A deliberately requested parity job (a `run-parity` label) or a hand-started nightly/JFR run | No current repository runner advertises this label, and automatic pull-request parity no longer queues for one (`SELF_HOSTED_PARITY` unset, #21695). It isn't required: merge on `verify`, label pull requests that touch gameplay `needs-proof`, and cancel a labelled run still waiting. Once a `horizon-game` runner is registered, set `SELF_HOSTED_PARITY=true` to restore automatic pull-request parity |
 | `horizon-parity-main` | parity-main on main | Check the `z2-parity-main` service on z2-mini. Do not route pull requests or fork jobs to this label |
 | `horizon-release` | The launcher's macOS release builds | Nothing can be done on GitHub. No launcher release until a Mac is back (the game's macOS builds run on GitHub's `macos-15`) |
 
@@ -111,20 +111,20 @@ is out, so label that pull request `release-now` (or ask the council to) once it
   (`publish.yml`).
 - **Fork pull requests:** approve their workflow run, and upload the mod's file to the `staging` release as
   `<sha256>.<extension>` after checking its hash.
-- **Taking a mod down:** a pull request adding it to `revoked.toml`. That file is a code-owner path: today only
-  Ludovic can approve it. For malware, two council members act at once as an emergency (GOVERNANCE.md 4.6), post
-  in #mod-log, and ask Ludovic to approve.
+- **Taking a mod down:** a pull request adding it to `revoked.toml`. That file is a code-owner path, requiring
+  approval from `@horizon-rust/council` (or an organisation owner). For malware, two council members act at once as an
+  emergency (GOVERNANCE.md 4.6), post in #mod-log, and coordinate council/owner approval.
 
 ## Kira
 
-Kira runs on Ludovic's home server (ludothinkpad, behind a Cloudflare Tunnel) and needs no contributor's machine.
+Kira runs on a maintainer-hosted server and needs no contributor's machine.
 
 - **Questions Kira can't answer** ("passed to the team") are listed in #kira-handoffs. Answer the member in their
   thread.
 - **Switches anyone on staff can use:** `/kira-ai off|on` (AI answers), the triage pause.
 - **Polls:** `/vote question:` (council members) starts a 24-hour poll; `/poll start` for the other kinds. The
   results are in #polls-and-decisions and in `https://mcp.playhorizon.dev/decisions.json`.
-- **If Kira is down:** only the account holder can reach the host today. Post in #council so someone tells him.
+- **If Kira is down:** post in #council so a host administrator or account holder can check it.
 
 ## The official server
 

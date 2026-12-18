@@ -179,6 +179,13 @@ fn optional_setting_type(section: &str, field: &str) -> Option<toml::Value> {
             | "spawn_limits.water_creature"
             | "spawn_limits.water_ambient",
         ) => Some(toml::Value::Integer(0)),
+        (
+            "exploits",
+            "disable_rail_duplication"
+            | "disable_carpet_duplication"
+            | "disable_gravity_block_duplication"
+            | "disable_tnt_duplication",
+        ) => Some(toml::Value::Boolean(false)),
         _ => None,
     }
 }
@@ -804,6 +811,48 @@ mod tests {
         assert!(apply(&dir, &["entities.despawn_range_hard=20"], None).is_err());
         assert!(apply(&dir, &["entities.despawn_range_hard=0"], None).is_err());
         assert!(apply(&dir, &["entities.spawn_limits.monsters=35"], None).is_err());
+        assert_eq!(config::Config::load(&dir).unwrap(), cfg);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_toggles_exploits_from_default_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-exploit-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+
+        let outcome = apply(
+            &dir,
+            &[
+                "exploits.disable_rail_duplication=true",
+                "exploits.disable_carpet_duplication=true",
+                "exploits.disable_gravity_block_duplication=true",
+                "exploits.disable_tnt_duplication=true",
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.saved,
+            [
+                "exploits.disable_rail_duplication",
+                "exploits.disable_carpet_duplication",
+                "exploits.disable_gravity_block_duplication",
+                "exploits.disable_tnt_duplication",
+            ]
+        );
+        let cfg = config::Config::load(&dir).unwrap();
+        assert!(cfg.exploits.disable_rail_duplication);
+        assert!(cfg.exploits.disable_carpet_duplication);
+        assert!(cfg.exploits.disable_gravity_block_duplication);
+        assert!(cfg.exploits.disable_tnt_duplication);
+        assert!(apply(&dir, &["exploits.disable_rail_duplication=maybe"], None).is_err());
+        assert!(apply(&dir, &["exploits.unknown_toggle=true"], None).is_err());
         assert_eq!(config::Config::load(&dir).unwrap(), cfg);
 
         std::fs::remove_dir_all(&dir).unwrap();

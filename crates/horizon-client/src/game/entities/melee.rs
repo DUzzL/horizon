@@ -276,17 +276,15 @@ impl Game<'_> {
         }
         let sweep = self.sweep_attack_position(scale, crit, &target_kind);
         let victim = self.mobs[index].position;
-        let (knockback, knockback_attack) = self.extra_knockback(
-            &target_kind,
-            Some([victim.x, victim.y, victim.z]),
-            scale,
-        );
+        let (knockback, knockback_attack) =
+            self.extra_knockback(&target_kind, Some([victim.x, victim.y, victim.z]), scale);
         let player = self.player.as_ref();
         let from = player.map(|p| [p.position.x, p.position.y, p.position.z]);
         if knockback_attack {
             self.audio
                 .play("minecraft:entity.player.attack.knockback", from, 1.0, 1.0);
         }
+        let weapon = self.held().cloned();
         let old_health = self.mobs[index].health;
         let source = match from {
             Some(f) => self.attack_source(f),
@@ -299,14 +297,9 @@ impl Game<'_> {
         if landed {
             // Player.attack: setLastHurtMob only inside `if (wasHurt)` — a
             // refused hit must not summon a tamed wolf onto the target.
-            self.combat.last_hurt_mob = Some((self.mobs[index].id, self.world.game_time));
-            let victim = self.mob_entity(&self.mobs[index]);
-            self.player_hit(
-                &victim,
-                creatures::damage_type(source.kind, true),
-                None,
-                amount,
-            );
+            self.set_player_hurt_target(Some(self.mobs[index].id));
+            // PLAYER_HURT_ENTITY fired inside `hurt_by_player`, where every
+            // player-caused mob hurt passes.
         }
         if let Some(p) = self.player.as_mut() {
             if p.attack_log.len() >= 64 {
@@ -349,7 +342,9 @@ impl Game<'_> {
                         true,
                     );
                 }
-                self.stop_sprint_after_extra_knockback();
+                // causeExtraKnockback cuts the attacker's horizontal speed
+                // to 0.6 and stops its sprint.
+                self.special_attack_slowdown(knockback);
             }
             let mob = &self.mobs[index];
             let actual = old_health - mob.health; // Player.damageStatsAndHearts
@@ -432,13 +427,17 @@ impl Game<'_> {
             for event in queued {
                 match event {
                     horizon_client::mobs::MobEvent::Sound(s, at, volume, pitch) => {
-                        self.audio
-                            .play(&format!("minecraft:{s}"), Some(at), volume, pitch);
+                        self.audio.play(
+                            &horizon_client::mobs::entity_sounds::full_id(s),
+                            Some(at),
+                            volume,
+                            pitch,
+                        );
                     }
                     horizon_client::mobs::MobEvent::SourcedSound(s, source, at, volume, pitch) => {
                         self.audio.play_on(
                             source.index(),
-                            &format!("minecraft:{s}"),
+                            &horizon_client::mobs::entity_sounds::full_id(s),
                             Some(at),
                             volume,
                             pitch,
@@ -456,7 +455,11 @@ impl Game<'_> {
             for (at, velocities) in infested {
                 self.spawn_infested(at, velocities);
             }
-            self.weapon_hit(index);
+            self.weapon_hit(
+                index,
+                weapon.as_ref(),
+                creatures::damage_type(source.kind, true),
+            );
             // Player.attack: causeFoodExhaustion(0.1F) only when the hit hurt
             // (inside `if (wasHurt)`), after damageStatsAndHearts.
             if let Some(p) = self.player.as_mut()

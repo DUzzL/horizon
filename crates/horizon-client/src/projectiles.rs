@@ -166,6 +166,7 @@ pub fn thrown_by_item(item: &str) -> Option<&'static ThrownType> {
 /// sweep that used all 16 steps checks the end position once more.
 pub fn swept_cells(from: Vec3, to: Vec3, deflated: Aabb) -> Vec<BlockPos> {
     let mut cells: Vec<BlockPos> = Vec::new();
+    let mut seen = crate::fast_hash::FxHashSet::default();
     let mut used = 0;
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         from,
@@ -193,7 +194,7 @@ pub fn swept_cells(from: Vec3, to: Vec3, deflated: Aabb) -> Vec<BlockPos> {
                 if step >= 1 {
                     return false;
                 }
-                if !cells.contains(&p) {
+                if seen.insert(p) {
                     cells.push(p);
                 }
                 true
@@ -354,6 +355,13 @@ pub struct Projectile {
     /// `Projectile.owner`'s UUID, kept while the owner is away (a guest who
     /// left, a mob not loaded): what its save writes as `Owner`.
     pub owner_uuid: Option<[i32; 4]>,
+    /// `ShulkerBullet`'s `Target` UUID (its `EntityReference`), kept until
+    /// the bullet ticks: the game layer resolves it at the top of a ticking
+    /// bullet's tick, and a lookup that answers nothing drops it for good
+    /// (vanilla latches `finalTarget` null), while a save before that first
+    /// tick still writes it as `Target` even with the target away. `None` on
+    /// every other kind.
+    pub target_uuid: Option<[i32; 4]>,
     /// On a server, the guest (by connection) who shot it: `Who::Player`
     /// then means them, not the host.
     pub guest: Option<u32>,
@@ -420,6 +428,7 @@ pub struct Projectile {
     /// `Entity.onGround` (`OnGround` in its save). A projectile moves by
     /// `setPos`, never `Entity.move`, so it keeps what it was loaded with.
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.remainingFireTicks`: a thrown projectile that flew through a
     /// fire block burns for 160 ticks, with the flame drawn over it.
     pub fire_ticks: i32,
@@ -446,6 +455,9 @@ pub struct Projectile {
     /// kind's when it is shot (`shoot_own`), which is the same stream since
     /// nothing else draws from it between.
     pub uuid: Option<[i32; 4]>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// A new projectile's own random (`Entity.random`) and the UUID its first two
 /// draws make (`Mth.createInsecureUUID`).
@@ -777,15 +789,40 @@ pub fn can_break_from_stack(stack: &crate::items::ItemStack) -> Option<horizon_c
         .and_then(can_break_predicate)
 }
 impl Projectile {
+    /// Vanilla `[width, height, eye_height]` from `self.kind`.
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        let size = self.kind.size() as f32;
+        [size, size, self.kind.eye_height() as f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .map_or_else(|| self.kind.eye_height(), |[_, _, e]| f64::from(e))
+    }
     /// `Entity.getBoundingBox`: its type's square box standing on its position,
-    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
+    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`), or the
+    /// `entity_size` answer while it holds.
     pub fn bounds(&self) -> Aabb {
         self.bounds_at(self.position)
     }
     /// This projectile's box standing at p (makeBoundingBox).
     fn bounds_at(&self, p: Vec3) -> Aabb {
-        let half = self.kind.size() / 2.0;
-        let height = self.kind.size();
+        let [w, h, _] = self.dims();
+        let (half, height) = (f64::from(w) / 2.0, f64::from(h));
         let bottom = match self.kind {
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge => {
                 p.y - f64::from(0.15_f32)
@@ -859,6 +896,7 @@ impl Projectile {
             owner,
             owner_vehicle: None,
             owner_uuid: None,
+            target_uuid: None,
             guest: None,
             position,
             previous: position,
@@ -885,6 +923,7 @@ impl Projectile {
             touching_water: false,
             no_gravity: false,
             on_ground: false,
+            support: Default::default(),
             fire_ticks: 0,
             // Entity.random: seeded unpredictably, the position stands in.
             random: OwnRandom(random),
@@ -895,6 +934,7 @@ impl Projectile {
             item,
             arrow: kind_is_arrow.then(|| Box::new(crate::arrows::ArrowState::new())),
             uuid: Some(uuid),
+            size_answer: None,
         }
     }
     /// Entity box (`EntityType.sized` cube of `kind.size()`), as `bounds`.
@@ -1883,7 +1923,11 @@ impl Projectile {
 
     /// One tick: returns whether to keep the projectile and what it hit.
     pub fn tick(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.kind.id()));
+        horizon_threads::work::set_chunk(
+            horizon_core::jmath::floor_i32(self.position.x) >> 4,
+            horizon_core::jmath::floor_i32(self.position.z) >> 4,
+        );
+        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.entity_type()));
         self.tick_with(w, true, false)
     }
     /// One tick of a server's projectile on its client: [`tick`](Self::tick),
@@ -1942,7 +1986,9 @@ impl Projectile {
             .is_some()
     }
     /// `Projectile.onAboveBubbleColumn` / `onInsideBubbleColumn`: unlike
-    /// `Entity`'s, a projectile's pushes are not clamped.
+    /// `Entity`'s, a projectile's pushes are not clamped. `ThrownEnderpearl`
+    /// overrides both with `Entity`'s clamped handlers, which is what lets a
+    /// pearl hover at the top of a stasis chamber.
     fn bubble_column_push(&mut self, drag: bool, surface: bool, at: [i32; 3]) {
         if surface {
             self.bubble_surfaces.push(at);
@@ -1952,6 +1998,10 @@ impl Projectile {
             if let Some(arrow) = self.arrow.as_mut() {
                 arrow.fall_distance = 0.0;
             }
+        }
+        if self.kind == ProjectileKind::EnderPearl {
+            crate::motion::BubbleColumn { drag, surface }.push(&mut self.velocity);
+            return;
         }
         self.velocity.y += match (drag, surface) {
             (true, _) => -0.03,
@@ -2646,8 +2696,8 @@ mod tests {
     fn a_pearl_in_a_bubble_column_is_pushed_after_it_moves() {
         // ThrowableProjectile.tick: gravity 0.03, the water drag 0.8F, the
         // move, then applyEffectsFromBlocks' BubbleColumnBlock.entityInside:
-        // Projectile.onInsideBubbleColumn adds 0.06 (-0.03 dragging down) and
-        // onAboveBubbleColumn 0.1 at the surface, with no clamp.
+        // ThrownEnderpearl.onInsideBubbleColumn adds 0.06 (-0.03 dragging
+        // down) and onAboveBubbleColumn 0.1 at the surface, once a tick.
         let drag = f64::from(0.8_f32);
         for (column, push) in [
             (
@@ -2772,6 +2822,36 @@ mod tests {
             surface: false,
         });
         assert_eq!(p.velocity.y, 0.12);
+    }
+    /// `ThrownEnderpearl` overrides the bubble column handlers with `Entity`'s
+    /// clamped ones (`handleOnInsideBubbleColumn`: at least -0.3 dragging down,
+    /// at most 0.7 rising; `handleOnAboveBubbleColumn`: at least -0.9), where
+    /// any other projectile's push is unclamped. A pearl thrown hard into a
+    /// column is caught; a snowball keeps its speed.
+    #[test]
+    fn a_fast_pearl_in_a_bubble_column_is_clamped_like_an_entity() {
+        let water = f64::from(0.8_f32);
+        let tick = |kind, velocity: f64, drag, surface| {
+            let mut p = Projectile::new(kind, Vec3::new(0.5, 100.2, 0.5), None);
+            p.age = 5;
+            p.touching_water = true;
+            p.velocity = Vec3::new(0.0, velocity, 0.0);
+            p.tick_remote(&Column { drag, surface });
+            p.velocity.y
+        };
+        assert_eq!(tick(ProjectileKind::EnderPearl, -1.5, true, false), -0.3);
+        assert_eq!(tick(ProjectileKind::EnderPearl, -1.5, true, true), -0.9);
+        assert_eq!(tick(ProjectileKind::EnderPearl, 2.0, false, false), 0.7);
+        // The snowball's move sweeps its box through three column blocks
+        // (y 98..=100 falling, 100..=102 rising), each pushing it once.
+        assert_eq!(
+            tick(ProjectileKind::Snowball, -1.5, true, false),
+            -1.53 * water - 0.03 - 0.03 - 0.03
+        );
+        assert_eq!(
+            tick(ProjectileKind::Snowball, 2.0, false, false),
+            1.97 * water + 0.06 + 0.06 + 0.06
+        );
     }
     #[test]
     fn a_pearl_outside_any_bubble_column_only_falls() {
@@ -4563,5 +4643,52 @@ mod enchanted_arrow_order_tests {
         // java.util.Random(42): nextInt(6) = 2.
         assert_eq!(arrow.arrow_damage_with_base(3.0), 11.0);
         assert_eq!(arrow.random.0.next_int(), 234785527);
+    }
+
+    /// `Projectile::tick` records the projectile's chunk (including negative coordinates) and
+    /// entity type in the CPU sampler context, and `clear_work` clears them afterward.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tick_records_projectile_chunk_for_negative_coordinates() {
+        use std::cell::Cell;
+
+        struct SpyWorld {
+            seen: Cell<Option<horizon_threads::sampler::Context>>,
+        }
+        impl ProjectileWorld for SpyWorld {
+            fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+                self.seen.set(Some(horizon_threads::sampler::context()));
+                None
+            }
+            fn in_water(&self, _: Aabb) -> bool {
+                false
+            }
+            fn targets(&self) -> &[(Who, Aabb)] {
+                &[]
+            }
+        }
+
+        let world = SpyWorld {
+            seen: Cell::new(None),
+        };
+        let mut p = Projectile::new(
+            ProjectileKind::Snowball,
+            Vec3::new(-17.25, 64.0, -0.5),
+            None,
+        );
+        p.velocity = Vec3::new(0.1, 0.0, 0.0);
+        p.tick(&world);
+
+        let ctx = world.seen.get().expect("clip was called during tick");
+        assert_eq!(ctx.chunk, (-2, -1));
+        assert_eq!(
+            horizon_threads::work::name(horizon_threads::work::Space::Entity, ctx.entity_type),
+            Some("minecraft:snowball")
+        );
+
+        horizon_threads::work::clear_work();
+        let cleared = horizon_threads::sampler::context();
+        assert_eq!(cleared.chunk, (0, 0));
+        assert_eq!(cleared.entity_type, 0);
     }
 }

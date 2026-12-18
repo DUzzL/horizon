@@ -23,10 +23,16 @@ const SECTOR: usize = 4096;
 const ZERO_PAD: [u8; SECTOR] = [0; SECTOR];
 const HEADER: usize = SECTOR * 2;
 const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+/// Chunk size for a positioned payload read below.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 thread_local! {
     /// Decompression storage retained by each region-reading worker.
     static NBT_DECODE_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Initialized scratch a positioned payload read copies through, reused across reads on
+    /// this thread so its one-time zero-fill is never paid per chunk.
+    static PAYLOAD_READ_SCRATCH: RefCell<Vec<u8>> =
+        RefCell::new(vec![0u8; READ_CHUNK_BYTES]);
 }
 
 /// Whether `sync_data()` calls are skipped in `RegionFile::sync()`.
@@ -113,6 +119,55 @@ impl Read for Disk {
             #[cfg(test)]
             Self::Sim(sim) => sim.read(buf),
         }
+    }
+}
+impl Disk {
+    /// Read into `buf` at `offset`: `pread` on Unix leaves the handle's
+    /// position alone, while Windows' `seek_read` moves it to the end of what
+    /// was read, so only Unix saves the seek. Elsewhere, and on the test disk,
+    /// it seeks and reads as before, so the bytes and their order are the same
+    /// either way.
+    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        match self {
+            Self::File(file) => {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+                }
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.read(buf)
+                }
+            }
+            #[cfg(test)]
+            Self::Sim(sim) => {
+                sim.seek(SeekFrom::Start(offset))?;
+                sim.read(buf)
+            }
+        }
+    }
+
+    /// Fill `buf` from `offset`, looping over short reads the way
+    /// `Read::read_exact` does: `UnexpectedEof` when the file ends first.
+    #[cfg(test)]
+    fn read_exact_at(&mut self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 impl Write for Disk {
@@ -337,12 +392,55 @@ fn read_header_with(
     }
     Ok((offsets, timestamps))
 }
+/// The `len` inline payload bytes at `offset`: `None` when the file ends
+/// first (a truncated chunk). The positioned read fills a thread-local
+/// scratch, then the result Vec copies only the bytes read: not a zero-filled
+/// `vec![0; len]` memset per chunk.
+fn read_payload(file: &mut Disk, offset: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::with_capacity(len);
+    let mut scratch = PAYLOAD_READ_SCRATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_empty() {
+            vec![0; READ_CHUNK_BYTES]
+        } else {
+            std::mem::take(&mut *slot)
+        }
+    });
+    let mut done = 0;
+    let mut result = Ok(());
+    while done < len {
+        let take = (len - done).min(scratch.len());
+        match file.read_at(&mut scratch[..take], offset + done as u64) {
+            Ok(0) => {
+                result = Err(io::ErrorKind::UnexpectedEof.into());
+                break;
+            }
+            Ok(n) => {
+                data.extend_from_slice(&scratch[..n]);
+                done += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if PAYLOAD_READ_SCRATCH.with(|slot| slot.borrow_mut().is_empty()) {
+        PAYLOAD_READ_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+    }
+    match result {
+        Ok(()) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 /// `RegionFile.getChunkDataInputStream` for the chunk the header puts at
 /// `offset`: a chunk the file cannot deliver is absent (`null`), not an
 /// error, so a reader skips it the way vanilla does instead of giving up on
 /// the whole region.
 fn read_record(
-    file: &mut (impl Read + Seek),
+    file: &mut Disk,
     directory: &Path,
     chunk: ChunkPos,
     offset: u32,
@@ -351,9 +449,9 @@ fn read_record(
     if offset == 0 {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
+    let start = u64::from(offset >> 8) * SECTOR as u64;
     let mut header = [0; 5];
-    if file.read(&mut header)? < header.len() {
+    if file.read_at(&mut header, start)? < header.len() {
         return Ok(None); // "Chunk header is truncated"
     }
     let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
@@ -382,11 +480,9 @@ fn read_record(
         }
         data
     } else {
-        let mut data = vec![0; len - 1];
-        match file.read_exact(&mut data) {
-            Ok(()) => data,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        match read_payload(file, start + header.len() as u64, len - 1)? {
+            Some(data) => data,
+            None => return Ok(None),
         }
     };
     Ok(Some(ChunkRecord {
@@ -691,19 +787,22 @@ impl RegionFile {
             self.free(start, sectors);
             return Err(invalid("region sector address limit exceeded"));
         }
-        let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
-        let external_file = external_path(&directory, chunk);
-        let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
+        // Only an external chunk needs paths; an inline write streams the
+        // record straight to its sectors instead of holding a whole padded
+        // copy of it.
+        let mut temporary: Option<PathBuf> = None;
         if external {
             // A link at the temporary's name is replaced, never written through; the rename
             // then replaces a link at the `.mcc`'s own name.
             // The region's sync only covers the stub, not this external payload: synced here.
-            let written = horizon_core::no_follow::write(&temporary, &record.compressed, true);
-            if let Err(e) = written {
-                let _ = fs::remove_file(&temporary);
+            let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
+            let path = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
+            if let Err(e) = horizon_core::no_follow::write(&path, &record.compressed, true) {
+                let _ = fs::remove_file(&path);
                 self.free(start, sectors);
                 return Err(e);
             }
+            temporary = Some(path);
         }
         // The sectors first, then the `.mcc`: until the rename the chunk's
         // stub in memory still names the `.mcc` it had, so a step that fails
@@ -726,15 +825,17 @@ impl RegionFile {
                 let pad = sectors * SECTOR - (5 + record.compressed.len());
                 self.file.write_all(&ZERO_PAD[..pad])?;
             }
-            if external {
-                fs::rename(&temporary, &external_file)
+            if let Some(path) = &temporary {
+                let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
+                let external_file = external_path(&directory, chunk);
+                fs::rename(path, &external_file)
             } else {
                 Ok(())
             }
         })();
         if let Err(e) = written {
-            if external {
-                let _ = fs::remove_file(&temporary);
+            if let Some(path) = &temporary {
+                let _ = fs::remove_file(path);
             }
             self.free(start, sectors);
             return Err(e);
@@ -1051,10 +1152,9 @@ impl RegionFile {
         if offset == 0 {
             return Ok(false);
         }
-        self.file
-            .seek(SeekFrom::Start(u64::from(offset >> 8) * SECTOR as u64))?;
         let mut header = [0; 5];
-        Ok(self.file.read(&mut header)? == header.len() && header[4] & 128 != 0)
+        let start = u64::from(offset >> 8) * SECTOR as u64;
+        Ok(self.file.read_at(&mut header, start)? == header.len() && header[4] & 128 != 0)
     }
 
     /// The `c.X.Z.mcc` files this region's oversized chunks are stored in
@@ -1168,7 +1268,7 @@ impl RegionHeader {
         }
         let directory = self.path.parent().unwrap_or(Path::new("."));
         read_record(
-            &mut File::open(&self.path)?,
+            &mut Disk::File(File::open(&self.path)?),
             directory,
             chunk,
             self.offsets[i],
@@ -1419,6 +1519,25 @@ mod tests {
                 RETAINED_DECODE_BYTES * 2 + 1
             );
         });
+    }
+
+    #[test]
+    fn a_positioned_read_starts_at_its_offset_and_reports_the_end() {
+        let image: Vec<u8> = (0..64).collect();
+        let drive = Rc::new(RefCell::new(sim::Drive::synced(image)));
+        let mut disk = Disk::Sim(sim::Handle::new(drive));
+        let mut eight = [0; 8];
+        assert_eq!(disk.read_at(&mut eight, 10).unwrap(), 8);
+        assert_eq!(eight, [10, 11, 12, 13, 14, 15, 16, 17]);
+        // Each read starts at its own offset, not where the last one ended.
+        assert_eq!(disk.read_at(&mut eight, 0).unwrap(), 8);
+        assert_eq!(eight, [0, 1, 2, 3, 4, 5, 6, 7]);
+        // A short read loops; the end of the file is UnexpectedEof, with what
+        // was there kept, as Read::read_exact leaves it.
+        let mut tail = [0; 8];
+        let err = disk.read_exact_at(&mut tail, 60).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(&tail[..4], &[60, 61, 62, 63]);
     }
 
     #[test]

@@ -67,6 +67,8 @@ pub enum CommandArgumentValue {
     String(String),
     /// A signed `integer` argument.
     Integer(i32),
+    /// A signed 64-bit `long` argument.
+    Long(i64),
     /// A finite double-precision `number` argument.
     Number(f64),
     /// A `boolean` argument.
@@ -125,6 +127,10 @@ pub enum CommandArgumentValue {
         /// The canonical identifier, without any leading `#`.
         id: Identifier,
     },
+    /// A `vec2` or `vec2_uncentered` argument resolved against the source: `~` offsets
+    /// applied to its `x` and `z` position. `vec2` centres whole numbers on their block
+    /// (`5` is `5.5`); `vec2_uncentered` keeps them as written. Resolution does not load chunks.
+    Vec2([f64; 2]),
 }
 
 /// An argument's registered name and its validated value.
@@ -255,14 +261,15 @@ impl CommandResult {
 }
 
 /// What `Commands::command_info` says about one command: a native mod's registered usages, or
-/// vanilla's root command with its aliases resolved (`tp` gives `teleport`).
+/// vanilla's root command, or a mod's alias, with its aliases resolved (`tp` gives `teleport`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct CommandInfo {
     /// The root word, without a slash. For an alias, its target's name.
     pub name: String,
-    /// Vanilla's root commands that redirect to this one (`tp` for `teleport`). Empty for a mod's command.
+    /// Vanilla's root commands that redirect to this one (`tp` for `teleport`), or the aliases a
+    /// mod's command registered (`Command::alias`), sorted.
     pub aliases: Vec<String>,
     /// The usages: a mod's `Command::usage` as it was registered, or vanilla's usages as it prints them.
     pub usages: Vec<String>,

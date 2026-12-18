@@ -63,9 +63,25 @@ without it. It never asks for sudo or administrator rights. It installs:
 - `horizon-server` and `horizon-prepare` in `~/.local/bin` (Windows: added to your PATH);
 - a `game-files` folder for the files you prepare, kept across updates.
 
-Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`). Other systems,
-such as Linux on ARM, build from source: `cargo build --release -p horizon-game --bin horizon-client -p
-horizon-server` and keep both programs in one folder.
+Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`).
+
+On a Linux host without a release archive (for example, ARM64), build from a Git checkout.
+Run these commands at the repository root with Rust installed. The headless engine skips audio
+and controller support, so you don't need the ALSA or udev development packages.
+
+```sh
+cargo build --release --locked -p horizon-server -p horizon-prepare
+cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
+mkdir -p server-bin
+cp target/release/horizon-server target/release/horizon-prepare server-bin/
+cp target/release/horizon-client server-bin/horizon-engine
+./server-bin/horizon-server version
+./server-bin/horizon-engine --help
+```
+
+Keep these three programs together. If you unpacked a source archive without Git metadata,
+set `HORIZON_GAME_BUILD_ID` to the full commit hash of that archive before building.
+You still need the prepared game files in step 2.
 
 On Nix and NixOS, the repository's flake builds `horizon-server` from source and has a
 `services.horizon-server` module: [nix.md](nix.md).
@@ -248,6 +264,12 @@ The defaults are vanilla 26.3's. Unknown keys and values vanilla would refuse ar
 start instead of being ignored. When the game changes a setting itself (`/whitelist on`), the change is copied
 back into `server.toml` when it stops, and your comments are kept. Changes to the file apply at the next
 restart: there is no live reload yet.
+
+For a new world, put a data pack in `<world>/datapacks/` and set `level-type = "example:skylands"` under
+`[properties]` to select its `data/example/worldgen/world_preset/skylands.json`. Use `initial-enabled-packs`
+to set pack order (later packs win) and `initial-disabled-packs` to leave packs out, unless the world
+already has a `datapacks.json` selection. A missing preset falls back to `minecraft:normal` when vanilla
+is enabled. Changing `level-type` does not change an existing world's generator.
 
 ### Operators' commands: `admin_feedback_to_ops`
 
@@ -1264,10 +1286,13 @@ the edge keeps that approximate light: a known limitation, by design.
 **Saves and stops.** The autosave and `save-all` bring no region home: the server thread writes what no region holds
 and the level's own files (`level.dat`, the border, forced chunks, maps, scores), and each region writes its own
 chunks, entities, players' files and raids on its thread at the end of its next tick, through each region file's
-lock. A save that fails is logged (`the autosave failed`) and tried again; it never stops the server. `stop` brings
-no region home either: each region stops between two ticks, its players leave, are saved and sent away there, and
-it writes its own part with its chunks on disk, while the server thread does the same for what it holds. A save that writes none of the entities in
-memory logs `regions: save lost entities`: please report it.
+lock. Periodic autosaves return immediately while the regions finish in the background; `save-all` and `save-all flush`
+wait (bounded by `HORIZON_REGION_WATCHDOG_MS`, logging a warning naming any region that timed out) until every active
+resident region has finished writing and flushing that save round, so backups taken once the command succeeds see every
+region's state on disk. A save that fails is logged (`the autosave failed`) and tried again; it never stops the server.
+`stop` brings no region home either: each region stops between two ticks, its players leave, are saved and sent away
+there, and it writes its own part with its chunks on disk, while the server thread does the same for what it holds. A
+save that drops any expected entities logs `regions: save lost entities` with per-entity diagnostics: please report it.
 
 **Native mods** are called on the region that owns the player or chunk a hook is about: a player's packets,
 commands, menus, Input and Sneak events and payloads, their region's block and entity hooks, and `level_tick_pre`

@@ -42,9 +42,10 @@ pub mod world {
 pub mod protocol {
     pub use horizon_protocol::crypto::offline_uuid;
     /// What a server that logs players in on behalf of another (`horizon-server`'s `[proxy]`) speaks: the
-    /// codecs, packets, ids, connection framing, encryption and the account-service hash.
+    /// codecs, packets, ids, connection framing, encryption and the account-service hash; and the
+    /// places a play packet names, for a mod's `connection::ClientboundRewriter`.
     pub use horizon_protocol::{
-        Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, rsa,
+        Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, places, rsa,
     };
     pub use horizon_protocol::{resolve_server_addresses, server_redirect};
 }
@@ -85,6 +86,11 @@ pub mod settings {
     pub use horizon_hooks::settings::{Store, register};
 }
 
+/// Generic sound controls shared with the engine (`horizon_hooks::sound`).
+pub mod sound {
+    pub use horizon_hooks::sound::{mod_audio_gain, set_mod_audio_gain};
+}
+
 /// Settings pages a crate adds to the options screens (docs/layers.md, "Platform registries").
 pub mod pages {
     pub use horizon_hooks::pages::{Act, Label, Page, Place, Row, connect, register};
@@ -110,6 +116,12 @@ pub mod look {
 /// Drawing on the HUD (docs/layers.md, "Platform registries").
 pub mod hud {
     pub use horizon_hooks::hud::{Canvas, Corner, Layer, register};
+}
+
+/// Overlay screens a crate registers: opened from a key mapping, closed to play,
+/// drawn over the world (docs/layers.md, "Platform registries").
+pub mod screens {
+    pub use horizon_hooks::screens::{Canvas, Entry, Host, Key, OverlayScreen, register};
 }
 
 /// Buttons a crate adds to the title screen (docs/layers.md, "Platform registries").

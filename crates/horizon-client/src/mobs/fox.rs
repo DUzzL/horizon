@@ -125,7 +125,7 @@ pub fn can_move(m: &Mob) -> bool {
 }
 /// `EntityReference.getEntity`: the entity a trusted UUID names, in the level.
 fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
-    if w.player.as_ref().is_some_and(|p| p.uuid == uuid) {
+    if w.selected_player().is_some_and(|p| p.uuid == uuid) {
         Some(Who::Player)
     } else {
         w.who_by_uuid(uuid)
@@ -136,9 +136,9 @@ fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
 fn hurt_by(w: &MobWorld, who: Who) -> (Option<Who>, i64) {
     match who {
         // `PlayerView.hurt_by` keeps the 100 ticks `LivingEntity.tick` keeps it.
+        // The player `trusted_who` and `can_defend` read.
         Who::Player => w
-            .player
-            .as_ref()
+            .selected_player()
             .and_then(|p| p.hurt_by)
             .map_or((None, 0), |(by, at)| (Some(by.who()), at)),
         Who::Mob(id) => w
@@ -155,7 +155,7 @@ fn can_defend(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         return false;
     };
     let range = m.attrs.follow_range;
-    let trusted = who == Who::Player && w.player.as_ref().is_some_and(|p| trusts(m, p.uuid));
+    let trusted = who == Who::Player && w.selected_player().is_some_and(|p| trusts(m, p.uuid));
     // `TargetingConditions.test` for combat: never an ally of the fox
     // (`isAlliedTo`, the teams), and the range is scaled by the target's
     // visibility (`testInvisible`), floored at 2 blocks.
@@ -872,33 +872,31 @@ fn has_shelter(m: &Mob, w: &MobWorld) -> bool {
 /// keep watch over (`FoxAlertableEntitiesSelector`).
 fn alertable(m: &Mob, w: &MobWorld) -> bool {
     let (from, id, y) = (m.position, m.id, m.position.y);
-    let mob = w
-        .nearby(from, 12.0, |s: &Seen| {
-            s.id != id
-                && (s.position.y - y).abs() <= 6.0
-                && {
-                    // `TargetingConditions.testInvisible`: the range shrinks
-                    // with visibility, floor 2.
-                    let range = if s.has_effect("invisibility") {
-                        2.0
-                    } else {
-                        12.0
-                    };
-                    m.distance_sqr(s.position) <= range * range
-                }
-                && match s.species {
-                    Species::Fox => false,
-                    Species::Chicken | Species::Rabbit => true,
-                    Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
-                    _ => true,
-                }
-        })
-        .next()
-        .is_some();
+    let mob = w.any_nearby(from, 12.0, |s: &Seen| {
+        s.id != id
+            && (s.position.y - y).abs() <= 6.0
+            && {
+                // `TargetingConditions.testInvisible`: the range shrinks
+                // with visibility, floor 2.
+                let range = if s.has_effect("invisibility") {
+                    2.0
+                } else {
+                    12.0
+                };
+                m.distance_sqr(s.position) <= range * range
+            }
+            && match s.species {
+                Species::Fox => false,
+                Species::Chicken | Species::Rabbit => true,
+                Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
+                _ => true,
+            }
+    });
     mob || w.selected_player().is_some_and(|p| {
         p.alive
             && !p.creative
             && !p.spectator
+            && !p.hidden
             && !p.sneaking
             && (p.position.y - y).abs() <= 6.0
             && {
@@ -2322,27 +2320,27 @@ mod consume_tests {
         use crate::mobs::sensor_scan_tests::kind;
         use crate::mobs::world::with_built_test_world;
         use std::sync::Arc;
-        let shade = |world: &mut crate::world::World,
-                     registry: &horizon_world::registry::BlockRegistry| {
-            for cx in -1..=1 {
-                for cz in -1..=1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+        let shade =
+            |world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry| {
+                for cx in -1..=1 {
+                    for cz in -1..=1 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
                 }
-            }
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            world.set(0, 0, 0, stone).unwrap();
-            // Skylight 14 at the fox's head block (0, 2, 0): not the full
-            // sky `canSeeSky` asks for, but bright enough that the animal
-            // walk-target value (magic brightness - 0.5) is not negative.
-            let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
-            let section = Arc::make_mut(&mut chunk.sections[4]);
-            let head = crate::chunk::index(0, 2, 0);
-            section.light = crate::chunk::Light::Full(Box::new(std::array::from_fn(|i| {
-                if i == head { 0xE0 } else { 0 }
-            })));
-        };
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                world.set(0, 0, 0, stone).unwrap();
+                // Skylight 14 at the fox's head block (0, 2, 0): not the full
+                // sky `canSeeSky` asks for, but bright enough that the animal
+                // walk-target value (magic brightness - 0.5) is not negative.
+                let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
+                let section = Arc::make_mut(&mut chunk.sections[4]);
+                let head = crate::chunk::index(0, 2, 0);
+                section.light = crate::chunk::Light::full(&std::array::from_fn(|i| {
+                    if i == head { 0xE0 } else { 0 }
+                }));
+            };
         let mut outcomes = Vec::new();
         if !with_built_test_world(&[], shade, |w, _| {
             for end in [false, true] {
@@ -2395,9 +2393,8 @@ mod seek_shelter_tests {
         // Section 4 is y 0..16: the one the fox stands in.
         let section = Arc::make_mut(&mut chunk.sections[4]);
         let lit = crate::chunk::index(0, 1, 0);
-        section.light = crate::chunk::Light::Full(Box::new(std::array::from_fn(|i| {
-            if i == lit { 0xF0 } else { 0 }
-        })));
+        section.light =
+            crate::chunk::Light::full(&std::array::from_fn(|i| if i == lit { 0xF0 } else { 0 }));
     }
 
     /// A villager of a village whose bell is at (5, 1, 5): the fox's section.
@@ -2470,8 +2467,14 @@ mod seek_shelter_tests {
         if let crate::chunk::Light::Full(lit) = &mut section.light {
             // The shelter test reads at the fox's head block; light both
             // rows it can name from a fox standing at y 1.
-            lit[crate::chunk::index(1, 1, 0)] = 0xE0;
-            lit[crate::chunk::index(1, 2, 0)] = 0xE0;
+            let mut packed = [0u8; 4096];
+            for (i, v) in packed.iter_mut().enumerate() {
+                *v = lit.sky.get(i) << 4 | lit.block.get(i);
+            }
+            packed[crate::chunk::index(1, 1, 0)] = 0xE0;
+            packed[crate::chunk::index(1, 2, 0)] = 0xE0;
+            lit.sky = crate::chunk::NibbleRows::from_high(&packed);
+            lit.block = crate::chunk::NibbleRows::from_low(&packed);
         }
     }
 

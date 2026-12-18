@@ -42,10 +42,10 @@ impl Game<'_> {
         id: i32,
         kind: &str,
         position: [f64; 3],
-        rotation: (f32, f32),
+        rotation: (f32, f32, f32),
         data: i32,
     ) -> bool {
-        let (yaw, pitch) = rotation;
+        let (yaw, pitch, head_yaw) = rotation;
         let id = id as u32;
         let at = Vec3::new(position[0], position[1], position[2]);
         let block = position.map(|v| v.floor() as i32);
@@ -99,7 +99,14 @@ impl Game<'_> {
             }
             self.boats.push(b);
         } else if kind == "minecraft:armor_stand" {
-            self.armor_stands.push(ArmorStand::new(id, at, yaw));
+            let mut stand = ArmorStand::new(id, at, yaw);
+            // LivingEntity.recreateFromPacket: both body samples seed from the
+            // packet's head yaw, independently of the packet's view yaw.
+            stand.body_yaw = head_yaw;
+            stand.previous_body_yaw = head_yaw;
+            stand.head_yaw = head_yaw;
+            stand.previous_head_yaw = head_yaw;
+            self.armor_stands.push(stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
             self.item_frames.push(ItemFrame {
                 attachment_lifetime: Default::default(),
@@ -118,6 +125,7 @@ impl Game<'_> {
                 random: horizon_core::random::EntityRandom::own(
                     horizon_client::random_source::entity(),
                 ),
+                size_answer: None,
             });
         } else if kind == "minecraft:cushion" {
             // BlockAttachedEntity.pos: `BlockPos.containing` of the spawn.
@@ -131,6 +139,7 @@ impl Game<'_> {
                 color: 0,
                 check_interval: 0,
                 custom_name: None,
+                size_answer: None,
             });
         } else if kind == "minecraft:lightning_bolt" {
             self.spawn_remote_bolt(id, position);
@@ -159,6 +168,7 @@ impl Game<'_> {
                 width,
                 height,
                 check_interval: 0,
+                size_answer: None,
             });
         } else if let Some(type_slot) = super::general::general_type_catalog().slot(kind) {
             let uuid = self.persist.uuids.get(&id).copied().unwrap_or([0; 4]);
@@ -175,12 +185,18 @@ impl Game<'_> {
                     previous: at,
                     velocity: Vec3::ZERO,
                     rotation: [yaw, pitch],
+                    previous_rotation: [yaw, pitch],
+                    age: 0,
+                    dimensions_override: None,
+                    render_bounds_override: None,
                     fall_distance: 0.0,
                     payload_version: catalog.payload_version(type_slot),
                     payload_bytes: Vec::new(),
                     custom_name: None,
                     custom_name_visible: false,
                     mount: None,
+                    vehicle_order: 0,
+                    boarding_cooldown: 0,
                     attachment_lifetime: Default::default(),
                     base: Default::default(),
                 });
@@ -194,7 +210,7 @@ impl Game<'_> {
     fn remote_painting_variant(&self, id: i32) -> Option<super::paintings::Variant> {
         let r = self.remote.as_ref()?;
         let name = r.registries.name("minecraft:painting_variant", id)?;
-        self.painting_variants.get(name).cloned()
+        self.painting_variants().get(name).cloned()
     }
 
     /// `handleSetEntityData` for an object: what changes how it looks.
@@ -381,6 +397,12 @@ impl Game<'_> {
         let id = id as u32;
         // The boat the player drives turns here (isLocalInstanceAuthoritative).
         let driven = self.riding.filter(|&id| self.controls_boat(id));
+        use crate::game::entity::Entity as _;
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world: &self.world,
+            binding: self.collision,
+            subject: None,
+        };
         if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             self.boats.update(i, |b| {
                 if Some(id) == driven {
@@ -390,12 +412,15 @@ impl Game<'_> {
                 // the target of the three-tick lerp (`tick_remote_objects`), not
                 // the boat's yaw at once.
                 let _ = yaw;
-                b.on_ground = on_ground;
+                b.set_ground_with_support(&mut scene, on_ground);
             });
-        } else if let Some(i) = self.carts.iter().position(|c| c.id == id)
-            && let Some(yaw) = yaw
-        {
-            self.carts.update(i, |c| c.yaw = yaw);
+        } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
+            self.carts.update(i, |c| {
+                if let Some(yaw) = yaw {
+                    c.yaw = yaw;
+                }
+                c.set_ground_with_support(&mut scene, on_ground);
+            });
         }
     }
 

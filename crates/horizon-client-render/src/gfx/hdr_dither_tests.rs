@@ -97,6 +97,7 @@ fn shown(
             format: hdr.output.format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         hdr.present(queue, &mut encoder, &image, None);
         image
@@ -239,7 +240,7 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     };
     // Software adapters need not preserve the sub-code precision this dither check measures.
     if gpu.0.adapter_info().device_type == wgpu::DeviceType::Cpu {
-        eprintln!("skipped: software adapter");
+        crate::gfx::test_gpu::skip_or_fail("software adapter");
         return;
     }
     let mut hdr = float_hdr(&gpu, Output::Pq);

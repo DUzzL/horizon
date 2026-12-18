@@ -80,7 +80,13 @@ impl Game<'_> {
                 // screen Minecraft set, over whatever was open.
                 self.dialog_open().then(|| self.dialogs.pauses_world()),
                 self.book.as_ref().map(|book| book.pauses_world()),
-                self.screen.is_pause_screen(),
+                if self.screen == Screen::Mod {
+            self.native_replaced_screen
+                .map(|s| s.is_pause_screen())
+                .unwrap_or(false)
+        } else {
+            self.screen.is_pause_screen()
+        },
                 self.win_screen_pauses(),
             )
     }
@@ -150,6 +156,21 @@ impl Game<'_> {
                 }
             }
         }
+    }
+    /// How much of winit's `DeviceEvent::MouseMotion` is the person's motion:
+    /// on X11 a confined pointer grab delivers every raw device event twice,
+    /// once as the grab owner and once as the root-window selection
+    /// (rust-windowing/winit#2846, #3773), so half of the doubled stream is
+    /// the motion. One with no grab, a locked one, or off X11.
+    pub(super) fn device_motion_scale(&self) -> f64 {
+        #[cfg(target_os = "linux")]
+        let x11 = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.xdg_toplevel().is_none());
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
+        confined_grab_motion_scale(self.capture_mode, x11)
     }
     /// `MouseHandler.grabMouse` / `releaseMouse`. Both put the pointer at
     /// the window's centre, so a screen opened from gameplay (inventory,
@@ -243,7 +264,6 @@ impl Game<'_> {
         let warp = |window: &Window| {
             let _ = window.set_cursor_position(centre);
         };
-        let scale = HudBatch::new(size, self.settings.gui_scale_inputs()).scale;
         let was_grabbed = self.captured;
         if self.internal_grab() {
             // Its grab is internal (an agent turns the view with `mouse-move`). A grab the
@@ -305,13 +325,11 @@ impl Game<'_> {
         // the window's centre whenever the pointer's grab state changes, so
         // a screen opened from gameplay starts with the cursor in the middle
         // and the game starts with it away from the screen's last spot.
-        if let Some(pos) = horizon_client::mouse::mouse_position_after_grab_change(
-            capture,
-            was_grabbed,
-            size,
-            scale,
-        ) {
-            self.cursor = pos;
+        if let Some(pos) =
+            horizon_client::mouse::mouse_position_after_grab_change(capture, was_grabbed, size)
+        {
+            let metrics = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+            self.cursor = metrics.project(pos.into());
         }
         if !self.internal_grab() {
             window.set_cursor_visible(!self.captured);
@@ -380,8 +398,16 @@ impl Game<'_> {
             scripted_run: self.scripted_run(),
             keeps_pointer: self.server_packs.prompt.is_some()
                 || self.dialog_open()
-                || self.command_prompt.is_some(),
+                || self.command_prompt.is_some()
+                || screen_keeps_pointer(self.screen, self.native_screen_pointer.grab),
         }
+    }
+    /// Whether `capture(true)` would be refused from the state this game is
+    /// in now: windowless fixtures cannot grab, so their `captured` alone
+    /// cannot tell a screen guard from no window.
+    #[cfg(test)]
+    pub(crate) fn capture_would_be_refused(&self) -> bool {
+        grab_refused(self.grab_guards(true))
     }
     /// `MouseHandler.grabMouse` for vanilla's own callers that grab with no
     /// screen behind them: `LevelLoadingScreen.onClose` (through
@@ -523,6 +549,8 @@ impl Game<'_> {
                 Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
                 Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
                 Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
+                Cursor::ResizeAll => winit::window::CursorIcon::Move,
+                Cursor::Crosshair => winit::window::CursorIcon::Crosshair,
             });
         }
         self.cursor_icon = effective;
@@ -597,6 +625,10 @@ fn grab_sets_miss_time(
         && !grab_refused(grab)
 }
 
+fn screen_keeps_pointer(screen: Screen, mod_grab: bool) -> bool {
+    screen != Screen::Playing && !(screen == Screen::Mod && mod_grab)
+}
+
 /// Whether `MouseHandler.grabMouse` leaves the pointer free.
 fn grab_refused(grab: Grab) -> bool {
     if !grab.capture {
@@ -617,11 +649,22 @@ fn grab_hook_fires(capture: bool, was_grabbed: bool, keyboard_mouse: bool, in_ho
     capture && !was_grabbed && keyboard_mouse && !in_hook
 }
 
+/// The factor from winit's device motion to the person's motion for a grab
+/// `mode`: X11's confined grab is the only one that reports every device event
+/// twice (rust-windowing/winit#2846, #3773).
+fn confined_grab_motion_scale(mode: Option<CursorGrabMode>, x11: bool) -> f64 {
+    if x11 && matches!(mode, Some(CursorGrabMode::Confined)) {
+        0.5
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Grab, grab_hook_fires, grab_refused, grab_sets_miss_time, studio_suppresses_focus_pause,
-        top_screen_pauses,
+        Grab, confined_grab_motion_scale, grab_hook_fires, grab_refused, grab_sets_miss_time,
+        studio_suppresses_focus_pause, top_screen_pauses,
     };
 
     fn grab(
@@ -642,6 +685,25 @@ mod tests {
             scripted_run: false,
             keeps_pointer,
         }
+    }
+
+    #[test]
+    fn inventory_keeps_the_pointer_even_when_gameplay_would_grab_it() {
+        use super::{Screen, screen_keeps_pointer};
+        let refused = |screen, mod_grab| {
+            grab_refused(grab(
+                true,
+                false,
+                true,
+                true,
+                false,
+                screen_keeps_pointer(screen, mod_grab),
+            ))
+        };
+        assert!(!refused(Screen::Playing, false));
+        assert!(refused(Screen::Inventory, false));
+        assert!(refused(Screen::Mod, false));
+        assert!(!refused(Screen::Mod, true));
     }
 
     /// Closing options over the title screen, and a window that never had the
@@ -708,6 +770,28 @@ mod tests {
             true,
             false
         ));
+    }
+
+    /// winit's X11 confined grab doubles every device event
+    /// (rust-windowing/winit#2846, #3773): half of that stream is the person's
+    /// motion, and no other grab is halved.
+    #[test]
+    fn only_x11s_confined_grab_halves_device_motion() {
+        use winit::window::CursorGrabMode;
+        assert_eq!(
+            confined_grab_motion_scale(Some(CursorGrabMode::Confined), true),
+            0.5
+        );
+        for (mode, x11) in [
+            (Some(CursorGrabMode::Confined), false),
+            (Some(CursorGrabMode::Locked), true),
+            (Some(CursorGrabMode::Locked), false),
+            (Some(CursorGrabMode::None), true),
+            (None, true),
+            (None, false),
+        ] {
+            assert_eq!(confined_grab_motion_scale(mode, x11), 1.0, "{mode:?} {x11}");
+        }
     }
 
     #[test]

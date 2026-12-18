@@ -32,9 +32,38 @@ use horizon_shaders::Shadow;
 
 use super::Frame;
 
+/// Classic pack camera origin (shader-packs-spec OQ-10). Walk up to 30,000 blocks on
+/// each horizontal axis before moving its origin. After a horizontal teleport of more
+/// than 1,000 blocks on an axis, snap that axis's origin to a whole multiple of 30,000
+/// so world-anchored pack patterns stay aligned. Never shift altitude.
+fn camera_wrap_offset(origin: DVec3, camera: DVec3, previous: DVec3) -> DVec3 {
+    const RANGE: f64 = 30_000.0;
+    const TELEPORT: f64 = 1_000.0;
+    let axis = |value: f64, prev: f64, offset: f64| {
+        if (value - prev).abs() > TELEPORT {
+            value - value.rem_euclid(RANGE)
+        } else {
+            let local = value - offset;
+            if local.abs() >= RANGE {
+                // A first frame can start many ranges away from the world origin.
+                offset + (local / RANGE).trunc() * RANGE
+            } else {
+                offset
+            }
+        }
+    };
+    DVec3::new(
+        axis(camera.x, previous.x, origin.x),
+        0.0,
+        axis(camera.z, previous.z, origin.z),
+    )
+}
+
 /// What the game passes for the pack's uniforms, beyond what `Frame` carries.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackInputs {
+    /// Crosshair block corner and its particle sprite's atlas layer.
+    pub selected_block: Option<([i32; 3], Option<u32>)>,
     /// `Level.getDayTime`.
     pub day_time: i64,
     /// The interpolated rain and thunder levels, 0..1.
@@ -56,6 +85,9 @@ pub struct PackInputs {
     pub rainfall: f32,
     /// Whether the biome at the camera is known (its chunk is loaded).
     pub biome_known: bool,
+    /// The running native pack's `frame.biome_key` for the biome at the camera: the first
+    /// `[[biomes]]` entry naming it, 0 when none does or the chunk isn't loaded.
+    pub biome_key: u32,
     /// `heldItemId`, `heldItemId2` (item.properties, 5.3) and `heldBlockLightValue(2)`.
     pub held_items: [i32; 2],
     pub held_light: [i32; 2],
@@ -96,6 +128,10 @@ pub struct PackInputs {
     /// `bossBattle`: which boss bar shows, 0 none, 1 custom, 2 the Ender Dragon,
     /// 3 the Wither, 4 a raid.
     pub boss_battle: i32,
+    /// The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y),
+    /// for a Horizon pack's `frame.held_item`; 0 where a hand is empty or no entry names its
+    /// item.
+    pub held_item: [u32; 2],
     /// `lightningBoltPosition`: the last bolt drawn this frame, camera-relative,
     /// with `w` 1, or all zero when none was drawn (see [`lightning_bolt_position`]).
     pub lightning_bolt_position: [f32; 4],
@@ -463,6 +499,7 @@ pub struct FrameUniforms {
     /// carry their smoothing and randoms.
     custom_restart: Option<u64>,
     previous: Option<(glam::DVec3, Mat4, Mat4)>,
+    camera_origin: DVec3,
     wetness: f32,
     eye_smooth: [f32; 2],
     /// `depthtex0` at the screen's centre as last read back, and `centerDepthSmooth`.
@@ -484,6 +521,7 @@ impl Default for FrameUniforms {
             frame: 0,
             custom_restart: None,
             previous: None,
+            camera_origin: DVec3::ZERO,
             wetness: 0.0,
             eye_smooth: [0.0; 2],
             center_depth_raw: None,
@@ -854,6 +892,12 @@ fn smooth(value: f32, target: f32, half_life: f32, dt: f32) -> f32 {
 }
 
 impl FrameUniforms {
+    /// `atlasSize` for a draw: the size of the texture bound to its `texture` (`bound` when a
+    /// pass overrides the block atlas), else the block atlas's size.
+    pub(super) fn atlas_size(&self, bound: Option<[u32; 2]>) -> Value {
+        Value::i(&bound.unwrap_or(self.atlas).map(|side| side as i32))
+    }
+
     /// Forgets the frames before (the previous camera, smoothed values, the clock and the
     /// centre depth), keeping the pack's atlas size and shadow settings.
     pub(super) fn reset_history(&mut self) {
@@ -896,11 +940,15 @@ impl FrameUniforms {
         };
         let (projection, projection_inverse) =
             pack_projection(frame.fov_degrees, aspect, frame.depth_far);
-        let camera = frame.camera.as_vec3();
         let first_frame = self.previous.is_none();
         let (previous_exact, previous_view, previous_projection) =
             self.previous.unwrap_or((frame.camera, view, projection));
-        let previous_camera = previous_exact.as_vec3();
+        // Rebase both frames before converting to f32. A change of origin must not
+        // show up in the motion vector used by the pack's temporal reprojection.
+        let wrap = camera_wrap_offset(self.camera_origin, frame.camera, previous_exact);
+        self.camera_origin = wrap;
+        let camera = (frame.camera - wrap).as_vec3();
+        let previous_camera = (previous_exact - wrap).as_vec3();
         self.previous = Some((frame.camera, view, projection));
         // The camera's whole blocks and the rest, exact however far from the origin.
         let whole = |p: glam::DVec3| p.floor();
@@ -1004,8 +1052,9 @@ impl FrameUniforms {
                 "cameraPositionFract" => fract(frame.camera),
                 "previousCameraPositionInt" => int(previous_exact),
                 "previousCameraPositionFract" => fract(previous_exact),
-                // The camera is the eye in first person.
-                "eyePosition" => v3(frame.eye.as_vec3()),
+                // The camera is the eye in first person; both world-space positions share the
+                // same whole-block origin. Compute the relative offset in doubles.
+                "eyePosition" => v3((frame.eye - wrap).as_vec3()),
                 "relativeEyePosition" => v3((frame.camera - frame.eye).as_vec3()),
                 "playerLookVector" | "playerBodyVector" => v3(look),
                 "firstPersonCamera" => Value::i(&[i32::from(frame.first_person)]),
@@ -1565,6 +1614,12 @@ pub(super) mod initial_history_tests {
             _ => panic!("float uniform expected"),
         }
     }
+    fn int3(u: &FrameUniforms, name: &str) -> [i32; 3] {
+        match u.values[index(name).unwrap()] {
+            Value::I(v) => v,
+            _ => panic!("integer uniform expected"),
+        }
+    }
     /// The bits of a matrix uniform.
     fn bits(u: &FrameUniforms, name: &str) -> [u32; 16] {
         float(u, name).map(f32::to_bits)
@@ -1966,7 +2021,8 @@ pub(super) mod initial_history_tests {
         let camera = float(&u, "cameraPosition");
         let view = float(&u, "gbufferModelView");
         let projection = float(&u, "gbufferProjection");
-        f.camera = DVec3::new(-100.0, 20.0, 40.0);
+        // Stay below the teleport threshold so the origin stays fixed.
+        f.camera = DVec3::new(100.0, 20.0, 40.0);
         f.yaw = 90.0;
         f.pitch = 50.0;
         f.fov_degrees = 100.0;
@@ -1979,6 +2035,175 @@ pub(super) mod initial_history_tests {
             float(&u, "cameraPosition")
         );
     }
+
+    /// Far from the origin `cameraPosition` and `previousCameraPosition` are wrapped by whole
+    /// blocks, so a small step still gives a precise float difference for temporal reprojection
+    /// while `cameraPositionInt`/`Fract` and `eyePosition` keep their meanings.
+    #[test]
+    fn camera_positions_wrap_by_whole_blocks_to_keep_the_previous_frame_delta_precise() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        f.camera = DVec3::new(100_000.25, 64.5, -250_000.125);
+        f.eye = f.camera - DVec3::new(0.5, 0.0, 0.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        assert_eq!(camera[..3], [10_000.25, 64.5, -10_000.125]);
+        assert_eq!(int3(&u, "cameraPositionInt")[..3], [100_000, 64, -250_001]);
+        assert_eq!(
+            int3(&u, "previousCameraPositionInt")[..3],
+            [100_000, 64, -250_001]
+        );
+        let eye = float(&u, "eyePosition");
+        assert_eq!(eye[0], 9999.75);
+        assert_eq!(float(&u, "relativeEyePosition")[0], 0.5);
+        assert_eq!(float(&u, "eyeAltitude")[0], 64.5);
+
+        let delta = DVec3::new(0.02, 0.0, -0.013);
+        f.camera += delta;
+        f.eye += delta;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        let previous = float(&u, "previousCameraPosition");
+        assert_eq!(previous[..3], [10_000.25, 64.5, -10_000.125]);
+        for (axis, expected) in delta.to_array().into_iter().enumerate() {
+            let actual = camera[axis] - previous[axis];
+            assert!(
+                (actual - expected as f32).abs() < 0.0005,
+                "axis {axis}: {actual} != {expected}"
+            );
+        }
+    }
+
+    /// Crossing a wrap boundary shifts the current and previous camera uniforms together, so
+    /// the frame-to-frame difference stays the real movement rather than the wrap period.
+    #[test]
+    fn a_camera_wrap_keeps_the_previous_position_on_the_same_side_of_the_boundary() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        f.camera = DVec3::new(29_999.875, 1600.5, -1536.125);
+        f.eye = f.camera;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [29_999.875, 1600.5, -1536.125]
+        );
+        f.camera.x += 0.25;
+        f.eye = f.camera - DVec3::new(0.5, 1.0, 0.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [0.125, 1600.5, -1536.125]);
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [-0.125, 1600.5, -1536.125]
+        );
+        assert_eq!(float(&u, "eyePosition")[..3], [-0.375, 1599.5, -1536.125]);
+        assert_eq!(float(&u, "eyeAltitude")[0], 1600.5);
+
+        // Walking back across the same line must not move the origin again.
+        f.camera.x -= 0.25;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[0], -0.125);
+    }
+
+    #[test]
+    fn reverse_camera_crossing_preserves_history_at_a_far_negative_wrap() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+
+        // Both world positions round to the same f32 at this distance.
+        f.camera = DVec3::new(0.5, -2000.25, -3_029_999.937_5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[2], -30_000.0 + 0.0625);
+
+        f.camera.z = -3_030_000.062_5;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        let camera = float(&u, "cameraPosition");
+        let previous = float(&u, "previousCameraPosition");
+        assert_eq!(camera[..3], [0.5, -2000.25, -0.0625]);
+        assert_eq!(previous[..3], [0.5, -2000.25, 0.0625]);
+        assert_eq!(camera[2] - previous[2], -0.125);
+        assert_eq!(int3(&u, "cameraPositionInt")[2], -3_030_001);
+        assert_eq!(int3(&u, "previousCameraPositionInt")[2], -3_030_000);
+        assert_eq!(float(&u, "cameraPositionFract")[2], 0.9375);
+        assert_eq!(float(&u, "previousCameraPositionFract")[2], 0.0625);
+    }
+
+    #[test]
+    fn only_per_axis_horizontal_teleports_over_a_thousand_blocks_snap_to_wrap_multiples() {
+        let hud = HudBatch::scratch([800, 450]);
+        let mut f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        // Walk across +30,000 on X so X's origin sits at 30,000 while Z's stays at 0.
+        f.camera = DVec3::new(29_999.75, 1600.0, -10.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        f.camera.x = 30_000.25;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [0.25, 1600.0, -10.5]);
+
+        // Exactly 1,000 on both horizontal axes (diagonal > 1,000) and a large vertical move:
+        // neither axis exceeds 1,000, so both origins stay put.
+        f.camera += DVec3::new(-1_000.0, -3600.0, -1_000.0);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [-999.75, -2000.0, -1_010.5]
+        );
+
+        // Teleport > 1,000 on X only: X snaps back to a whole multiple of 30,000 (0), while Z
+        // moves <= 1,000 and keeps its origin.
+        f.camera += DVec3::new(-1_000.25, 0.0, -500.0);
+        f.eye = f.camera + DVec3::new(0.5, 1.0, -0.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [28_000.0, -2000.0, -1_510.5]
+        );
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [29_000.25, -2000.0, -1_010.5]
+        );
+        assert_eq!(float(&u, "eyePosition")[..3], [28_000.5, -1999.0, -1_511.0]);
+
+        // Teleport > 1,000 on both axes: each snaps to `v - v.rem_euclid(30_000)`, keeping
+        // world-anchored pack patterns aligned to the 30,000-block grid.
+        f.camera = DVec3::new(61_210.25, -2000.0, -2_610.75);
+        f.eye = f.camera + DVec3::new(0.5, 1.0, -0.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(
+            float(&u, "cameraPosition")[..3],
+            [1_210.25, -2000.0, 27_389.25]
+        );
+        assert_eq!(
+            float(&u, "previousCameraPosition")[..3],
+            [-32_000.0, -2000.0, 28_489.5]
+        );
+        assert_eq!(
+            float(&u, "eyePosition")[..3],
+            [1_210.75, -1999.0, 27_388.75]
+        );
+        assert_eq!(int3(&u, "cameraPositionInt"), [61_210, -2000, -2_611]);
+        assert_eq!(
+            int3(&u, "previousCameraPositionInt"),
+            [28_000, -2000, -1_511]
+        );
+
+        f.camera.x += 0.125;
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[0], 1_210.375);
+        assert_eq!(float(&u, "previousCameraPosition")[0], 1_210.25);
+
+        u.reset_history();
+        f.camera = DVec3::new(10.25, 64.0, -10.5);
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "cameraPosition")[..3], [10.25, 64.0, -10.5]);
+        assert_eq!(
+            float(&u, "previousCameraPosition"),
+            float(&u, "cameraPosition")
+        );
+    }
+
     /// Iris 1.11.7 (probe pack, a world saved at game time 5073 and loaded about ten seconds
     /// before): `cloudTime` read 157.98, 160.56 and 163.11, four seconds apart. That is the
     /// clouds' drift at 0.03 blocks a tick, 5266 ticks in.
@@ -2180,11 +2405,15 @@ pub(super) mod initial_history_tests {
     #[ignore = "requires a host GPU; run with --ignored --nocapture"]
     fn core_matrix_inputs_render_provider_values() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
         eprintln!("Core matrix GPU: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(1024.25, 100.5, -2048.75);
@@ -2258,11 +2487,15 @@ pub(super) mod initial_history_tests {
     #[ignore = "daily"]
     fn core_normal_matrix_renders_the_view_rotation() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
         eprintln!("Normal matrix GPU: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         // Facing west (-X), level: view space looks down -Z with +X to the right (north).
@@ -2400,6 +2633,7 @@ pub(super) mod initial_history_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2878,6 +3112,25 @@ pub(super) mod initial_history_tests {
         }
     }
 
+    /// `atlasSize` follows the atlas a draw binds: the shared HUD atlas for entity, hand and
+    /// sky-sprite draws, the block atlas for terrain.
+    #[test]
+    fn atlas_size_follows_the_bound_atlas() {
+        let uniforms = FrameUniforms {
+            atlas: [256, 128],
+            ..FrameUniforms::default()
+        };
+        let size = |v: Value| match v {
+            Value::I(i) => [i[0], i[1]],
+            Value::F(_) => panic!("atlasSize is an ivec2"),
+        };
+        assert_eq!(size(uniforms.atlas_size(None)), [256, 128]);
+        assert_eq!(
+            size(uniforms.atlas_size(Some([4096, 12288]))),
+            [4096, 12288]
+        );
+    }
+
     /// Iris 1.11.7 (probe pack): `ambientLight` is the dimension type's (0.1 in the Nether,
     /// 0.25 in the End), and `playerMood` and `constantMood` both the cave mood.
     #[test]
@@ -2978,6 +3231,7 @@ pub(super) mod initial_history_tests {
             bob: glam::Mat4::IDENTITY,
             spin: glam::Mat4::IDENTITY,
             sky: crate::environment::Sky::default(),
+            celestial_visibility: Default::default(),
             distance: 12.0,
             detail_distance: 12.0,
             world_warp: None,

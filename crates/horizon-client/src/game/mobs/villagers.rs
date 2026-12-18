@@ -9,10 +9,10 @@ use horizon_client::items::ItemStack;
 use horizon_client::{
     gossip::{self, GossipType},
     items::Items,
-    mobs::{Mob, MobType, MobWorld, Seen, Who, spawning::BiomeFacts, villager, villager_brain},
+    mobs::{Mob, MobType, MobWorld, Seen, Who, villager, villager_brain, villager_types::VillagerType},
     stations::StationData,
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::position::BlockPos;
 use horizon_gameplay::villager_level::VillagerLevel;
 use std::{collections::HashSet, sync::Arc};
@@ -89,6 +89,53 @@ impl Game<'_> {
         horizon_gameplay::villagers::try_spawn_iron_golem(self, start)
     }
 
+    /// Every entity box that blocks building, live: the same population
+    /// `GameLevel::building_blocker_boxes` snapshots for `with_level`, from
+    /// the game's own fields instead (a golem check runs mid mob tick, where
+    /// no `GameLevel` exists). The acting player is `self.player`; the other
+    /// players are the building boxes while a guest acts, else the guests'
+    /// block-trigger boxes.
+    fn building_blocker_boxes(&self) -> Vec<Aabb> {
+        let boxed = |(lo, hi): &([f64; 3], [f64; 3])| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+        };
+        let mut boxes: Vec<Aabb> = Vec::new();
+        if !self.spectator() {
+            boxes.extend(self.player.as_ref().map(|p| p.bounds()));
+        }
+        if self.lan_acting.is_some() {
+            boxes.extend(self.lan_building_boxes.boxes(self.dim).iter().map(boxed));
+        } else {
+            boxes.extend(self.lan_block_trigger_boxes().iter().map(boxed));
+        }
+        boxes.extend(self.carts.iter().map(|c| {
+            let p = c.position;
+            Aabb::new(
+                Vec3::new(p.x - 0.49, p.y, p.z - 0.49),
+                Vec3::new(p.x + 0.49, p.y + 0.7, p.z + 0.49),
+            )
+        }));
+        boxes.extend(self.mobs.iter().filter(|m| !m.removed).map(Mob::bounds));
+        boxes.extend(
+            self.armor_stands
+                .iter()
+                .filter(|s| !s.marker)
+                .map(|s| s.bounds()),
+        );
+        boxes.extend(self.boats.iter().map(|b| b.bounds()));
+        boxes.extend(self.crystals.iter().map(|c| c.bounds()));
+        boxes.extend(self.tnts.iter().map(|t| t.bounds()));
+        boxes.extend(
+            self.falling
+                .iter()
+                .map(|f| horizon_client::falling_block::bounds(f.position)),
+        );
+        boxes
+    }
+
     /// `VillagerMakeLove.tryToGiveBirth`: both eat, a free bed within 48
     /// blocks is taken for the child, who is a baby villager of one of
     /// three villager types.
@@ -96,9 +143,27 @@ impl Game<'_> {
         &mut self,
         parent: u32,
         partner: u32,
-        child: Option<([i32; 3], Option<u8>)>,
+        child: Option<([i32; 3], Option<u32>)>,
     ) {
         horizon_gameplay::villagers::villager_birth(self, parent, partner, child);
+    }
+    /// `YieldJobSite`: checks reachability (`canReachPos`) on nearby
+    /// same-profession villagers and hands `POTENTIAL_JOB_SITE` plus walk/look
+    /// targets to a jobless winner.
+    pub(super) fn villager_yield_job_site(
+        &mut self,
+        from: u32,
+        pos: [i32; 3],
+        speed: f32,
+        candidates: &[u32],
+    ) {
+        let mut mobs = self.mobs.lift();
+        #[cfg(test)]
+        super::entity::taken_pass_tests::after_take(self);
+        let w = self.mob_world_base(&[]);
+        villager_brain::apply_yield_job_site(&mut mobs, &w, from, pos, speed, candidates);
+        self.mobs
+            .restore(mobs, horizon_client::join_seq::RestoreOrder::SurvivorsFirst);
     }
     /// `Level.broadcastEntityEvent` of an event whose `handleEntityEvent`
     /// draws particles about the mob (villager 12, 13 and 14, taming 6 and 7,
@@ -268,9 +333,7 @@ impl Game<'_> {
         };
         let (id, kind) = (m.id, m.kind.id.clone());
         let uuid = horizon_client::lan::playerdata::ints_uuid(self.uuid_for(id));
-        let bed = self.world.block(pos[0], pos[1], pos[2]);
-        let bed_exists = self.res.facts().get(bed).name.ends_with("_bed");
-        let problem = self.sleep_problem(bed_exists, false);
+        let problem = self.sleep_problem(pos, false);
         let mut may_continue = None;
         self.native_can_continue_sleeping(uuid, "", &kind, pos, problem, &mut may_continue);
         villager::ext_mut(&mut self.mobs[index]).may_continue_sleeping =
@@ -322,8 +385,11 @@ impl VillagerLevel for Game<'_> {
     fn mob_joined(&mut self, from: usize, natural: bool) {
         self.native_mobs_joined(from, natural);
     }
-    fn biome_facts(&self, x: i32, y: i32, z: i32) -> BiomeFacts {
-        Game::biome_facts(self, x, y, z)
+    fn biome_villager_type(&self, at: [i32; 3]) -> VillagerType {
+        let biome = self
+            .zoomed_biome_id(at)
+            .map_or("minecraft:plains", |id| world_biomes!(self).name(id));
+        self.mob_maps().villager_type(biome)
     }
     fn spawn_mob_raw(&mut self, kind: &str, at: [f64; 3], persistent: bool) -> Option<u32> {
         Game::spawn_mob_raw(self, kind, at, persistent)
@@ -416,6 +482,9 @@ impl VillagerLevel for Game<'_> {
     }
     fn try_spawn_iron_golem(&mut self, start: [i32; 3]) -> bool {
         Game::try_spawn_iron_golem(self, start)
+    }
+    fn building_blocker_boxes(&self) -> Vec<Aabb> {
+        Game::building_blocker_boxes(self)
     }
     fn villager_reputation_of(&self, id: u32, uuid: [i32; 4]) -> i32 {
         Game::villager_reputation_of(self, id, uuid)
@@ -578,6 +647,7 @@ mod birth_tests {
         // The brain has already eaten, selected BED and aged the initiating
         // parent before emitting VillagerBirth; the Game owns the other half.
         game.mobs[0].extra.age = 6000;
+        game.mobs[0].extra.variant = 2;
         game.native_joins_skip();
         game.audio.capture = Some(Vec::new());
         game.lan_entity_events.clear();
@@ -588,7 +658,7 @@ mod birth_tests {
         game.handle_mob_events(vec![MobEvent::VillagerBirth {
             parent,
             partner,
-            child: Some((BED, Some(2))),
+            child: Some((BED, Some(parent))),
         }])
         .unwrap();
         for id in [parent, partner] {

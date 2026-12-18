@@ -76,6 +76,7 @@ pub fn main() -> horizon_client::Result<()> {
             previous: position,
             velocity: Vec3::ZERO,
             on_ground: false,
+            support: Default::default(),
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
@@ -86,6 +87,7 @@ pub fn main() -> horizon_client::Result<()> {
             no_gravity: true,
             vertical_collision: false,
             horizontal_collision: false,
+            size_answer: None,
         };
         output.push_str(f[0]);
         for _ in 0..2 {

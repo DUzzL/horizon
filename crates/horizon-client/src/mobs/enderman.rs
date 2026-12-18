@@ -53,7 +53,7 @@ pub fn stared_at(m: &Mob, w: &MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
     };
-    if !p.alive || super::ai::wears_gaze_disguise(p.head.as_deref(), w) {
+    if !p.alive || p.hidden || super::ai::wears_gaze_disguise(p.head.as_deref(), w) {
         return false;
     }
     let look = p.look;
@@ -399,6 +399,8 @@ impl Goal for FreezeWhenLookedAt {
         }
     }
 }
+/// How long a pending target stays the tick's player: past the aggro time.
+const PENDING_HOLD: i32 = 10;
 /// EndermanLookForPlayerGoal: anger after being stared at for 5 ticks,
 /// teleport away when stared at close up, or towards a far target.
 #[derive(Clone, Debug)]
@@ -413,16 +415,28 @@ impl Goal for LookForPlayer {
         TARGET
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = cx.w.selected_player() else {
-            return false;
-        };
-        self.pending = p.alive
-            && !p.creative
-            && !p.spectator
-            && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
-            && anger_inducing(m, cx.w)
-            // startAggroTargetConditions is forCombat(): in sight (a stare is).
-            && m.sees(cx.w, Who::Player);
+        // `getNearestPlayer(startAggroTargetConditions.range(followDistance),
+        // enderman)`: of every player of the level, the nearest one staring
+        // at it, who becomes the pending target.
+        let at = m.position;
+        let found = cx.w.nearest_player_to_select(m, at, |m, w| {
+            let Some(p) = w.selected_player() else {
+                return false;
+            };
+            p.alive
+                && !p.creative
+                && !p.spectator
+                && !p.hidden
+                && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
+                && anger_inducing(m, w)
+                // startAggroTargetConditions is forCombat(): in sight (a stare is).
+                && m.sees(w, Who::Player)
+        });
+        if let Some(key) = found {
+            // The pending target until the aggro time runs out.
+            cx.w.see_player(m, key, PENDING_HOLD, cx.events);
+        }
+        self.pending = found.is_some();
         self.pending
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -440,6 +454,9 @@ impl Goal for LookForPlayer {
         let Some(p) = cx.w.selected_player().cloned() else {
             return false;
         };
+        if p.hidden {
+            return false;
+        }
         if self.pending {
             if !anger_inducing(m, cx.w) {
                 return false;

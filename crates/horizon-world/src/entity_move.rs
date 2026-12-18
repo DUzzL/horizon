@@ -44,6 +44,11 @@ impl MovementHistory {
         }
         self.records.push_back(record);
     }
+    /// `Entity.removeLatestMovementRecording`: a piston has already applied
+    /// the effects of this movement.
+    pub fn remove_latest(&mut self) {
+        self.records.pop_back();
+    }
     pub fn clear(&mut self) {
         self.records.clear();
     }
@@ -83,6 +88,12 @@ pub trait EntityMoveWorld {
     fn legacy_on_position(&mut self) -> Result<BlockPos, Self::Error>;
     fn block_state(&mut self, p: BlockPos) -> Result<BlockStateId, Self::Error>;
     fn on_ground(&mut self) -> Result<bool, Self::Error>;
+    /// `Entity.touchingUnloadedChunk` at the move's end: `Entity.
+    /// doCheckFallDamage` (the move's fall check) is skipped whole while
+    /// the box, inflated by a block, reaches a chunk that is not loaded.
+    fn touching_unloaded_chunk(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     fn check_fall_damage(
         &mut self,
         dy: f64,
@@ -191,7 +202,7 @@ pub fn move_entity<W: EntityMoveWorld>(
     world.set_collision_flags(flags);
     let p = world.legacy_on_position()?;
     let state = world.block_state(p)?;
-    if world.locally_authoritative()? {
+    if world.locally_authoritative()? && !world.touching_unloaded_chunk()? {
         let grounded = world.on_ground()?;
         world.check_fall_damage(resolved.y, grounded, state, p)?;
     }

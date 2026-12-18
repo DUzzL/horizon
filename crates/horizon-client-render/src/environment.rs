@@ -928,7 +928,7 @@ impl Environment {
         dimension: &str,
         packs: &PackModifiers,
     ) -> Result<Self> {
-        Self::load_dimension_attributes(root, dimension, packs, &Json::Null, None)
+        Self::load_dimension_attributes(root, dimension, packs, &Json::Null, None, None, &[])
     }
 
     /// Builds the data attributes first, then applies the selected resource packs.
@@ -938,6 +938,8 @@ impl Environment {
         packs: &PackModifiers,
         extra: &Json,
         level: Option<&str>,
+        bound: Option<&[&Timeline]>,
+        test_layers: &[&Timeline],
     ) -> Result<Self> {
         let mut json: Json = serde_json::from_slice(
             &root.read(&format!("data/minecraft/dimension_type/{dimension}.json"))?,
@@ -1064,7 +1066,13 @@ impl Environment {
             builder.biome_layer_for(moon_phase);
         }
         let mut ids = Vec::new();
-        timeline_ids(root, &json["timelines"], &mut ids, 0);
+        if let Some(timelines) = bound {
+            for timeline in timelines {
+                builder.timeline_layer(timeline);
+            }
+        } else {
+            timeline_ids(root, &json["timelines"], &mut ids, 0);
+        }
         for id in ids {
             let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", &id));
             let file = format!("data/{namespace}/timeline/{path}.json");
@@ -1088,6 +1096,9 @@ impl Environment {
             && id != "minecraft:the_end";
         if weather {
             builder.weather_layers_with(&rain, &thunder);
+        }
+        for timeline in test_layers {
+            builder.timeline_layer(timeline);
         }
         builder.biome_post_layer(post.values());
         builder.constant_layer(&dimension_post);
@@ -1155,6 +1166,8 @@ impl Environment {
                 &base.packs,
                 attributes,
                 None,
+                None,
+                &[],
             )
             .map_err(|e| log::warn!("dimension {level}: attributes refused: {e}"))
             .ok()
@@ -1186,9 +1199,43 @@ impl Environment {
             &resources.packs,
             extra,
             level,
+            None,
+            &[],
         )
         .map_err(|e| log::warn!("the server's dimension type: attributes refused: {e}"))
         .ok()
+    }
+
+    /// `EnvironmentAttributeSystem.addDefaultLayers` using the open world's
+    /// holders. Test layers follow weather, unlike dimension timelines.
+    pub fn with_timelines(
+        &self,
+        dimension: &Json,
+        timelines: &[&Timeline],
+        test_layers: &[&Timeline],
+    ) -> Result<Self> {
+        self.with_level_timelines(dimension, None, None, timelines, test_layers)
+    }
+
+    /// `with_timelines` with an optional level key and resource-pack overlay.
+    pub fn with_level_timelines(
+        &self,
+        dimension: &Json,
+        level: Option<&str>,
+        packed: Option<&Environment>,
+        timelines: &[&Timeline],
+        test_layers: &[&Timeline],
+    ) -> Result<Self> {
+        let resources = packed.unwrap_or(self);
+        Self::load_dimension_attributes(
+            &resources.source,
+            &self.dimension,
+            &resources.packs,
+            dimension,
+            level,
+            Some(timelines),
+            test_layers,
+        )
     }
 
     /// `EnvironmentAttributeSystem.getValue` of one attribute, or its dimension value without
@@ -1234,8 +1281,22 @@ impl Environment {
         noise: Option<&AttributeMap>,
         full: Option<&AttributeMap>,
     ) -> Option<Value> {
+        self.value_at_post(id, clock, weather, [noise, full], [None; 2])
+    }
+
+    /// `value_at` with the packs' post-process map of each biome over the weather, as the drawn
+    /// environment has it: `[noise, full]` of both.
+    pub fn value_at_post(
+        &self,
+        id: &str,
+        clock: &dyn Fn(&str) -> i64,
+        weather: (f32, f32),
+        biomes: [Option<&AttributeMap>; 2],
+        post: [Option<&AttributeMap>; 2],
+    ) -> Option<Value> {
         let attribute = attribute(id)?;
-        let biome = |full_resolution: bool| if full_resolution { full } else { noise };
+        let biome = |full_resolution: bool| biomes[usize::from(full_resolution)];
+        let post_biome = |full_resolution: bool| post[usize::from(full_resolution)];
         let conditions = Conditions {
             rain: weather.0,
             thunder: weather.1,
@@ -1243,7 +1304,7 @@ impl Environment {
             biome: &biome,
             clock,
             post_blend: None,
-            post_biome: None,
+            post_biome: Some(&post_biome),
         };
         self.system.value(attribute, &conditions)
     }
@@ -1512,6 +1573,64 @@ mod tests {
         let clock = |name: &str| if name == "test:tide" { 0 } else { 6000 };
         let value = environment.value_at("visual/sky_light_factor", &clock, (0.0, 0.0), None, None);
         assert_eq!(value, Some(Value::Float(0.5)));
+    }
+
+    #[test]
+    fn a_datapack_timeline_overrides_the_creaking_night_window() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        // A data pack's timeline in place of the day one: creaking_active is
+        // on from tick 0 to 6000 only, where the built-in day track turns it
+        // on from 12600 to 23400.
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(r#"{"attributes":{},"timelines":["test:cycle"]}"#),
+            ),
+            (
+                "data/test/timeline/cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":0,"value":true},{"ticks":6000,"value":false}]}}}"#,
+                ),
+            ),
+            // A custom dimension type's timeline: on from 12000 to 18000 only.
+            (
+                "data/test/timeline/custom_cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":12000,"value":true},{"ticks":18001,"value":false}]}}}"#,
+                ),
+            ),
+        ]));
+        let environment = Environment::load(&source).unwrap();
+        let at = |environment: &Environment, ticks: i64| {
+            environment.value_at(
+                "gameplay/creaking_active",
+                &|_| ticks,
+                (0.0, 0.0),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            at(&environment, 1000),
+            Some(Value::Bool(true)),
+            "active outside the day window"
+        );
+        assert_eq!(
+            at(&environment, 14_000),
+            Some(Value::Bool(false)),
+            "inactive inside it"
+        );
+        // The same heart in a custom dimension samples that dimension's own
+        // stack, not the overworld's: inactive at 1000, active at 14000.
+        Environment::set_level_attributes(vec![(
+            "test:creaking_custom".to_owned(),
+            serde_json::json!({"timelines": ["test:custom_cycle"]}),
+        )]);
+        let custom = Environment::for_level("test:creaking_custom", &environment);
+        assert_eq!(at(custom, 1000), Some(Value::Bool(false)));
+        assert_eq!(at(custom, 14_000), Some(Value::Bool(true)));
+        Environment::set_level_attributes(Vec::new());
     }
 
     fn overworld() -> Option<Environment> {

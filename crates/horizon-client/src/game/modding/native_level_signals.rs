@@ -180,6 +180,13 @@ impl SignalAccess for ReadLevel<'_, '_> {
 }
 
 impl LevelHost for ReadLevel<'_, '_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        if entity.fields().level != self.level {
+            return None;
+        }
+        self.game.block_entity_data(entity)
+    }
     fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
         self.game.world.block(x, y, z).try_into_api().ok()
     }
@@ -197,6 +204,13 @@ impl LevelHost for ReadLevel<'_, '_> {
     fn block_state_default(&self, block: mod_api::BlockKey) -> Option<mod_api::BlockState> {
         self.game.block_state_default(block)?.try_into_api().ok()
     }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        super::native_hooks::state_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+        )
+    }
     fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
         self.game
             .block_state_string(state.try_into_engine(&()).ok()?)
@@ -212,6 +226,9 @@ impl LevelHost for ReadLevel<'_, '_> {
     }
     fn tags(&self) -> &dyn mod_api::Tags {
         self
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::BlockStates::of(self.game)
     }
     fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
         self.game
@@ -263,5 +280,48 @@ impl LevelHost for ReadLevel<'_, '_> {
     }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::FeatureFlags::new(self.game.enabled_feature_ids().clone())
+    }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        crate::game::machines::native_items::world_has_item_capability(
+            &self.game.world,
+            self.game.pack.assets.registry,
+            Some(self.level),
+            self,
+            pos,
+            side,
+        )
+    }
+    fn collision_shape(&self, pos: [i32; 3]) -> Option<Vec<[f64; 6]>> {
+        super::native_state_shapes::loaded_collision_boxes(
+            &self.game.world,
+            self.game.collision,
+            pos,
+        )
+    }
+    fn face_sturdy(
+        &self,
+        pos: [i32; 3],
+        face: mod_api::BlockFace,
+        support: mod_api::SupportType,
+    ) -> Option<bool> {
+        if !self.game.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return None;
+        }
+        let state = self.game.world.block(pos[0], pos[1], pos[2]);
+        super::native_entity_refs::face_sturdy_in(
+            &self.game.world,
+            self.game.res.behaviours(),
+            self.game.res.collision(),
+            state,
+            pos,
+            face,
+            support,
+        )
+    }
+    fn can_see_sky(&self, pos: [i32; 3]) -> Option<bool> {
+        Some(super::native_viewed_levels::world_can_see_sky(
+            &self.game.world,
+            pos,
+        ))
     }
 }

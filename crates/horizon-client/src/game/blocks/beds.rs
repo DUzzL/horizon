@@ -13,20 +13,35 @@ use horizon_core::geometry::{Aabb, Vec3};
 use horizon_world::registry::BlockStateId;
 
 impl Game<'_> {
-    /// `BedRule.canSleep` of the current dimension's bed rule.
-    pub(super) fn bed_can_sleep_now(&self) -> bool {
-        self.dimension_type()
-            .bed_rule
+    /// `AbstractBedBlock.getBedRule`: the rule of the bed at `state`, which
+    /// `BedBlock` and `StrawBedBlock` each take from their own dimension
+    /// attribute (`bed_rule`, `straw_bed_rule`).
+    pub(super) fn bed_rule_for(
+        &self,
+        state: BlockStateId,
+    ) -> &horizon_world::dimension_type::BedRule {
+        let facts = self.dimension_type();
+        if &*self.res.facts().get(state).name == "minecraft:straw_bed" {
+            &facts.straw_bed_rule
+        } else {
+            &facts.bed_rule
+        }
+    }
+    /// `BedRule.canSleep` of the bed at `pos` in the current dimension.
+    pub(super) fn bed_can_sleep_now(&self, pos: [i32; 3]) -> bool {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        self.bed_rule_for(state)
             .can_sleep
             .test(self.dark_outside())
     }
-    /// What `CanContinueSleepingEvent.getProblem` holds for a sleeper: its bed gone
-    /// (`checkBedExists`), or for a player (`Player.tick`) a bed rule that no longer lets
-    /// them sleep.
-    pub(super) fn sleep_problem(&self, bed_exists: bool, player: bool) -> Option<SleepProblem> {
-        if !bed_exists {
+    /// What `CanContinueSleepingEvent.getProblem` holds for a sleeper in the
+    /// bed whose head is at `head`: its bed gone (`checkBedExists`), or for a
+    /// player (`Player.tick`) a bed rule that no longer lets them sleep.
+    pub(super) fn sleep_problem(&self, head: [i32; 3], player: bool) -> Option<SleepProblem> {
+        let state = self.world.block(head[0], head[1], head[2]);
+        if !self.is_bed(state) {
             Some(SleepProblem::NotPossibleHere)
-        } else if player && !self.bed_can_sleep_now() {
+        } else if player && !self.bed_can_sleep_now(head) {
             Some(SleepProblem::NotPossibleNow)
         } else {
             None
@@ -80,6 +95,9 @@ impl Game<'_> {
     /// level's tick, after the players' packets and sleep ticks, never inside
     /// a guest's turn.
     pub(super) fn free_left_beds(&mut self) {
+        if self.player_beds.is_empty() {
+            return;
+        }
         let dim = self.dim;
         let left: Vec<[i32; 3]> = self
             .player_beds
@@ -100,6 +118,25 @@ impl Game<'_> {
             {
                 log::warn!("could not break the straw bed at {head:?}: {e}");
             }
+        }
+    }
+
+    /// Frees every player-occupied bed tracked for the level in place without
+    /// switching dimensions (used by a worker region at server shutdown).
+    pub(super) fn free_level_player_beds(&mut self) {
+        if self.player_beds.is_empty() {
+            return;
+        }
+        let dim = self.dim;
+        let beds: Vec<[i32; 3]> = self
+            .player_beds
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, head)| *head)
+            .collect();
+        self.player_beds.retain(|(d, _)| *d != dim);
+        for head in beds {
+            self.set_bed_occupied(head, false);
         }
     }
 
@@ -162,6 +199,7 @@ impl Game<'_> {
         };
         shape_top(
             self.outline_boxes_iter(
+                &self.world,
                 self.world.block(at[0], at[1], at[2]),
                 &self.be_anims,
                 at,

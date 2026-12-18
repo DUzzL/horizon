@@ -156,6 +156,12 @@ impl Game<'_> {
         self.send(horizon_protocol::packets::play::Serverbound::SeenAdvancements(closed_screen()));
     }
     pub(super) fn open_advancements(&mut self, from_pause: bool) {
+        self.open_advancements_inner(from_pause, false);
+    }
+    pub(super) fn open_advancements_direct(&mut self, from_pause: bool) {
+        self.open_advancements_inner(from_pause, true);
+    }
+    fn open_advancements_inner(&mut self, from_pause: bool, direct: bool) {
         self.load_advancements();
         let tab = self.adv_ui.tab;
         self.adv_ui = AdvUi {
@@ -164,7 +170,11 @@ impl Game<'_> {
             from_pause,
             ..Default::default()
         };
-        self.set_screen(Screen::Advancements);
+        if direct {
+            self.apply_screen_with_mod_book(Screen::Advancements, None);
+        } else {
+            self.set_screen(Screen::Advancements);
+        }
         self.capture(false);
     }
     pub(super) fn close_advancements(&mut self) {
@@ -341,6 +351,7 @@ impl Game<'_> {
         (title, desc, longest + 3.0 + 5.0)
     }
     pub(super) fn draw_advancements(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new(
                 "advancements",
@@ -541,7 +552,7 @@ impl Game<'_> {
         // Done.
         let atlas = &self.gui.atlas;
         let (bx, by) = ((w / 2.0 - 100.0).floor(), h - FOOTER + 6.0);
-        let hover = ui::hovered(self.cursor, bx, by, 200.0, 20.0);
+        let hover = ui::hovered(cursor, bx, by, 200.0, 20.0);
         ui::action_button(
             batch,
             atlas,
@@ -569,10 +580,10 @@ impl Game<'_> {
                 let Some((ty, i)) = tab_type(n) else { continue };
                 let (x, y) = tab_pos(ty, i);
                 let (x, y) = (left + x, top + y);
-                let (cx, cy) = self.cursor;
+                let (cx, cy) = cursor;
                 if cx > x && cx < x + ty.1 && cy > y && cy < y + ty.2 {
                     if let Some(d) = &tree.list[t].display {
-                        ui::tooltip(batch, &self.gui.atlas, &[text_of(&d.title)], self.cursor);
+                        ui::tooltip(batch, &self.gui.atlas, &[text_of(&d.title)], cursor);
                     }
                     break;
                 }
@@ -581,6 +592,7 @@ impl Game<'_> {
     }
     /// `AdvancementTab.tick`, run per frame at the tick rate's pace.
     fn adv_tick_hover(&mut self, view: &View, sx: i32, sy: i32, left: f32, top: f32) {
+        let cursor = self.cursor.input();
         let now = Instant::now();
         let ticks = self
             .adv_ui
@@ -588,8 +600,8 @@ impl Game<'_> {
             .map_or(0.0, |t| (now - t).as_secs_f32() * 20.0)
             .min(5.0);
         self.adv_ui.last_frame = Some(now);
-        let mx = (self.cursor.0 - left - 9.0).floor() as i32;
-        let my = (self.cursor.1 - top - 18.0).floor() as i32;
+        let mx = (cursor.0 - left - 9.0).floor() as i32;
+        let my = (cursor.1 - top - 18.0).floor() as i32;
         let mut hovered = None;
         if mx > 0 && mx < INSIDE_W && my > 0 && my < INSIDE_H {
             for &i in &view.widgets {
@@ -780,6 +792,7 @@ impl Game<'_> {
     }
     /// A left button press or release.
     pub(super) fn advancements_mouse(&mut self, pressed: bool, size: [u32; 2]) {
+        let cursor = self.cursor.input();
         if !pressed {
             self.adv_ui.drag = None;
             self.adv_ui.scrolling = false;
@@ -788,7 +801,7 @@ impl Game<'_> {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (w, h) = (b.width, b.height);
         if ui::hovered(
-            self.cursor,
+            cursor,
             (w / 2.0 - 100.0).floor(),
             h - FOOTER + 6.0,
             200.0,
@@ -805,7 +818,7 @@ impl Game<'_> {
             let Some((ty, i)) = tab_type(n) else { continue };
             let (x, y) = tab_pos(ty, i);
             let (x, y) = (left + x, top + y);
-            let (cx, cy) = self.cursor;
+            let (cx, cy) = cursor;
             if cx > x && cx < x + ty.1 && cy > y && cy < y + ty.2 {
                 // `ClientAdvancements.setSelectedTab(tab, true)`: the packet
                 // goes out before the tab is compared, so a click on the tab
@@ -821,16 +834,17 @@ impl Game<'_> {
                 return;
             }
         }
-        self.adv_ui.drag = Some(self.cursor);
+        self.adv_ui.drag = Some(cursor);
     }
     /// `mouseDragged` with the left button: the first step starts
     /// scrolling, later ones move the tree.
     pub(super) fn advancements_drag(&mut self) {
+        let cursor = self.cursor.input();
         let Some(last) = self.adv_ui.drag else {
             return;
         };
-        let (dx, dy) = (self.cursor.0 - last.0, self.cursor.1 - last.1);
-        self.adv_ui.drag = Some(self.cursor);
+        let (dx, dy) = (cursor.0 - last.0, cursor.1 - last.1);
+        self.adv_ui.drag = Some(cursor);
         if !self.adv_ui.scrolling {
             self.adv_ui.scrolling = true;
             return;

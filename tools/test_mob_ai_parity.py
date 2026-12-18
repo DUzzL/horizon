@@ -80,6 +80,15 @@ def scenarios():
     add('vindicator_spear_close', 120, ['player 1.0 -60 0.5',
                                         'mob minecraft:vindicator 0.5 -60 0.5 270 364 persistent hand=stone_spear*1'],
         'time=18000')
+    # A pillager's crossbow may sit in either hand (`ProjectileUtil.getWeaponHoldingHand`):
+    # the off hand is the weapon hand when the main hand holds something else, and the
+    # main hand wins when both hold crossbows.
+    add('pillager_offhand_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                                  'mob minecraft:pillager 0.5 -60 0.5 0 391 persistent hand=iron_sword*1 offhand=crossbow*1'])
+    add('pillager_both_hands_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                                     'mob minecraft:pillager 0.5 -60 0.5 0 392 persistent hand=crossbow*1 offhand=crossbow*1'])
+    add('pillager_main_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                               'mob minecraft:pillager 0.5 -60 0.5 0 393 persistent hand=crossbow*1'])
     # Drowned in a pool with the player on the shore and in the water.
     add('drowned_pool', 200, ['fill -6 -64 -6 6 -61 6 minecraft:water',
                               'player 9.5 -60 0.5',
@@ -87,6 +96,32 @@ def scenarios():
     add('drowned_pool_swimmer', 200, ['fill -6 -64 -6 6 -61 6 minecraft:water',
                                       'player 3.5 -62 0.5',
                                       'mob minecraft:drowned -3.5 -63 0.5 0 22 persistent'])
+    # Drowned.okTarget by day reads the target's box touching water, not its feet block: a drowned
+    # already swimming in the pool targets a shore player whose feet block is dry grass but whose
+    # box reaches the neighbouring water column (filled to feet level); a player whose box stays
+    # clear of that column is refused, and a player hovering
+    # over a shallow layer (water[level=7]) whose top never reaches its deflated box bottom is
+    # refused too. (A drowned on land would first roll DrownedGoToWaterGoal's random water search,
+    # whose per-tick hit or miss desynchronises the streams before okTarget is ever read.)
+    # Fixed-time dimensions (isBrightOutside) have no harness option: both oracles build one flat
+    # overworld level per run. The touch and surface scenarios stop early: past them the probe's
+    # shore-climb movement (tick 70) and its empty-scan draw count (tick 32) diverge for reasons
+    # outside these predicates, while the refusal itself is decided by the first scans. A glass
+    # block fills the player's feet cell in the shore pair: without it the oracle's water, filled
+    # to feet level, flows west into that cell during setup (the probe does not tick fluids) and
+    # the supposedly dry player is in water on the vanilla side only.
+    add('drowned_shore_touch', 60, ['fill 1 -64 -6 6 -60 6 minecraft:water',
+                                    'block 0 -60 0 minecraft:glass',
+                                    'player 0.9 -60 0.5',
+                                    'mob minecraft:drowned 3.5 -62 0.5 0 501 persistent'])
+    add('drowned_shore_miss', 200, ['fill 1 -64 -6 6 -60 6 minecraft:water',
+                                    'block 0 -60 0 minecraft:glass',
+                                    'player 0.69 -60 0.5',
+                                    'mob minecraft:drowned 3.5 -62 0.5 0 502 persistent'])
+    add('drowned_surface_miss', 30, ['fill 1 -64 -6 6 -62 6 minecraft:water',
+                                     'fill 1 -61 -6 6 -61 6 minecraft:water[level=7]',
+                                     'player 0.9 -59.5 0.5',
+                                     'mob minecraft:drowned 3.5 -63 0.5 0 503 persistent'])
     # Night: undead do not burn, monsters seek darkness.
     add('zombie_night', 200, ['player 10.5 -60 0.5', 'mob minecraft:zombie 0.5 -60 0.5 0 31 persistent'], 'time=18000')
     add('skeleton_day_burn', 120, ['mob minecraft:skeleton 0.5 -60 0.5 0 32 persistent'])
@@ -563,6 +598,25 @@ def scenarios():
     add('villager_golem_panic', 100, ['fill -2 -60 -3 4 -60 4 minecraft:oak_fence', 'fill -1 -60 -2 3 -60 3 minecraft:air',
                                       'player 14.5 -60 0.5'] + golem_callers[:3]
         + ['mob minecraft:zombie 6.5 -60 0.5 90 86 persistent noai'], 'time=18000')
+    # Resting bats hanging over every column the gossip summon can draw
+    # (each caller's start plus/minus 8, plus their wandering room): a
+    # candidate's 1.4-wide box strictly overlaps a bat's 0.5-wide box only
+    # in the bat's
+    # own column, and a bat is there for every candidate, so vanilla
+    # discards all ten attempts and no golem appears
+    # (IronGolem.checkSpawnObstruction's isUnobstructed; a bat is a
+    # LivingEntity, so it blocks building). The bats sit at y=-57.9, pinned
+    # there by Bat.tick while resting: their boxes meet the candidate's top
+    # (feet -60, height 2.7) but clear a villager's head (height 1.95) by
+    # 0.15, and a resting NoAI bat never wakes (customServerAiStep is
+    # AI-only), moves, pushes or is pushed (Bat.isPushable is false and its
+    # pushEntities is empty), so the callers never contact a blocker. Ground
+    # blockers instead put the callers in push contact with the pen, whose
+    # last-ulp float divergence (dense cows, then sparse cows) failed the
+    # scenario before the summon under test.
+    bats = [f'mob minecraft:bat {x + 0.5} -57.9 {z + 0.5} 0 {1000 + i} persistent noai'
+            for i, (x, z) in enumerate((x, z) for x in range(-11, 14) for z in range(-13, 14))]
+    add('villager_golem_blocked', 200, ['player 14.5 -60 0.5'] + golem_callers + bats, 'time=100')
     # Mob.checkDespawn removes disallowed types before persistence/NoAI checks.
     # Keep the non-Peaceful controls and the allowed hostile/neutral exceptions.
     for difficulty in range(4):
@@ -593,6 +647,11 @@ def scenarios():
     add('polar_bear_pillar_snow_ground', 200, ['fill -8 -60 -8 12 -60 8 minecraft:snow', 'block 5 -60 0 minecraft:sand',
                                                'block 5 -59 0 minecraft:snow',
                                                'mob minecraft:polar_bear 0.5 -60 0.5 270 321 persistent'] + BEAR)
+
+    # Warden.hurtServer: a direct player hit beyond five blocks bypasses the
+    # roar. A second hit during the damage cooldown still increases anger.
+    add('warden_hurt_far', 15, ['player 14.5 -60 3.5', 'mob minecraft:warden 0.5 -60 0.5 90 63 digcooldown',
+                                'hurt 3 0', 'hurt 4 0'])
 
     return s
 

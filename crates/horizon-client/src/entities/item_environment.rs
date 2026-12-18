@@ -52,17 +52,75 @@ impl ItemEntity {
         let was_on_fire = self.fire_ticks > 0;
         let blocks_apply = self.health > 0;
         let mut lava_hurt = false;
-        // What the sections around the box may hold, for the three scans below:
-        // every bit once `invulnerable` may have run, as it is lent the level.
-        let mut near = crate::block_contact::contacts_around(world, facts, self.bounds());
+        // One scan of the blocks the item's box touches, for the lava
+        // cauldrons, the fire and the cactus below: each asked for this scan
+        // (and its own deflated ranges) before. The reads are pure, and the
+        // hits below touch no block, so gathering them first changes nothing.
+        let bounds = self.bounds();
+        let fire_box = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+        let cauldron_epsilon = f64::from(1e-5_f32);
+        let cauldron_box = bounds.deflate(Vec3::new(
+            cauldron_epsilon,
+            cauldron_epsilon,
+            cauldron_epsilon,
+        ));
+        let range = |b: Aabb| {
+            (
+                (
+                    b.min_position().x.floor_i32(),
+                    b.min_position().y.floor_i32(),
+                    b.min_position().z.floor_i32(),
+                ),
+                (
+                    b.max_position().x.floor_i32(),
+                    b.max_position().y.floor_i32(),
+                    b.max_position().z.floor_i32(),
+                ),
+            )
+        };
+        let (fire_lo, fire_hi) = range(fire_box);
+        let (cauldron_lo, cauldron_hi) = range(cauldron_box);
+        let (mut fire_damage, mut cactus, mut cauldron_contacts) = (0.0f32, false, 0usize);
+        // The sections around the box hold none of those blocks: no cell to read.
+        use horizon_items::blocks::contact::{CACTUS, FIRE, LAVA_CAULDRON, SOUL_FIRE};
+        let wanted = FIRE | SOUL_FIRE | CACTUS | LAVA_CAULDRON;
+        let near = crate::block_contact::contacts_around(world, facts, bounds) & wanted != 0;
+        for x in fire_lo.0.min(cauldron_lo.0)..=fire_hi.0.max(cauldron_hi.0) {
+            if !near {
+                break;
+            }
+            for y in fire_lo.1.min(cauldron_lo.1)..=fire_hi.1.max(cauldron_hi.1) {
+                for z in fire_lo.2.min(cauldron_lo.2)..=fire_hi.2.max(cauldron_hi.2) {
+                    let bits = facts.contact(world.block(x, y, z)) & wanted;
+                    if bits == 0 {
+                        continue;
+                    }
+                    let in_fire_range = (fire_lo.0..=fire_hi.0).contains(&x)
+                        && (fire_lo.1..=fire_hi.1).contains(&y)
+                        && (fire_lo.2..=fire_hi.2).contains(&z);
+                    let in_cauldron_range = (cauldron_lo.0..=cauldron_hi.0).contains(&x)
+                        && (cauldron_lo.1..=cauldron_hi.1).contains(&y)
+                        && (cauldron_lo.2..=cauldron_hi.2).contains(&z);
+                    match bits {
+                        FIRE if in_fire_range => fire_damage = fire_damage.max(1.0),
+                        SOUL_FIRE if in_fire_range => fire_damage = fire_damage.max(2.0),
+                        CACTUS if in_fire_range => cactus = true,
+                        LAVA_CAULDRON
+                            if in_cauldron_range && lava_cauldron_contact(bounds, x, y, z) =>
+                        {
+                            cauldron_contacts += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // LavaCauldronBlock.entityInside applies LAVA_IGNITE and then lavaHurt.
         // A cauldron is not a lava fluid, and removed items get no block effects.
         if self.health > 0 && !fire_immune {
-            let contacts = usize::from(fluid == Fluid::Lava)
-                + lava_cauldron_contacts(world, facts, self.bounds(), near);
+            let contacts = usize::from(fluid == Fluid::Lava) + cauldron_contacts;
             if contacts > 0 {
                 self.fire_ticks = self.fire_ticks.max(300);
-                near = u16::MAX;
             }
             // StepBasedCollector coalesces ignition but keeps each lavaHurt.
             for _ in 0..contacts {
@@ -77,10 +135,7 @@ impl ItemEntity {
                 }
             }
         }
-        let fire_damage =
-            crate::motion::environment::fire_contact_gated(world, facts, self.bounds(), near);
         if fire_damage > 0.0 && !fire_immune {
-            near = u16::MAX;
             self.fire_ticks = self.fire_ticks.max(160);
             if can_be_hurt_by(&self.stack, "minecraft:in_fire")
                 && !invulnerable(world, "minecraft:in_fire")
@@ -90,7 +145,7 @@ impl ItemEntity {
         }
         // CactusBlock.entityInside: `entity.hurt(cactus, 1.0)`, a point a tick
         // (an item has no hurt cooldown), unless `canBeHurtBy` skips it.
-        if crate::motion::environment::cactus_contact(world, facts, self.bounds(), near)
+        if cactus
             && can_be_hurt_by(&self.stack, "minecraft:cactus")
             && !invulnerable(world, "minecraft:cactus")
         {

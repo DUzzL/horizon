@@ -8,6 +8,7 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+pub use horizon_platform::server_files::exploits::Exploits;
 pub use horizon_platform::server_files::mob_spawning::{
     MAX_SPAWN_LIMIT, SpawnLimitsConfig, check_despawn_ranges,
 };
@@ -103,20 +104,20 @@ webhook = ""                 # the channel's webhook URL (a secret: anyone with 
 events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if you like
 enabled = true               # false pauses it and keeps the webhook
 
-# Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
-# `ground` the false ground claims of a no-fall or a walk on water; both kick, and neither bans unless ban_after is set.
-# timer and prediction only write logs/anticheat.log until they're trusted. To change it:
+# Horizon's anticheat (docs/anticheat.md) is on: `combat` drops invalid attacks and
+# `ground` drops false ground claims; neither auto-kicks or auto-bans.
+# timer, prediction and blatant only write logs/anticheat.log until configured otherwise. To change it:
 # [anticheat]
-# enabled = true             # false: the server checks only what vanilla's checks
-# alerts = true              # tell online operators (alert_level = 2) in their chat; the console always is
+# enabled = true             # false: the server checks only what vanilla checks
+# alerts = true              # tell online moderators (alert_level = 2) in their chat; the console always is
 # log = "logs/anticheat.log" # every flag, one line each
 # [anticheat.timer]          # a sped-up game: more client ticks than the server's clock allows
 # enabled = true             # false turns this check off
-# setback = 2                # the violation level from which the player is sent back; 0: never
+# mode = "log_only"          # disabled, log_only, alert_only, flag_only, flag_and_temporary_restriction
+# restrict = 2               # the violation level from which temporary restrictions apply; 0: never
 # alert = 5
-# kick = 20
-# decay = 0.02               # violation level lost each second
-# ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
+# decay = 0.05               # violation level lost each second
+# min_samples = 2            # minimum observation-window samples before alerting or restricting
 
 # [antidupe]
 # enabled = true             # record item provenance and report anomalies
@@ -147,6 +148,14 @@ enabled = true               # false pauses it and keeps the webhook
 # monster = 35
 # ambient = 2
 # water_ambient = 5
+
+# Vanilla duplication exploits stay enabled by default (1:1 26.3 parity; docs/server.md).
+# Set any of these to true to disable that duplication path:
+# [exploits]
+# disable_rail_duplication = true
+# disable_carpet_duplication = true
+# disable_gravity_block_duplication = true
+# disable_tnt_duplication = true
 
 # Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
@@ -277,6 +286,9 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[exploits]` (docs/server.md): opt-in vanilla duplication toggles, read by the game; written only when not default.
+    #[serde(default, skip_serializing_if = "Exploits::is_default")]
+    pub exploits: Exploits,
     /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Regions::is_default")]
     pub regions: Regions,
@@ -1016,7 +1028,6 @@ impl Config {
         for (what, path) in [
             ("chat_filter.words_file", words_file),
             ("anticheat.log", self.anticheat.log.as_str()),
-            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -1289,6 +1300,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "exploits",
         "regions",
         "mod_http",
         "proxy",
@@ -2130,10 +2142,10 @@ words_file = \"../a.txt\"
         assert!(Config::default().anticheat.enabled);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[anticheat]"));
         let text =
-            format!("{TEMPLATE}\n[anticheat]\nenabled = true\n[anticheat.timer]\nkick = 20\n");
+            format!("{TEMPLATE}\n[anticheat]\nenabled = true\n[anticheat.timer]\nrestrict = 4\n");
         let c = Config::parse(&text).unwrap();
         assert!(c.anticheat.enabled);
-        assert_eq!(c.anticheat.timer.kick, 20.0);
+        assert_eq!(c.anticheat.timer.restrict, 4.0);
         let off = Config::parse(&format!("{TEMPLATE}\n[anticheat]\nenabled = false\n")).unwrap();
         assert!(!off.anticheat.enabled);
         assert_eq!(Config::parse(&render(&off)).unwrap(), off);
@@ -2275,6 +2287,41 @@ words_file = \"../a.txt\"
         assert!(Config::parse("[entities]\nvillager_lobotomize = 1\n").is_err());
         assert!(Config::parse("[entities]\nvillager_lobotomise = true\n").is_err());
         assert!(Config::parse("[entities]\nvillager_lobotomize_check_interval = 0\n").is_err());
+    }
+
+    #[test]
+    fn exploits_toggles_default_to_vanilla_and_round_trip() {
+        let def = Config::default().exploits;
+        assert!(def.is_default());
+        assert!(!def.disable_rail_duplication);
+        assert!(!def.disable_carpet_duplication);
+        assert!(!def.disable_gravity_block_duplication);
+        assert!(!def.disable_tnt_duplication);
+        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[exploits]"));
+        let rendered_default = render(&Config::default());
+        assert!(
+            !rendered_default.lines().any(|l| l.trim() == "[exploits]"),
+            "{rendered_default}"
+        );
+        let smp = Config::parse(&format!(
+            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\n"
+        ))
+        .unwrap();
+        assert!(!smp.exploits.is_default());
+        assert!(smp.exploits.disable_rail_duplication);
+        assert!(smp.exploits.disable_carpet_duplication);
+        assert!(smp.exploits.disable_gravity_block_duplication);
+        assert!(smp.exploits.disable_tnt_duplication);
+        assert_eq!(Config::parse(&render(&smp)).unwrap(), smp);
+        // Partial section keeps omitted toggles at vanilla false.
+        let partial = Config::parse("[exploits]\ndisable_rail_duplication = true\n").unwrap();
+        assert!(partial.exploits.disable_rail_duplication);
+        assert!(!partial.exploits.disable_carpet_duplication);
+        assert!(!partial.exploits.disable_gravity_block_duplication);
+        assert!(!partial.exploits.disable_tnt_duplication);
+        // Unknown keys and wrong types are refused.
+        assert!(Config::parse("[exploits]\ndisable_rail_duplication = 0\n").is_err());
+        assert!(Config::parse("[exploits]\ndisable_unknown_duplication = true\n").is_err());
     }
 
     #[test]
@@ -2692,19 +2739,13 @@ words_file = \"../a.txt\"
             "C:x.log",
             "C:\\Users\\mc\\x.log",
         ] {
-            for set in [
-                |c: &mut Config, p: &str| c.anticheat.log = p.into(),
-                |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
-            ] {
-                let mut c = Config::default();
-                set(&mut c, bad);
-                let e = c.check().unwrap_err();
-                assert!(e.contains("inside the server folder"), "{bad:?}: {e}");
-            }
+            let mut c = Config::default();
+            c.anticheat.log = bad.into();
+            let e = c.check().unwrap_err();
+            assert!(e.contains("inside the server folder"), "{bad:?}: {e}");
         }
         let mut c = Config::default();
         c.anticheat.log = "logs/anticheat.log".into();
-        c.anticheat.strikes = String::new();
         c.check().unwrap();
     }
 }

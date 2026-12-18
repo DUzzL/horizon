@@ -21,23 +21,36 @@ impl Game<'_> {
             .iter()
             .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
             .filter_map(|tnt| {
-                let distance = ray_box(eye, direction, reach, tnt.bounds())?;
+                let bounds =
+                    self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
+                let distance = ray_box(eye, direction, reach, bounds)?;
                 (distance < reach).then_some((tnt, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// `Player.attack` reaches TNT, but `PrimedTnt.hurtServer` always declines damage.
+    /// `Player.attack` reaches primed TNT, but `PrimedTnt.hurtServer`
+    /// always declines the damage.
     pub(super) fn attack_primed_tnt(&mut self, id: u32) {
         let ((_, scale, _, _), admitted) =
             self.melee_damage_with_admission("minecraft:tnt", false, Some(id));
+        self.attack_nonliving_without_damage("minecraft:tnt", scale, admitted);
+    }
+
+    /// `Player.attack` after the target declines a nonliving hit.
+    pub(super) fn attack_nonliving_without_damage(
+        &mut self,
+        kind: &str,
+        scale: f32,
+        admitted: bool,
+    ) {
         // `Player.onAttack` resets the server's charge even on a refused hit.
         self.attack_ticks = 0;
         if admitted {
             if scale > 0.9 && self.player.as_ref().is_some_and(|p| p.sprinting) {
                 self.play_at_feet("minecraft:entity.player.attack.knockback");
             }
-            self.sweep_decision(scale, false, "minecraft:tnt");
+            self.sweep_decision(scale, false, kind);
             self.play_at_feet("minecraft:entity.player.attack.nodamage");
         }
     }
@@ -138,6 +151,7 @@ impl Game<'_> {
             velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
             fuse,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -147,6 +161,7 @@ impl Game<'_> {
             power: 4.0,
             used_portal: false,
             block_state: None,
+            size_answer: None,
         });
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for primed TNT
@@ -158,8 +173,9 @@ impl Game<'_> {
         let t = &mut self.tnts[i];
         if let Some(fall) = t.check_fall_damage(moved.y) {
             let (id, position, bounds) = (t.id, t.position, t.bounds());
-            self.non_living_fall_on(id, position, bounds, fall);
-            self.post_landing_event(position, bounds, false);
+            let support = t.support.supporting_block;
+            self.non_living_fall_on(id, position, bounds, support, fall);
+            self.post_landing_event(position, support, false);
         }
         let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
@@ -168,7 +184,7 @@ impl Game<'_> {
             blocks,
             &self.loop_context,
             t.position,
-            None,
+            t.support.supporting_block,
         );
         t.velocity = horizon_world::entity_move::scale_by_block_speed(t.velocity, factor);
         self.tnt_piston_block_effects(i, from);
@@ -185,6 +201,7 @@ impl Game<'_> {
             self.collision,
             from,
             None,
+            Some(world_movement!(self)),
         );
         let (to, bounds) = (t.position, t.bounds());
         self.entity_powder_snow_particles(from, to, bounds, known, false);
@@ -213,6 +230,7 @@ impl Game<'_> {
             entities,
         )?;
         let (id, snow) = (t.id, (t.previous, t.position, t.bounds(), t.velocity));
+        let support = t.support.supporting_block;
         // Entity.applyEffectsFromBlocks: TNT is fire immune, so it is never
         // `isOnFire` and its fire ticks are set to `-getFireImmuneTicks()`, 0.
         if let Some(horizon_core::nbt::Tag::Compound(raw)) = self.persist.raw.get_mut(&id)
@@ -222,8 +240,8 @@ impl Game<'_> {
         }
         // Entity.checkFallDamage: fallOn and HIT_GROUND after a fall, during the move.
         if let Some(fall) = landed {
-            self.non_living_fall_on(id, snow.1, snow.2, fall);
-            self.post_landing_event(snow.1, snow.2, false);
+            self.non_living_fall_on(id, snow.1, snow.2, support, fall);
+            self.post_landing_event(snow.1, support, false);
         }
         self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
         // Its move is filed at once, also for one about to explode.
@@ -402,10 +420,11 @@ impl Game<'_> {
         }
         self.mob_by_uuid(uuid).map(|m| (Who::Mob(m), None))
     }
-    /// `TntBlock.useItemOn`: flint and steel or a fire charge primes TNT.
+    /// `TntBlock.useItemOn`: flint and steel, a fire charge, or a stack with `firestarter_light`
+    /// primes TNT.
     pub(super) fn ignite_tnt(&mut self, stack: &ItemStack) -> Result<bool> {
         let item = &*stack.item;
-        if item != "minecraft:flint_and_steel" && item != "minecraft:fire_charge" {
+        if !self.stack_fire_starter(stack) {
             return Ok(false);
         }
         let Some(hit) = self.pick() else {
@@ -445,10 +464,10 @@ impl Game<'_> {
         });
         self.process_level_events()?;
         self.swing_arm();
-        if item == "minecraft:flint_and_steel" {
-            self.damage_held(1);
-        } else {
+        if item == "minecraft:fire_charge" {
             self.consume_held();
+        } else {
+            self.damage_held(1);
         }
         self.award_stat("used", item, 1);
         Ok(true)
@@ -550,6 +569,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 400,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -559,6 +579,7 @@ mod tests {
             power: 4.0,
             used_portal: false,
             block_state: Some(BlockStateId(1)),
+            size_answer: None,
         };
         let raw = Tag::compound([("block_state", Tag::String("audit_missing:block".into()))]);
         for (state, expected) in [
@@ -622,6 +643,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: true,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -630,6 +652,7 @@ mod tests {
             power: 4.0,
             used_portal: false,
             block_state: None,
+            size_answer: None,
         };
         tnt.velocity = bounce_velocity(Direction::Up, tnt.velocity);
         tnt.on_ground = false;
@@ -675,6 +698,7 @@ mod tests {
                 velocity: Vec3::new(1.5, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
@@ -683,6 +707,7 @@ mod tests {
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             };
             let border = bordered.then_some(&border);
             tnt.tick(
@@ -757,6 +782,7 @@ mod tests {
                 velocity: Vec3::new(0.2, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
@@ -765,6 +791,7 @@ mod tests {
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             };
             tnt.tick(
                 &world,
@@ -835,6 +862,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -843,6 +871,7 @@ mod tests {
             power: 4.0,
             used_portal: false,
             block_state: None,
+            size_answer: None,
         };
         tnt.tick(
             &world,
@@ -1000,6 +1029,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -1008,6 +1038,7 @@ mod tests {
             power: 4.0,
             used_portal: false,
             block_state: None,
+            size_answer: None,
         };
         for _ in 0..10 {
             tnt.tick(
@@ -1108,6 +1139,7 @@ mod tests {
                 velocity: Vec3::ZERO,
                 fuse: 80,
                 on_ground: false,
+                support: Default::default(),
                 fall_distance: 3.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
@@ -1115,9 +1147,12 @@ mod tests {
                 guest: None,
                 power: 4.0,
                 block_state: None,
+                size_answer: None,
             };
             let original = Some(to.subtract(from));
-            tnt.apply_effects_from_blocks(&world, &assets, &facts, &collision, from, original);
+            tnt.apply_effects_from_blocks(
+                &world, &assets, &facts, &collision, from, original, None,
+            );
             (tnt.velocity.y, tnt.fall_distance)
         };
         // Four blocks west in one move, through the column: its box ends
@@ -1183,6 +1218,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -1191,6 +1227,7 @@ mod tests {
             power: 4.0,
             used_portal: false,
             block_state: None,
+            size_answer: None,
         };
         let mut tops = Vec::new();
         let mut tnt = primed();

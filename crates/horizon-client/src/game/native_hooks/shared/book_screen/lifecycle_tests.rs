@@ -89,6 +89,7 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
                 block_origin: None,
                 window: 1,
                 block: Some("bound:block".into()),
+                player_equipment: false,
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap(),
@@ -156,6 +157,7 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
                 block_origin: None,
                 window: 1,
                 block: Some("minecraft:stone".into()),
+                player_equipment: false,
                 data: Vec::new(),
                 extra: None,
                 screen: mod_api::Screen {
@@ -167,6 +169,10 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
                     })],
                     inventory_y: 84.0,
                     inventory_x: 8.0,
+                    armor_x: 0.0,
+                    armor_y: 0.0,
+                    offhand_x: 0.0,
+                    offhand_y: 0.0,
                     own_labels: false,
                     own_background: false,
                     recipe_book: Some(key.clone()),
@@ -312,6 +318,28 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             assert_eq!(geometry(game), opened);
             game.reset_book_view();
             assert_eq!(geometry(game), closed);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn blockless_open_native_screen_applies_registered_recipe_book_layout() {
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("bound", Box::new(BoundBookMod))].into();
+    mod_platform::testing::with_mods(mods, || {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            mod_api::__private::resolve_menus(["bound:menu"]).unwrap();
+            game.open_native_screen((i32::MIN, 0, 0), None, 1, "bound:menu", None)
+                .unwrap();
+            let screen = game
+                .mod_screen
+                .as_ref()
+                .expect("registered recipe-book layout applied to blockless menu");
+            assert!(screen.block.is_none());
+            assert_eq!(
+                screen.screen,
+                mod_api::RecipeBookLayout::registered_screen("bound:menu").unwrap()
+            );
         });
     });
 }

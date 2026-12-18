@@ -58,7 +58,7 @@ impl Game<'_> {
     }
 
     /// The type of the vehicle with entity id `id`.
-    fn native_vehicle_kind(&self, id: u32) -> String {
+    pub(in crate::game) fn native_vehicle_kind(&self, id: u32) -> String {
         if let Some(b) = self.boat_object(id) {
             b.entity_type()
         } else if let Some(c) = self.cart_object(id) {
@@ -69,6 +69,8 @@ impl Game<'_> {
             "minecraft:cushion".into()
         } else if let Some(m) = self.mob_object(id) {
             mob_kind(m)
+        } else if self.general_row(id).is_some() {
+            self.target_type(Target::General(id))
         } else if self.armor_stands.iter().any(|a| a.id == id) {
             self.target_type(Target::Stand(id))
         } else if self.others.iter().any(|o| o.id == id) {
@@ -94,7 +96,9 @@ impl Game<'_> {
             return false;
         }
         let kind = match rider {
-            Some(id) => self.mob_object(id).map_or_else(String::new, mob_kind),
+            Some(id) => self
+                .mob_object(id)
+                .map_or_else(|| self.target_type(Target::General(id)), mob_kind),
             None => "minecraft:player".into(),
         };
         let vehicle_kind = self.native_vehicle_kind(vehicle);

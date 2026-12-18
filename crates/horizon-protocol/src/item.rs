@@ -4,7 +4,7 @@
 use crate::{
     Result,
     adapter::ids,
-    buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos},
+    buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos, varint_size},
 };
 use horizon_core::nbt::Tag;
 use std::sync::Arc;
@@ -761,9 +761,11 @@ impl Component {
                 kept().for_each(|h| w.varint(h));
             }
             Self::Stacks(stacks) => {
-                let sent: Vec<_> = stacks.iter().filter(|s| sendable_template(s)).collect();
-                w.varint(sent.len() as i32);
-                sent.into_iter().for_each(|s| Template::write(s, w));
+                w.varint(stacks.iter().filter(|s| sendable_template(s)).count() as i32);
+                stacks
+                    .iter()
+                    .filter(|s| sendable_template(s))
+                    .for_each(|s| Template::write(s, w));
             }
             Self::Fireworks { flight, explosions } => {
                 w.varint(*flight);
@@ -1798,22 +1800,41 @@ fn read_stack(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
         }
     }
     let removed = read_removed(r, negative)?;
-    let mut patch = Writer::new();
-    patch.varint(added.len() as i32);
-    patch.varint(removed.len() as i32);
-    for ((kind, _), value) in added.iter().zip(&values) {
-        patch.varint(*kind);
-        patch.byte_array(value);
-    }
-    removed.iter().for_each(|kind| patch.varint(*kind));
-    let wire = (!added.is_empty() || !removed.is_empty()).then(|| patch.data.into());
+    // The wire patch is kept only when it is non-empty and no adapter is
+    // renumbering (adapter bytes may still contain older ids; the patch is
+    // rebuilt from normalized values): build it, at its exact size, only then.
+    let wire = if (!added.is_empty() || !removed.is_empty()) && ids::active().is_none() {
+        let capacity = varint_size(added.len() as i32)
+            + varint_size(removed.len() as i32)
+            + added
+                .iter()
+                .zip(&values)
+                .map(|((kind, _), value)| {
+                    varint_size(*kind) + varint_size(value.len() as i32) + value.len()
+                })
+                .sum::<usize>()
+            + removed.iter().map(|kind| varint_size(*kind)).sum::<usize>();
+        let mut patch = Writer {
+            data: Vec::with_capacity(capacity),
+            large_nbt: Vec::new(),
+        };
+        patch.varint(added.len() as i32);
+        patch.varint(removed.len() as i32);
+        for ((kind, _), value) in added.iter().zip(&values) {
+            patch.varint(*kind);
+            patch.byte_array(value);
+        }
+        removed.iter().for_each(|kind| patch.varint(*kind));
+        Some(patch.data.into())
+    } else {
+        None
+    };
     Ok(Some(Stack {
         item,
         count,
         added,
         removed,
-        // Adapter bytes may still contain older ids; rebuild from normalized values.
-        wire: WirePatch(wire.filter(|_| ids::active().is_none())),
+        wire: WirePatch(wire),
     }))
 }
 
@@ -2939,6 +2960,59 @@ mod tests {
         let mut w = Writer::new();
         HashedSlot::write(&hashed, &mut w);
         assert_eq!(w.data, [0]);
+    }
+
+    /// Before 26.3 teleport_randomly has no directional_particles flag: a consumable written for an older
+    /// client loses the last byte of that effect (1.21.8 read a float and then a stray bool and kicked).
+    #[test]
+    fn teleport_randomly_has_no_flag_for_older_clients() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // consumeSeconds 1.0, animation EAT, sound 0, particles, one effect: teleport_randomly 16.0, flag true.
+        let pinned: [u8; 14] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
+        let written = |version: Option<ServerVersion>| {
+            let _down = version.map(|v| ids::renumbering(v.ids().unwrap(), Way::Down));
+            let mut w = Writer::new();
+            Component::Raw(pinned.to_vec()).write(component::CONSUMABLE, &mut w);
+            w.data
+        };
+        assert_eq!(written(None), pinned);
+        let older: [u8; 13] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0];
+        assert_eq!(written(Some(ServerVersion::V1_21_8)), older);
+        assert_eq!(written(Some(ServerVersion::V26_2)), older);
+    }
+    /// A death protection carries the same effect list: written for an older client it loses the teleport flag,
+    /// and read from an older client the flag comes back.
+    #[test]
+    fn a_death_protection_converts_its_teleport_flag_like_a_consumable() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        // Two effects: teleport_randomly 16.0 with the flag, then clear_all_effects.
+        let pinned: [u8; 8] = [2, 3, 0x41, 0x80, 0, 0, 1, 2];
+        let older: [u8; 7] = [2, 3, 0x41, 0x80, 0, 0, 2];
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Down);
+            Component::Raw(pinned.to_vec()).write(component::DEATH_PROTECTION, &mut w);
+        }
+        assert_eq!(w.data, older);
+        let _up = ids::renumbering(ServerVersion::V1_21_8.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&older);
+        let read = Component::read(component::DEATH_PROTECTION, &mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert!(matches!(read, Component::Raw(b) if b == pinned));
+    }
+    /// An older client writes teleport_randomly without the flag: reading its slot adds the flag (true).
+    #[test]
+    fn teleport_randomly_from_an_older_client_gets_the_flag() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let older: [u8; 13] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0];
+        let pinned: [u8; 14] = [0x3f, 0x80, 0, 0, 1, 1, 1, 1, 3, 0x41, 0x80, 0, 0, 1];
+        for version in [ServerVersion::V1_21_8, ServerVersion::V26_2] {
+            let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+            let mut r = Reader::new(&older);
+            let read = Component::read(component::CONSUMABLE, &mut r).unwrap();
+            assert_eq!(r.remaining(), 0);
+            assert!(matches!(read, Component::Raw(b) if b == pinned));
+        }
     }
 
     #[test]

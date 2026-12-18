@@ -50,6 +50,78 @@ fn reads_the_sample_and_keeps_unknown_kinds() {
 }
 
 #[test]
+fn companion_packages_group_under_their_primary() {
+    let mut index = sample();
+    let glow = index.projects.iter_mut().find(|p| p.id == "glow").unwrap();
+    glow.companion_of = Some("coords_hud".into());
+    index.check().unwrap();
+    fn ids<'a>(ps: &[&'a Project]) -> Vec<&'a str> {
+        ps.iter().map(|p| p.id.as_str()).collect()
+    }
+    let hud = index.project("coords_hud").unwrap();
+    assert_eq!(ids(&index.group_of(hud)), ["coords_hud", "glow"]);
+    assert_eq!(ids(&index.companions_of("coords_hud")), ["glow"]);
+    assert!(index.companions_of("glow").is_empty());
+    let glow = index.project("glow").unwrap();
+    assert_eq!(ids(&index.group_of(glow)), ["coords_hud", "glow"]);
+    assert_eq!(index.primary_project(glow).id, "coords_hud");
+    // Written only when set, and read back the same.
+    let text = serde_json::to_string(&index).unwrap();
+    assert!(text.contains("\"companion_of\":\"coords_hud\""), "{text}");
+    assert_eq!(Index::parse(&text).unwrap(), index);
+    assert!(
+        !serde_json::to_string(&sample())
+            .unwrap()
+            .contains("companion_of")
+    );
+
+    let broken = |edit: &dyn Fn(&mut Index)| {
+        let mut index = sample();
+        edit(&mut index);
+        index.check().unwrap_err()
+    };
+    fn set<'a>(id: &'a str, primary: &'a str) -> impl Fn(&mut Index) + 'a {
+        move |i: &mut Index| {
+            i.projects
+                .iter_mut()
+                .find(|p| p.id == id)
+                .unwrap()
+                .companion_of = Some(primary.to_string());
+        }
+    }
+    let e = broken(&set("glow", "glow"));
+    assert!(e.contains("its own id"), "{e}");
+    let e = broken(&set("glow", "missing"));
+    assert!(e.contains("not in the index"), "{e}");
+    let e = broken(&set("glow", "Coords"));
+    assert!(e.contains("is not a project id"), "{e}");
+    // No chains (and so no cycles): a companion cannot be a primary.
+    let e = broken(&|i| {
+        set("glow", "cozy")(i);
+        set("cozy", "coords_hud")(i);
+    });
+    assert!(e.contains("itself a companion"), "{e}");
+    // Group membership needs the same publisher on both entries.
+    let e = broken(&|i| {
+        set("glow", "coords_hud")(i);
+        i.projects
+            .iter_mut()
+            .find(|p| p.id == "glow")
+            .unwrap()
+            .owners = vec!["someone".into()];
+    });
+    assert!(e.contains("does not share an owner"), "{e}");
+
+    // A reader drops a link that no longer holds; the package itself stays.
+    let mut index = sample();
+    set("glow", "missing")(&mut index);
+    let parsed = Index::parse(&serde_json::to_string(&index).unwrap()).unwrap();
+    let glow = parsed.project("glow").unwrap();
+    assert_eq!(glow.companion_of, None);
+    assert!(parsed.installable(glow, &glow.versions[0].game).is_some());
+}
+
+#[test]
 fn a_capability_this_build_does_not_know_blocks_only_its_version() {
     // LF whatever the checkout made of it (Git for Windows' core.autocrlf), for the edit below.
     let text = std::fs::read_to_string(fixtures().join("index-v1.json"))
@@ -245,6 +317,127 @@ fn a_modpack_whose_mod_was_left_out_is_left_out_too() {
     assert!(index.project("glow").is_some());
     let cozy = index.left_out.iter().find(|l| l.id == "cozy").unwrap();
     assert!(cozy.reason.contains("not in the index"), "{}", cozy.reason);
+}
+
+#[test]
+fn manifest_requirements_keep_the_declared_version_requirement() {
+    let m = crate::Manifest::parse(
+        "id='user'\nname='User'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n\
+         [dependencies]\nlib='^1.0'\nfoo={version='*',optional=true}",
+    )
+    .unwrap();
+    let reqs = manifest_requirements(&m);
+    assert_eq!(reqs.len(), 1, "optional dependencies are not requirements");
+    assert_eq!(reqs[0].id, "lib");
+    assert!(reqs[0].sha256.is_empty(), "unpinned: no particular file");
+    let req = semver::VersionReq::parse(&reqs[0].version).unwrap();
+    assert!(req.matches(&semver::Version::parse("1.5.0").unwrap()));
+    assert!(!req.matches(&semver::Version::parse("2.0.0").unwrap()));
+}
+
+#[test]
+fn a_mods_unpinned_requirement_needs_a_satisfying_version_in_the_index() {
+    let mut index = sample();
+    index.projects[0].versions[0].dependencies = vec![Requirement {
+        id: "glow".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    let kept = reread(&index);
+    assert!(
+        kept.project("coords_hud").is_some(),
+        "glow 1.0.0 satisfies ^1"
+    );
+    // Short versions like "1" (valid in manifests via `parse_version`) also satisfy "^1".
+    let mut short = index.clone();
+    short
+        .projects
+        .iter_mut()
+        .find(|p| p.id == "glow")
+        .unwrap()
+        .versions[0]
+        .version = "1".into();
+    let kept_short = reread(&short);
+    assert!(
+        kept_short.project("coords_hud").is_some(),
+        "short version 1 satisfies ^1"
+    );
+    kept_short.check().unwrap();
+    assert!(
+        kept.project("coords_hud").unwrap().versions[0]
+            .requires
+            .is_empty(),
+        "mod dependencies stay out of `requires` so older launchers do not drop the mod"
+    );
+    kept.check().unwrap();
+
+    index.projects[0].versions[0].dependencies[0].version = "^9".into();
+    let gone = reread(&index);
+    assert!(gone.project("coords_hud").is_none());
+    assert!(
+        gone.left_out
+            .iter()
+            .any(|l| l.id == "coords_hud"
+                && l.reason.contains("no version in the index satisfies")),
+        "{:?}",
+        gone.left_out
+    );
+    gone.check().unwrap();
+}
+
+#[test]
+fn a_mod_whose_unpinned_dependency_was_left_out_is_left_out_too() {
+    let mut index = sample();
+    index.projects[0].versions[0].dependencies = vec![Requirement {
+        id: "glow".into(),
+        version: "^1".into(),
+        sha256: String::new(),
+    }];
+    index.projects[2].versions[0].file.url = "http://example.org/glow.hshader".into();
+    let index = reread(&index);
+    assert!(index.project("glow").is_none());
+    assert!(
+        index.project("coords_hud").is_none(),
+        "a version naming a left-out dependency goes too"
+    );
+    assert!(
+        index
+            .left_out
+            .iter()
+            .any(|l| l.id == "coords_hud" && l.reason.contains("not in the index")),
+        "{:?}",
+        index.left_out
+    );
+    index.check().unwrap();
+}
+
+#[test]
+fn mod_facts_tolerate_legacy_index_without_dependencies_and_verify_populated_dependencies() {
+    let mut index = sample();
+    let project = &mut index.projects[0];
+    let facts = Facts {
+        id: Some(project.id.clone()),
+        version: Some(project.versions[0].version.clone()),
+        api: project.versions[0].api.clone(),
+        side: project.versions[0].side,
+        capabilities: project.versions[0].capabilities.known().to_vec(),
+        dependencies: vec![Requirement {
+            id: "glow".into(),
+            version: "^1".into(),
+            sha256: String::new(),
+        }],
+        ..Facts::default()
+    };
+    // Legacy index entry (published before `dependencies` existed) leaves it empty: still accepted.
+    assert!(project.versions[0].dependencies.is_empty());
+    facts.matches(project, &project.versions[0]).unwrap();
+
+    // Populated matching `dependencies` passes; mismatched `dependencies` fails.
+    project.versions[0].dependencies = facts.dependencies.clone();
+    facts.matches(project, &project.versions[0]).unwrap();
+
+    project.versions[0].dependencies[0].id = "other_mod".into();
+    assert!(facts.matches(project, &project.versions[0]).is_err());
 }
 
 #[test]

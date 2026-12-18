@@ -26,6 +26,8 @@ use mod_api::{
 pub trait GoalHost {
     /// The handles' epoch: a handle of an earlier world refuses.
     fn epoch(&self) -> Option<WorldEpoch>;
+    /// The attacker's record before resolving the victim, who may be on loan to this tick.
+    fn last_hurt_mob_record(&self, living: mod_api::LivingRef) -> Option<(u32, i32)>;
     /// Whether a merchant lent to this tick remains available to server hooks.
     fn merchant_is_live(&self, mob: &Mob) -> bool;
     /// Read the current offers, including a guest's more recent trade session.
@@ -70,6 +72,7 @@ pub trait GoalHost {
         level: mod_api::LevelRef,
         from: [f64; 3],
         to: [f64; 3],
+        fluids: mod_api::ClipFluid,
     ) -> Option<mod_api::ClipHit>;
     /// Tags of a mob currently lent to the tick.
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>>;

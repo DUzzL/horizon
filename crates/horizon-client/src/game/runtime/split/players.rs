@@ -241,7 +241,10 @@ impl Split<'_> {
         }
         let mut taken = self.others_taken();
         let options = &self.host.options;
-        taken.insert(0, self.p1_name.get(Instant::now(), || options.player_name()));
+        taken.insert(
+            0,
+            self.p1_name.get(Instant::now(), || options.player_name()),
+        );
         for g in self.guests.iter_mut().filter(|g| on_profiles(&g.game)) {
             g.game.ui.options.split_profiles.taken = taken.clone();
         }
@@ -537,7 +540,7 @@ impl Split<'_> {
                 None,
             )
         })?;
-        guest.renderer = Some(build_renderer(
+        let renderer = build_renderer(
             window.clone(),
             true,
             &guest.pack,
@@ -558,7 +561,11 @@ impl Split<'_> {
                 guest.settings.file.int("textureFiltering"),
                 guest.settings.file.int("maxAnisotropyBit"),
             ),
-        )?);
+        )?;
+        guest
+            .dynamic_textures
+            .set_max_side(renderer.max_texture_side());
+        guest.renderer = Some(renderer);
         guest.window = Some(window);
         guest.world_renderer_ready = true;
         guest.keyboard_mouse = false;
@@ -585,10 +592,8 @@ impl Split<'_> {
             let g = &mut self.guests[k];
             g.entered |= g.game.remote.is_some() && g.game.player.is_some();
             // In the world: a pad P1 gave up is this player's for good.
-            if g.entered
-                && let Some(id) = g.pad
-            {
-                self.p1_pad.joined(id);
+            if g.entered {
+                self.owners.entered(g.seat);
             }
             let g = &self.guests[k];
             // A player picking a profile has no connection yet.
@@ -632,11 +637,8 @@ impl Split<'_> {
         // Its seat's look goes back to vanilla's, so the next player on the seat starts clean.
         horizon_hooks::look::engine::reset(guest.seat - 1);
         // Gone before it got into the world: a pad P1 gave up goes back to P1.
-        if !guest.entered
-            && let Some(id) = guest.pad
-        {
-            self.restore_given_up_pad(id);
-        }
+        self.owners.left(guest.seat);
+        self.pad_effects();
         if self.focus > k + 1 {
             self.focus -= 1;
         }

@@ -14,9 +14,8 @@
 @fragment fn fs_oit_entity_accumulate(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return oit_accumulate_fragment(entity_written_color(in, entity_color(in, front)), in.clip);
 }
-// Text keeps its source gain, as fs_entity_unmarked does in the forward pass.
 @fragment fn fs_oit_text_accumulate(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return oit_accumulate_fragment(entity_color(in, front), in.clip);
+    return oit_accumulate_fragment(world_text_color(in, entity_color(in, front)), in.clip);
 }
 // `OIT_ENTITY_SHADOW`.
 @fragment fn fs_oit_shadow_bounds(in: Out) -> @location(0) vec2<f32> {
@@ -48,7 +47,8 @@
 }
 @fragment fn fs_oit_swirl_accumulate(in: Out) -> @location(0) vec4<f32> {
     let color = energy_swirl_base(in);
-    return oit_accumulate_additive(vec4(color.rgb, min(0.99, color.a)), energy_swirl_fog(in), in.clip);
+    let alpha = select(min(0.99, color.a), 1.0, in.overlay == 47u);
+    return oit_accumulate_additive(vec4(color.rgb, alpha), energy_swirl_fog(in), in.clip);
 }
 // `OIT_LIGHTNING` and `OIT_DRAGON_RAYS`: additive (`OIT_ADDITIVE`), the
 // classic fragment's colour (fs_celestial) with the alpha capped.

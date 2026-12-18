@@ -346,7 +346,7 @@ impl Game<'_> {
                 }
             });
         }
-        self.drop_guest_items(gi, dropped);
+        self.drop_guest_items_thrown(gi, dropped);
         Some(result)
     }
 
@@ -1322,7 +1322,7 @@ impl Game<'_> {
         pos: [i32; 3],
         grid: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
-        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos)) {
+        if !self.guest_may_open(conn, "minecraft:crafting", Some(pos), false) {
             return None;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -1451,6 +1451,11 @@ impl Game<'_> {
                     for &s in changed.iter().filter(|&&s| s >= 10) {
                         g.menu_sent[s - 1] = menu.slot(s).cloned();
                     }
+                    // The client agreed to this carried stack too, as
+                    // `answer_click` records: it is the last sent one, so
+                    // the next broadcast's carried sync stays silent
+                    // instead of putting the stale cursor back.
+                    g.sent_carried = Some(g.carried.clone());
                 });
             }
             if let Some(mut observation) = observation {
@@ -1484,7 +1489,8 @@ impl Game<'_> {
             .facts()
             .get(self.world.block(pos[0], pos[1], pos[2]))
             .name;
-        &**name == "minecraft:crafting_table" && g.within_block_range(pos, 4.0)
+        &**name == "minecraft:crafting_table"
+            && g.within_interaction_range(&self.loop_context, pos, 4.0)
     }
 
     /// Guest `gi`'s open window `container` when it is a mod menu type with a
@@ -1645,12 +1651,13 @@ impl Game<'_> {
         for gi in 0..count {
             let host = self.lan.as_ref().unwrap();
             let g = &host.hub.guests[gi];
-            let Some((t, pos)) =
-                g.menu.as_ref().filter(|_| host.hub.here(g)).and_then(|m| {
-                    match (m.mod_type, m.slots) {
-                        (Some(t), Slots::Block(pos)) if t.links.is_some() => Some((t, pos)),
-                        _ => None,
-                    }
+            let Some((t, pos)) = g
+                .menu
+                .as_ref()
+                .filter(|_| host.hub.here(g) && !self.player_tick_canceled(g.conn))
+                .and_then(|m| match (m.mod_type, m.slots) {
+                    (Some(t), Slots::Block(pos)) if t.links.is_some() => Some((t, pos)),
+                    _ => None,
                 })
             else {
                 continue;
@@ -1737,12 +1744,13 @@ impl Game<'_> {
                 return;
             };
             let g = &host.hub.guests[gi];
-            let Some((t, pos)) =
-                g.menu.as_ref().filter(|_| host.hub.here(g)).and_then(|m| {
-                    match (m.mod_type, m.slots) {
-                        (Some(t), Slots::Block(pos)) if t.crafting.is_some() => Some((t, pos)),
-                        _ => None,
-                    }
+            let Some((t, pos)) = g
+                .menu
+                .as_ref()
+                .filter(|_| host.hub.here(g) && !self.player_tick_canceled(g.conn))
+                .and_then(|m| match (m.mod_type, m.slots) {
+                    (Some(t), Slots::Block(pos)) if t.crafting.is_some() => Some((t, pos)),
+                    _ => None,
                 })
             else {
                 continue;
@@ -1780,6 +1788,7 @@ impl Game<'_> {
                     .find(|g| g.conn == c)
                     .is_some_and(|g| {
                         host.hub.here(g)
+                            && !self.player_tick_canceled(c)
                             && !self
                                 .portable_station_valid(g, window)
                                 .unwrap_or_else(|| self.lan_table_valid(g, pos))
@@ -1863,17 +1872,20 @@ impl Game<'_> {
         items.extend((9..36).chain(0..9).map(|i| g.inventory[i].clone()));
         let carried = g.carried.clone();
         let items = items.iter().map(|s| host.hub.stack(s)).collect();
-        let carried = host.hub.stack(&carried);
+        let carried_net = host.hub.stack(&carried);
         host.hub.send_to(
             conn,
             &C::ContainerSetContent(play::ContainerSetContent {
                 container: window,
                 state,
                 items,
-                carried,
+                carried: carried_net,
             }),
         );
-        host.hub.guests.update(gi, |g| g.inventory_told());
+        host.hub.guests.update(gi, |g| {
+            g.inventory_told();
+            g.sent_carried = Some(carried.clone());
+        });
     }
 
     /// The open crafting table's own slots (result and grid) before the
@@ -2479,6 +2491,7 @@ mod recipe_check_tests {
                     size: 3,
                     result: 0,
                 }),
+                player_equipment: false,
             }));
             let mut items = vec![None; 10];
             items[5] = Some(ItemStack::new("minecraft:cobblestone", 1));

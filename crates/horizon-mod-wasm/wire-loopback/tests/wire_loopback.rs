@@ -12,6 +12,27 @@ include!(concat!(env!("OUT_DIR"), "/wire_loopback_hooks.rs"));
 mod boundary {
     include!(concat!(env!("OUT_DIR"), "/wire_host_generated.rs"));
 }
+// `boundary::serve` grows a frame with every hook, and debug builds overflow libtest's default 2 MiB thread stack.
+// Raise it before main, while the process is still single-threaded, so every test thread reads it (the same
+// constructor pattern as horizon-threads' test_game_dir).
+extern "C" fn raise_test_thread_stack() {
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        // SAFETY: runs before main, so no other thread reads the environment.
+        unsafe { std::env::set_var("RUST_MIN_STACK", (16usize << 20).to_string()) };
+    }
+}
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
+#[cfg(target_os = "windows")]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static RAISE_TEST_THREAD_STACK: extern "C" fn() = raise_test_thread_stack;
 /// The generated proxies' refusal reason; the loopback refuses only on its own encode errors.
 fn wasm_call_refusal() -> String {
     "loopback refused".into()
@@ -735,7 +756,13 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
     mod_api::testing::with_mods(Arc::from(mods), || {
         for attack in [0, 1, 2, 3] {
             APPEND_ATTACK.set(attack);
-            let mut changes = vec![EffectTickChange::Heal(f32::from_bits(0x7fc01234))];
+            // The earlier changes a guest must hand back untouched, one of each shape.
+            let mut changes = vec![
+                EffectTickChange::Heal(f32::from_bits(0x7fc01234)),
+                EffectTickChange::StopNavigation,
+                EffectTickChange::SetTarget(Some(holder)),
+            ];
+            let prefix = changes[1..].to_vec();
             let mut keep = true;
             mod_api::dispatch_apply_effect_tick(
                 &World,
@@ -753,15 +780,20 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                 },
             );
             assert!(matches!(changes[0], EffectTickChange::Heal(v) if v.to_bits() == 0x7fc01234));
+            assert_eq!(changes[1..3], prefix);
             if attack == 0 {
                 assert!(!keep);
                 assert_eq!(
-                    &changes[1..],
+                    &changes[3..],
                     &[
                         EffectTickChange::Heal(2.5),
                         EffectTickChange::Hurt("minecraft:wither".into(), 3.),
                         EffectTickChange::Eat(2, 0.25),
-                        EffectTickChange::AddExhaustion(0.5)
+                        EffectTickChange::AddExhaustion(0.5),
+                        EffectTickChange::SetDeltaMovement([0.0, -0.5, 0.25]),
+                        EffectTickChange::StopNavigation,
+                        EffectTickChange::SetTarget(None),
+                        EffectTickChange::SetTarget(Some(holder)),
                     ]
                 );
             } else {
@@ -769,7 +801,7 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
                     keep,
                     "refused prefix must also refuse the public keep writeback"
                 );
-                assert_eq!(changes.len(), 1);
+                assert_eq!(changes.len(), 3);
             }
         }
         APPEND_ATTACK.set(0);
@@ -1395,6 +1427,12 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     use mod_api::*;
+    struct NoopBlockProvider;
+    impl<T: ?Sized> BlockCapabilityProvider<T> for NoopBlockProvider {
+        fn provide(&self, _: &mut dyn ServerHost, _: BlockSide) -> Option<Box<T>> {
+            None
+        }
+    }
     struct Table;
     impl CapabilityProviders for Table {}
     impl BlocksCapabilityProviders for Table {
@@ -1410,9 +1448,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (Some(_), None) => {
                     *index += 1;
                     Some((
-                        BlockProviderOf::EnergyHandler(Arc::new(
-                            |_: &mut dyn ServerHost, _: BlockSide| None::<Box<dyn EnergyHandler>>,
-                        )),
+                        BlockProviderOf::EnergyHandler(Arc::new(NoopBlockProvider)),
                         "test:block",
                         true,
                     ))
@@ -1420,11 +1456,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
                 (None, Some(_)) => {
                     *index += 4;
                     Some((
-                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(
-                            |_: &mut dyn ServerHost, _: BlockSide| {
-                                None::<Box<dyn ResourceHandler<ItemResource>>>
-                            },
-                        )),
+                        BlockProviderOf::ResourceHandlerItemResource(Arc::new(NoopBlockProvider)),
                         "test:plain_block",
                         false,
                     ))

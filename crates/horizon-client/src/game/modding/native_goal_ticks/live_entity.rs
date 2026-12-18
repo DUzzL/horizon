@@ -117,6 +117,26 @@ impl GoalCx<'_, '_> {
         Some(self.entity_mob(entity)?.invulnerable)
     }
 
+    pub(super) fn r_entity_hurt_time(&self, entity: EntityRef) -> Option<i32> {
+        Some(self.entity_mob(entity)?.hurt_time)
+    }
+
+    pub(super) fn r_entity_horizontal_collision(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.horizontal_collision)
+    }
+
+    pub(super) fn r_entity_vertical_collision(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.vertical_collision)
+    }
+
+    pub(super) fn r_entity_vertical_collision_below(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.vertical_collision_below)
+    }
+
+    pub(super) fn r_entity_fall_distance(&self, entity: EntityRef) -> Option<f64> {
+        Some(self.entity_mob(entity)?.fall_distance)
+    }
+
     pub(super) fn r_entity_invulnerable_to_piercing_weapon(
         &self,
         entity: EntityRef,
@@ -298,14 +318,31 @@ impl GoalCx<'_, '_> {
         entity: EntityRef,
         distance: f64,
     ) -> Option<mod_api::ClipHit> {
-        if !(distance.is_finite() && distance >= 0.0) {
+        self.r_entity_pick_with_fluids(entity, distance, false)
+    }
+    pub(super) fn r_entity_pick_with_fluids(
+        &self,
+        entity: EntityRef,
+        distance: f64,
+        include_fluids: bool,
+    ) -> Option<mod_api::ClipHit> {
+        if !distance.is_finite() {
             return None;
         }
         let mob = self.entity_mob(entity)?;
         let from = [mob.position.x, mob.eye_y(), mob.position.z];
-        let look = self.r_entity_view_vector(entity)?;
-        let to = std::array::from_fn(|i| from[i] + look[i] * distance);
+        let look = horizon_world::view_direction::view_vector(mob.head_pitch, mob.head_yaw);
+        let to = [
+            from[0] + look.x * distance,
+            from[1] + look.y * distance,
+            from[2] + look.z * distance,
+        ];
         let level = self.host.level(self.w.level.id())?;
-        self.w.goal_host?.mob_pick(mob, level, from, to)
+        let fluids = if include_fluids {
+            mod_api::ClipFluid::Any
+        } else {
+            mod_api::ClipFluid::None
+        };
+        self.w.goal_host?.mob_pick(mob, level, from, to, fluids)
     }
 }

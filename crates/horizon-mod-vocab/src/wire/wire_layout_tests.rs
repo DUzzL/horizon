@@ -2,6 +2,7 @@
 use super::*;
 use crate::*;
 use horizon_core::nbt::{Compound, JavaString};
+use std::collections::BTreeSet;
 
 pub(super) fn install_layout_resources() {
     let _ = crate::wire::install_resource_access(crate::wire::ResourceAccess {
@@ -248,6 +249,7 @@ fn handle_records_have_declared_field_bytes() {
     fields(ModelRef::from_parts(31, 7).unwrap(), (31u64, 7u32));
     fields(InstanceGroupRef::from_parts(37, 9).unwrap(), (37u64, 9u32));
     fields(RenderPipelineRef::from_parts(41, 5).unwrap(), (41u64, 5u32));
+    fields(RenderTypeRef::from_id(43).unwrap(), (43u64,));
     fields(AttachmentHolder::Entity(entity), (0u32, entity));
     fields(AttachmentHolder::Player(player), (1u32, player));
     fields(
@@ -623,7 +625,11 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
     let named = ItemAttributeModifier::named(
         id("minecraft:luck"),
         AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
-        NamedSlotGroup::new("curios:ring").unwrap(),
+        NamedSlotGroup::new(
+            "curios:ring",
+            Some(BTreeSet::from([EquipmentSlot::OffHand])),
+        )
+        .unwrap(),
     );
     fields(
         named.clone(),
@@ -631,7 +637,13 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
             id("minecraft:luck"),
             AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
             EquipmentSlotGroup::Any,
-            Some(NamedSlotGroup::new("curios:ring").unwrap()),
+            Some(
+                NamedSlotGroup::new(
+                    "curios:ring",
+                    Some(BTreeSet::from([EquipmentSlot::OffHand])),
+                )
+                .unwrap(),
+            ),
         ),
     );
     fields(
@@ -1167,6 +1179,7 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
 
     both_ways(ModelRef(31, 7), (31u64, 7u32));
     both_ways(RenderPipelineRef(41, 5), (41u64, 5u32));
+    both_ways(RenderTypeRef(43), (43u64,));
     both_ways(InstanceGroupRef(37, 9), (37u64, 9u32));
 
     both_ways(ItemKey(1), (1u32,));
@@ -1221,9 +1234,20 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
         },
     ]));
     let before = TEST_CONTROLLERS.replace(Some(table));
-    let controller = TicketController { slot: 1 };
+    let controller = TicketController {
+        slot: 1,
+        registered_id: "",
+    };
     assert_eq!(controller.slot(), 1);
-    both_ways(controller, (1u32,));
+    assert_eq!(controller.id(), "example:pump");
+    both_ways(controller, (1u32, "example:pump".to_string()));
+    // Host decoding still refuses a slot outside the installed table.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut out = Writer::new();
+        out.put(&(7u32, "example:unknown".to_string()));
+        assert!(Reader::decode::<TicketController>(out.bytes()).is_err());
+    }
     TEST_CONTROLLERS.set(before);
 
     let holder = AttachmentHolder::Entity(EntityRef::new(WorldEpoch::new(43), 29));
@@ -1383,6 +1407,9 @@ fn a_node_command_is_its_command_bytes_then_its_node() {
             out.put(&"pay <amount:integer>".to_owned());
             out.put(&3u8);
             out.put(&None::<String>);
+            // Then the alias list (empty) and the secret flag (off).
+            out.put(&Vec::<String>::new());
+            out.put(&false);
         })
     );
     let node = PermissionNode {

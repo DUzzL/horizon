@@ -677,10 +677,17 @@ pub type Held = [Option<crate::items::ItemStack>; 2];
 pub struct Attack {
     /// The attacking entity's id, 0 for none.
     pub attacker: i32,
+    /// The living cause resolved by the level for an explicit source.
+    /// Unlike `player_uuid`, this also identifies guests and non-player mobs.
+    pub living_cause: Option<crate::mobs::Who>,
     /// The projectile delivering this hit, if any (`DamageSource.getDirectEntity`).
     pub projectile: Option<i32>,
     /// Whether that actual projectile extends `AbstractArrow` (including thrown tridents).
     pub projectile_is_arrow: bool,
+    /// `LargeFireball`, not the small fireball that shares its damage type.
+    pub projectile_is_large_fireball: bool,
+    /// An explicit direct entity can be living without being the causing one.
+    pub direct_is_living: bool,
     /// An explicitly supplied direct entity, including 0 for no direct entity.
     /// None uses the normal melee/projectile factory rules.
     pub direct: Option<i32>,
@@ -697,8 +704,11 @@ pub struct Attack {
 /// The attack of a hit nobody started: environment damage, falls, a level built outside a hit.
 pub static NO_ATTACK: Attack = Attack {
     attacker: 0,
+    living_cause: None,
     projectile: None,
     projectile_is_arrow: false,
+    projectile_is_large_fireball: false,
+    direct_is_living: false,
     direct: None,
     position: None,
     projectile_weapon: None,
@@ -1228,6 +1238,7 @@ impl PlayerMotion {
             totem_item: None,
             canceled: false,
             dealt: 0.0,
+            shoulders_to_remove: false,
         };
         if self.client_side {
             return Ok(hit);
@@ -1308,7 +1319,17 @@ impl PlayerMotion {
             knockback: hit.knocked,
             canceled: hit.canceled,
             dealt: hit.dealt,
+            shoulders_to_remove: hit.shoulders_to_remove,
         };
+        // A motion-tick hurt has no Game funnel to respawn at: record the
+        // offset-48 step on the body, for the game to drain the same tick.
+        // Refused and peaceful-zeroed hits record it here too, as vanilla
+        // removes the parrots before either outcome. A Game funnel that
+        // already respawned them clears this again (see
+        // `hurt_player_equipment`).
+        if outcome.shoulders_to_remove {
+            self.shoulder_removal_pending = true;
+        }
         if hit.totem_fired {
             h.totem_used = true;
             h.totem_item = hit.totem_item.take();
@@ -1432,6 +1453,7 @@ impl PlayerMotion {
             totem_item: hit.totem_item.take(),
             canceled: hit.canceled,
             dealt: hit.dealt,
+            shoulders_to_remove: hit.shoulders_to_remove,
         };
         let result = run(
             &mut ServerPlayerCombat::new(
@@ -1455,6 +1477,7 @@ impl PlayerMotion {
         hit.totem_item = environment.totem_item;
         hit.canceled = environment.canceled;
         hit.dealt = environment.dealt;
+        hit.shoulders_to_remove = environment.shoulders_to_remove;
         Ok(result)
     }
     /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
@@ -1565,6 +1588,9 @@ pub(crate) struct Environment<'a> {
     pub(crate) canceled: bool,
     /// The damage `ENTITY_HURT_PLAYER` is told of.
     pub(crate) dealt: f32,
+    /// Set when the hit reaches `removeEntitiesOnShoulder`: the shoulder
+    /// compounds live in the game, which respawns them at that step.
+    pub(crate) shoulders_to_remove: bool,
 }
 /// A hit on a player stopped at `hurtHelmet` ([`PlayerMotion::start_hurt`]): the hit's own
 /// state, which borrows nothing, so the game can run the helmet's wear on its real host.
@@ -1607,11 +1633,18 @@ pub struct PausedHurt {
     totem_item: Option<crate::items::ItemStack>,
     canceled: bool,
     dealt: f32,
+    /// `Player.hurtServer` reached `removeEntitiesOnShoulder` (offset 48):
+    /// the game takes the shoulder parrots off at that step.
+    shoulders_to_remove: bool,
 }
 impl PausedHurt {
     /// What `hurtHelmet` is given, if this hit wears the helmet.
     pub fn helmet_damage(&self) -> Option<f32> {
         self.pending.as_ref()?.helmet_damage()
+    }
+    /// Whether the hit reached `Player.removeEntitiesOnShoulder`.
+    pub fn shoulders_to_remove(&self) -> bool {
+        self.shoulders_to_remove
     }
 }
 /// `LivingEntity.applyItemBlocking` inputs for a raised `BlocksAttacks` item:
@@ -1702,6 +1735,10 @@ pub struct BlockOutcome {
     pub canceled: bool,
     /// The damage `ENTITY_HURT_PLAYER` is told of: past the block and the helmet.
     pub dealt: f32,
+    /// The hit reached `Player.removeEntitiesOnShoulder` (hurtServer offset
+    /// 48, before difficulty scaling): shoulder parrots come off even when
+    /// the hit was refused later or peaceful scaling zeroed it.
+    pub shoulders_to_remove: bool,
 }
 struct MatchedSets;
 impl horizon_world::blocking_rules::TypeMatchWorld for MatchedSets {
@@ -2264,6 +2301,12 @@ impl PlayerHurtWorld for Environment<'_> {
         Ok(self.source.in_tag("minecraft:bypasses_invulnerability"))
     }
     fn remove_shoulders(&mut self, _: &mut State) -> io::Result<()> {
+        // `Player.hurtServer` offset 48: synchronous, after the
+        // invulnerability/ability/dead checks and before difficulty scaling
+        // (offsets 51-107) and `super.hurtServer` (offset 120), so a
+        // peaceful-zeroed or later-refused hit still takes the parrots off.
+        // The compounds are the game's; it respawns them at this step.
+        self.shoulders_to_remove = true;
         Ok(())
     }
     fn scales_with_difficulty(&mut self, _: &mut State) -> io::Result<bool> {

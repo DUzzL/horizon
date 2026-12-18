@@ -66,6 +66,7 @@ fn software_frame(
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let color = texture(
@@ -682,6 +683,7 @@ pub fn render_pack(
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     };
@@ -789,6 +791,7 @@ fn probe_frame(hud: &HudBatch) -> super::Frame<'_> {
         bob: Mat4::IDENTITY,
         spin: Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         distance: 12.0,
         detail_distance: 12.0,
         world_warp: None,
@@ -904,6 +907,14 @@ pub fn render_hud(
             })],
             ..Default::default()
         });
+    }
+    if let Some(store) = &batch.dynamic_store {
+        store.lock().unwrap().apply(
+            &frame.device,
+            &mut uploads,
+            &mut encoder,
+            &batch.dynamic_commands,
+        );
     }
     hud.prepare(&frame.device, &mut uploads, &mut encoder, batch, size);
     uploads.finish(&encoder);

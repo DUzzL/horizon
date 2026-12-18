@@ -32,7 +32,13 @@ impl Launcher {
             && m.error.is_none()
             && m.text.text().is_empty()
         {
-            // Results come in pages: only a last page gives the real count.
+            if let Some(total) = m.total {
+                return trf(
+                    "Search {count} Horizon mods",
+                    &[("count", &total.to_string())],
+                )
+                .into();
+            }
             if m.next_offset.is_some() {
                 return tr("Search Horizon mods").into();
             }
@@ -393,7 +399,7 @@ impl Launcher {
                 .px(px(16.))
                 .py(px(24.))
                 .child(line);
-            return self.glass_mods_more(div().flex().flex_col().child(line), cx);
+            return self.glass_mods_pagination(div().flex().flex_col().child(line), cx);
         }
         let picked = self.mods.picked_project().map(|p| p.id);
         // Registry pages add up behind More: only the rows near the view are built (`cull`).
@@ -476,6 +482,19 @@ impl Launcher {
                     .text_color(tone)
                     .child(tr(support.label()))
             };
+            let mut summary_line = match &p.built_for {
+                Some(target) => format!("{target} · {}", p.summary),
+                None => p.summary.clone(),
+            };
+            if p.source == SourceId::Horizon {
+                let n = browser::horizon::companion_count(&p.id);
+                if n > 0 {
+                    summary_line.push_str(&format!(
+                        " · {}",
+                        trf("{count} companion packages", &[("count", &n.to_string())])
+                    ));
+                }
+            }
             let id = p.id.clone();
             ui::row(
                 SharedString::from(format!("mods-row-{}", p.id)),
@@ -517,12 +536,11 @@ impl Launcher {
                                 },
                             )),
                     )
-                    .child(ui::text(13., FontWeight::NORMAL, 0.6).truncate().child(
-                        match &p.built_for {
-                            Some(target) => format!("{target} · {}", p.summary),
-                            None => p.summary.clone(),
-                        },
-                    )),
+                    .child(
+                        ui::text(13., FontWeight::NORMAL, 0.6)
+                            .truncate()
+                            .child(summary_line),
+                    ),
             )
             .child(right.flex_none())
             .child(action)
@@ -536,27 +554,111 @@ impl Launcher {
             .flex()
             .flex_col()
             .child(rows.column(&scroll, total, 0., |_| false, row));
-        self.glass_mods_more(list, cx)
+        self.glass_mods_pagination(list, cx)
     }
 
-    /// The list's More, under `list` while the source has more pages.
-    fn glass_mods_more(&self, mut list: Div, cx: &mut Context<Self>) -> Div {
+    /// Pagination controls under `list` when results span multiple pages.
+    fn glass_mods_pagination(&self, mut list: Div, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        if let Some(offset) = self.mods.next_offset {
-            let searching = self.mods.searching;
-            list = list.child(
-                div().flex().p(px(8.)).child(
-                    ui::quiet("mods-more", tr("More"), 36., &t)
-                        .when(searching, |d| d.opacity(0.5))
-                        .when(!searching, |d| {
-                            d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.mods_search(offset);
-                                cx.notify();
-                            }))
-                        }),
-                ),
-            );
+        let Some(p) = self.mods.pagination() else {
+            return list;
+        };
+        let searching = self.mods.searching;
+        let current = p.page;
+
+        let prev = ui::quiet("mods-page-prev", tr("Previous"), 32., &t)
+            .when(!p.can_prev, |d| d.opacity(0.4).cursor_default())
+            .when(p.can_prev, |d| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mods_go_page(current.saturating_sub(1));
+                    cx.notify();
+                }))
+            });
+
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .child(prev);
+
+        for item in p.items {
+            match item {
+                PageItem::Ellipsis => {
+                    controls = controls.child(
+                        ui::text(13., FontWeight::NORMAL, 0.45)
+                            .px(px(6.))
+                            .child("…"),
+                    );
+                }
+                PageItem::Page(target) => {
+                    let label = (target + 1).to_string();
+                    let id = SharedString::from(format!("mods-page-{target}"));
+                    if target == current {
+                        controls = controls.child(
+                            div()
+                                .id(id)
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .min_w(px(32.))
+                                .h(px(32.))
+                                .px(px(8.))
+                                .rounded(px(radius::CONTROL))
+                                .bg(ui::paper())
+                                .text_color(ui::on_paper())
+                                .font_family(horizon_theme::glass::FONT)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(label),
+                        );
+                    } else {
+                        controls = controls.child(
+                            ui::quiet(id, label, 32., &t)
+                                .min_w(px(32.))
+                                .px(px(8.))
+                                .when(searching, |d| d.opacity(0.4).cursor_default())
+                                .when(!searching, |d| {
+                                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.mods_go_page(target);
+                                        cx.notify();
+                                    }))
+                                }),
+                        );
+                    }
+                }
+            }
         }
+
+        let next = ui::quiet("mods-page-next", tr("Next"), 32., &t)
+            .when(!p.can_next, |d| d.opacity(0.4).cursor_default())
+            .when(p.can_next, |d| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mods_go_page(current + 1);
+                    cx.notify();
+                }))
+            });
+        controls = controls.child(next);
+
+        let indicator = ui::text(12.5, FontWeight::NORMAL, 0.55)
+            .font_family(theme::MONO)
+            .child(p.indicator);
+
+        list = list.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(white(0.06))
+                .child(controls)
+                .child(indicator),
+        );
         list
     }
 
@@ -564,6 +666,20 @@ impl Launcher {
     fn glass_mod_detail(&mut self, instance: &str, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.theme;
         let p = self.mods.picked_project()?;
+        if p.source != SourceId::Horizon {
+            self.mods_ensure_details(&p);
+        }
+        let details_failed =
+            p.source != SourceId::Horizon && self.mods.browse.details_failed(p.source, &p.id);
+        let deps = if p.source == SourceId::Horizon {
+            browser::horizon::project_dependencies(&p.id)
+        } else {
+            self.mods
+                .browse
+                .cached_details(p.source, &p.id)
+                .map(|d| d.dependencies.clone())
+                .unwrap_or_default()
+        };
         let icon = self.mods_icon(&p, 64.);
         let m = &self.mods;
         let support = m.support(&p);
@@ -591,6 +707,55 @@ impl Launcher {
             .filter(|_| p.source == SourceId::Horizon)
             .map(|lines| lines.join(" · "));
         let registry = about.is_some();
+
+        let remove_warning = entry.as_ref().and_then(|e| {
+            let confirming = m.confirm_remove.as_deref() == Some(e.project.as_str());
+            if !confirming {
+                return None;
+            }
+            let statuses = m.dep_statuses();
+            let idx = m
+                .installed
+                .iter()
+                .position(|x| x.source == e.source && x.project == e.project)?;
+            let req_by = &statuses.get(idx)?.required_by;
+            (!req_by.is_empty()).then(|| {
+                trf(
+                    "Required by {mods}. Removing it may break them.",
+                    &[("mods", &req_by.join(", "))],
+                )
+            })
+        });
+        let deps_section = if !deps.is_empty() {
+            Some(self.glass_detail_dependencies(p.source, &deps, entry.is_some()))
+        } else if details_failed {
+            let retry_project = p.clone();
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui::text(12., FontWeight::NORMAL, 0.55)
+                            .child(tr("Couldn't load dependencies.")),
+                    )
+                    .child(
+                        ui::link(
+                            SharedString::from(format!("mods-detail-retry-deps-{}", p.id)),
+                            tr("Retry"),
+                            &t,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.mods_retry_details(&retry_project);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+        } else {
+            None
+        };
 
         // The action: Remove (then Remove for good), Install or Import, or why not.
         let button: AnyElement = if let Some(e) = &entry {
@@ -656,6 +821,53 @@ impl Launcher {
                 .opacity(0.5)
                 .into_any_element()
         };
+        let part_of = (p.source == SourceId::Horizon)
+            .then(|| browser::horizon::primary_title(&p.id))
+            .flatten();
+        let mut components: Vec<Div> = Vec::new();
+        if p.source == SourceId::Horizon {
+            for c in browser::horizon::companion_projects(&p.id) {
+                let mut right = div().flex_none();
+                if m.entry(&c).is_some() {
+                    right = right.child(
+                        ui::text(13., FontWeight::MEDIUM, ink::FULL)
+                            .text_color(ui::live())
+                            .child(tr("Installed")),
+                    );
+                } else if m.support(&c).installable() {
+                    let known = c.clone();
+                    let install = ui::quiet(
+                        SharedString::from(format!("mods-detail-companion-{}", c.id)),
+                        tr("Install"),
+                        32.,
+                        &t,
+                    )
+                    .when(busy.is_some(), |d| d.opacity(0.5))
+                    .when(busy.is_none(), |d| {
+                        d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.mods_install(InstallRequest::Companion(Box::new(known.clone())));
+                            cx.notify();
+                        }))
+                    })
+                    .into_any_element();
+                    right = right.child(install);
+                }
+                components.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .mt(px(8.))
+                        .child(
+                            ui::text(13., FontWeight::NORMAL, 0.75)
+                                .flex_1()
+                                .min_w_0()
+                                .child(c.title.clone()),
+                        )
+                        .child(right),
+                );
+            }
+        }
         let open = p.clone();
         Some(
             crate::glass::plate(radius::PANEL)
@@ -684,6 +896,12 @@ impl Launcher {
                         .mt(px(4.))
                         .child(by.join(" · ")),
                 )
+                .children(part_of.map(|title| {
+                    ui::text(13., FontWeight::NORMAL, 0.55)
+                        .mt(px(4.))
+                        .child(trf("Part of {title}", &[("title", &title)]))
+                }))
+                .children(components)
                 .children(
                     (p.source == SourceId::Horizon)
                         .then(|| stars(&p.id, &t))
@@ -726,6 +944,13 @@ impl Launcher {
                             &[("count", &super::thousands(p.downloads))],
                         )),
                 )
+                .children(deps_section.map(|d| d.mt(px(16.))))
+                .children(remove_warning.map(|warn| {
+                    ui::text(13., FontWeight::MEDIUM, 1.)
+                        .mt(px(16.))
+                        .text_color(ui::warn())
+                        .child(warn)
+                }))
                 .child(div().mt(px(24.)).child(button))
                 .child(
                     div().flex().justify_center().mt(px(12.)).child(
@@ -752,6 +977,73 @@ impl Launcher {
                     )
                 }),
         )
+    }
+
+    fn glass_detail_dependencies(
+        &self,
+        source: SourceId,
+        deps: &[browser::Dependency],
+        project_installed: bool,
+    ) -> Div {
+        use browser::DependencyKind;
+        let groups = [
+            (DependencyKind::Required, ui::warn()),
+            (DependencyKind::Optional, white(0.6)),
+            (DependencyKind::Incompatible, ui::danger()),
+        ];
+        let has_uninstalled_required = !project_installed
+            && deps.iter().any(|d| {
+                d.kind == DependencyKind::Required && !self.dependency_is_installed(source, &d.id)
+            });
+        let pill = |label: &str, color: Hsla| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(20.))
+                .px(px(7.))
+                .rounded_full()
+                .bg(white(0.08))
+                .child(
+                    ui::text(11., FontWeight::MEDIUM, 1.)
+                        .text_color(color)
+                        .child(label.to_owned()),
+                )
+        };
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(ui::text(12., FontWeight::MEDIUM, 0.55).child(tr("Dependencies")));
+        if has_uninstalled_required {
+            section = section.child(
+                ui::text(12., FontWeight::NORMAL, 0.55)
+                    .child(tr("Required dependencies are installed automatically.")),
+            );
+        }
+        for (kind, color) in groups {
+            for dep in deps.iter().filter(|d| d.kind == kind) {
+                let is_installed = self.dependency_is_installed(source, &dep.id);
+                let label = dep.name.as_deref().unwrap_or(&dep.id).to_owned();
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(ui::text(13., FontWeight::NORMAL, 0.85).child(label))
+                    .child(pill(kind.label(), color));
+                if is_installed {
+                    let (status_label, status_color) = if kind == DependencyKind::Incompatible {
+                        (tr("Installed (conflict)"), ui::danger())
+                    } else {
+                        (tr("Installed"), ui::live())
+                    };
+                    row = row.child(pill(status_label, status_color));
+                }
+                section = section.child(row);
+            }
+        }
+        section
     }
 }
 

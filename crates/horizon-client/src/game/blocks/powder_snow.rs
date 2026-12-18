@@ -42,8 +42,20 @@ impl Game<'_> {
     /// player: `Level.destroyBlock(pos, false)`, which needs `mayInteract`.
     /// A client of a remote server leaves it to the server.
     pub(super) fn powder_snow_melt(&mut self, pos: BlockPos) {
+        self.powder_snow_melt_for(pos, true);
+    }
+    /// The same for a burning non-player (a boat, an armor stand): vanilla's
+    /// unconditional `Entity.mayInteract` is true, and `ServerLevel` restricts
+    /// only players, so the world's border and spawn protection don't stop it.
+    pub(super) fn powder_snow_melt_nonplayer(&mut self, pos: BlockPos) {
+        self.powder_snow_melt_for(pos, false);
+    }
+    fn powder_snow_melt_for(&mut self, pos: BlockPos, player: bool) {
         let at = [pos.x, pos.y, pos.z];
-        if self.remote.is_some() || !self.is_powder_snow(at) || !self.may_interact_at(pos) {
+        if self.remote.is_some()
+            || !self.is_powder_snow(at)
+            || (player && !self.may_interact_at(pos))
+        {
             return;
         }
         self.with_level(|b, level, ticks| b.destroy_block(level, ticks, pos, false));
@@ -84,6 +96,10 @@ impl Game<'_> {
                 1.0,
                 1.0,
             );
+            // `player.playSound(pickupSound)`: the actor's own client played
+            // it from its prediction, so a guest actor is left out of the
+            // resend (see `keep_guest_actor_sound`).
+            self.keep_guest_actor_sound("minecraft:item.bucket.fill_powder_snow");
         }
         self.post_block_game_event("minecraft:fluid_pickup", pos, Some(Who::Player), None);
         let filled = ItemStack::new(filled, 1);

@@ -806,6 +806,7 @@ fn calibrate_fragment_unit(device: &wgpu::Device, queue: &wgpu::Queue) -> Option
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default());
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -1490,19 +1491,21 @@ mod tests {
 }";
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let needed =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         if !adapter.features().contains(needed) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks timestamp queries inside passes");
             return None;
         }
         eprintln!("pass parts on {}", adapter.get_info().name);
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .ok()
+        crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: needed,
+                ..Default::default()
+            },
+        )
     }
 
     /// The pass's median and its parts' medians after 20 timed frames of light, heavy, light2.
@@ -1609,22 +1612,26 @@ mod tests {
     const SIDE: u32 = 64;
 
     fn stats_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let adapter = crate::gfx::test_gpu::adapter()?;
         let needed = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::PIPELINE_STATISTICS_QUERY
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         if adapter.get_info().backend != wgpu::Backend::Vulkan
             || !adapter.features().contains(needed)
         {
+            crate::gfx::test_gpu::skip_or_fail(
+                "adapter lacks Vulkan pipeline statistics and timestamp queries",
+            );
             return None;
         }
         eprintln!("pass counters on {}", adapter.get_info().name);
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .ok()
+        crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: needed,
+                ..Default::default()
+            },
+        )
     }
 
     struct Scene {
@@ -1650,6 +1657,7 @@ mod tests {
                         format,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&Default::default())
             };
@@ -1857,22 +1865,25 @@ mod tests {
     #[ignore = "daily"]
     fn stages_split_a_render_pass_in_a_plain_frame_and_kept_frames_hold_them() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let needed = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         if !adapter.features().contains(needed) {
-            eprintln!("no GPU with timestamps inside passes: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no GPU with timestamps inside passes");
             return;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: needed,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
         let scene = Scene::new(&device);
         let mut timing = PassTiming::new(&device, &queue).unwrap();
@@ -1925,22 +1936,25 @@ mod tests {
     #[ignore = "daily"]
     fn a_reset_leaves_out_the_frame_in_flight_and_records_the_next() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         let needed = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         if !adapter.features().contains(needed) {
-            eprintln!("no GPU with timestamps inside passes: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no GPU with timestamps inside passes");
             return;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: needed,
-            ..Default::default()
-        }))
-        .unwrap();
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: needed,
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
         device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
         let scene = Scene::new(&device);
         let mut timing = PassTiming::new(&device, &queue).unwrap();

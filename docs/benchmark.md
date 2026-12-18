@@ -42,6 +42,8 @@ horizon-client --benchmark standard --render-distance 16
 
 It starts at the title screen, creates the world `horizon-benchmark` (seed 1234, creative; the next run replaces it, and it never touches a world it didn't create), flies the four scenes as above, writes a report to `benchmarks/` in the game folder and quits. `--benchmark village` (or `forest`, `ocean`, `mountain`) flies one scene. For the run only, VSync is off, the frame rate unlimited and the game doesn't pause or slow down without focus; your options are not changed. Your other settings (render distance unless given, graphics, window size) are used as they are, and stored in the report, so compare reports with the same conditions.
 
+The benchmark ignores local keyboard, mouse and gamepad input. Close the game window to stop the run.
+
 ### A fixed trip
 
 `horizon-client --benchmark travel` measures what a spawn-only run cannot: the renderer after travel. GPU culling's slowdown only showed after a few hundred blocks, because section ids and arena pages scramble as chunks unload and reload. The run is deterministic: the same seed, path and speed, with the time frozen at noon and the weather clear (`gamerule advance_time` and `advance_weather` off, `weather clear`, `time 6000`), so two runs, or two machines, are comparable. The player is placed at (-960, 150, -176), the view loads, then the camera flies to (-960, 150, 336) in 32 seconds (512 blocks at 16 blocks per second, pitch 30), reported as phase `travel`. It then holds at the end, waits for the view to load and measures four 4-second `hold` blocks. The report's scenario is `travel` and its `repeats` is 4. Besides the figures of the scenes it has `cpu.<phase>.p50_ms` and `gpu.<phase>.p50_ms` for `travel` and `hold` (the median over the hold blocks), so a regression that grows with travel shows in `hold` against a fresh spawn.
@@ -80,7 +82,7 @@ The report is the [benchmark report format](benchmark-report.md): startup to the
 
 ## Reproduce it
 
-You need Horizon built (`cargo build --release -p horizon-game -p horizon-client-lib --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
+You need Horizon built (`cargo build --release -p horizon-game -p horizon-ctl --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
 
 ```sh
 python3 tools/perf_bench.py --game horizon --label horizon-mine
@@ -172,6 +174,16 @@ python3 tools/mob_tick_compare.py base.json branch.json   # per-phase median del
 ```
 
 A phase whose median moves by more than the run-to-run spread of the same commit (check by running one build three times back to back) is VM noise, not a result. The harness lives in `crates/horizon-client/src/game/mobs/mob_tick_bench.rs` behind the `mob-tick-bench` feature, which no shipped build enables.
+
+### Structure reach microbenchmark
+
+Natural spawning asks which structures reach a position on every attempt (`structures::reaching`, reached from `reaches_in` via `mobs_at`), but neither bench above exercises it: `spawning_bench` stubs `structures_at` and `mob_tick_bench`'s fixture chunks carry no structure references. `structures_reach_bench` drives `reaching` directly over a fixed fixture (a 128-piece fortress, a bastion sharing its start chunk, an unwanted mineshaft and a settled shipwreck) at a fixed position sequence, hashing every reach result: the hash is the outcome gate for a change to the test (`--expect-hash` against a base run's hash), and `--small` (2000 probes, 1 repeat) is the callgrind mode for exact instruction counts. The harness lives in `crates/horizon-client/src/game/administration/structures_bench.rs` behind the `structures-reach-bench` feature, which no shipped build enables.
+
+```sh
+cargo build --locked --release -p horizon-client --example structures_reach_bench --features structures-reach-bench
+./target/release/examples/structures_reach_bench [--small] [--iters N] [--repeats N] [--expect-hash HASH] [--json]
+valgrind --tool=callgrind ./target/release/examples/structures_reach_bench --small
+```
 
 ## Frame pacing
 

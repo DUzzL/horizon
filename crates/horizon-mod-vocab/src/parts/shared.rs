@@ -125,8 +125,7 @@ pub struct Parts {
     /// Separately declared mod recipe types.
     pub(crate) recipe_types: HashMap<Box<str>, usize>,
     /// Serializer IDs, their produced recipe types and retained owners.
-    pub(crate) recipe_serializers:
-        HashMap<Box<str>, (usize, String, Arc<dyn crate::CraftingRecipeHandler>)>,
+    pub(crate) recipe_serializers: HashMap<Box<str>, (usize, String, crate::RecipeOwner)>,
     /// Entity selector tokens the mods registered, by name, in registration order.
     pub(crate) entity_selectors: Vec<EntitySelectorInfo>,
     /// Frozen raw payload declarations and their sole receiving owners.
@@ -603,7 +602,9 @@ pub(crate) fn next_provider<P: Clone>(
 ) -> Option<(P, &'static str, bool)> {
     while let Some(part) = parts.get(*index as usize) {
         *index += 1;
-        if crate::mod_index_on(part.mod_index) {
+        if crate::mod_index_on(part.mod_index)
+            && !part.disabled.load(std::sync::atomic::Ordering::Acquire)
+        {
             return Some((part.provider.clone(), part.mod_id, part.before_game));
         }
     }

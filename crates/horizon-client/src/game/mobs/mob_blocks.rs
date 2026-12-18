@@ -200,7 +200,7 @@ impl Game<'_> {
     }
     /// The ominous banner a raid captain wears on its head: the banner model
     /// with its eight pattern layers (`CustomHeadLayer`).
-    fn captain_banner_geometry(
+    pub(in crate::game) fn captain_banner_geometry(
         &self,
         mob: &Mob,
         camera: glam::DVec3,
@@ -209,10 +209,16 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         use horizon_client::mobs::anim::Poses;
-        if !horizon_client::mobs::raider::is_captain(mob) {
+        if !horizon_client::mobs::raider::is_captain_display(mob) {
             return;
         }
-        // The entity drawn now, as a mod's `render_worn_equipment` lets its head slot be drawn.
+        // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
+        // head slot be drawn.
+        if horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+            .contains(mod_api::StockLayer::CustomHead)
+        {
+            return;
+        }
         let shown = render::shown_equipment();
         let worn = mod_api::EquipmentRenderSlot::Head;
         if shown.hides(worn, mod_api::EquipmentRenderPart::Base) {
@@ -401,7 +407,7 @@ impl Game<'_> {
     /// `SnowGolemHeadLayer` and `MushroomCowMushroomLayer`: the carved pumpkin
     /// on a snow golem's head, and the mushrooms on an adult mooshroom's back
     /// and head, as baked block models.
-    fn worn_block_geometry(
+    pub(in crate::game) fn worn_block_geometry(
         &self,
         mob: &Mob,
         camera: glam::DVec3,
@@ -412,7 +418,11 @@ impl Game<'_> {
         use glam::{Mat4, Vec3};
         let species = mob.species();
         let on_head = match species {
-            Species::SnowGolem => !mob.extra.sheared,
+            Species::SnowGolem => {
+                !mob.extra.sheared
+                    && !horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+                        .contains(mod_api::StockLayer::SnowGolemHead)
+            }
             Species::Mooshroom => !mob.is_baby(),
             _ => false,
         };
@@ -473,7 +483,7 @@ impl Game<'_> {
     /// applies the level's diffuse lighting (off for GUI previews, which
     /// light the projected quads themselves).
     /// `skin`: the mob's GPU path draws, which a lit item joins when it can.
-    pub(super) fn held_item_geometry(
+    pub(in crate::game) fn held_item_geometry(
         &self,
         mob: &Mob,
         camera: glam::DVec3,
@@ -483,8 +493,10 @@ impl Game<'_> {
         mut skin: Option<HeldSkin<'_>>,
         out: &mut Vec<Vertex>,
     ) {
-        // The entity drawn now, as a mod's `render_worn_equipment` lets its hands be drawn.
+        // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
+        // hands be drawn.
         let shown = render::shown_equipment();
+        let hidden_stock = horizon_client::mobs::stock_layer_mask::hidden_stock_layers();
         use mod_api::{EquipmentRenderPart as Drawn, EquipmentRenderSlot as Worn};
         // ItemInHandLayer submits with OverlayTexture.NO_OVERLAY: no hurt tint.
         for (slot, off_hand) in [
@@ -494,6 +506,14 @@ impl Game<'_> {
             let Some(item) = mob.extra.slot_stack(slot).map(|s| &s.item) else {
                 continue;
             };
+            let stock_hand = if off_hand {
+                mod_api::Hand::Off
+            } else {
+                mod_api::Hand::Main
+            };
+            if hidden_stock.contains(mod_api::StockLayer::HeldItem(stock_hand)) {
+                continue;
+            }
             let worn_hand = if off_hand {
                 Worn::OffHand
             } else {
@@ -503,31 +523,6 @@ impl Game<'_> {
                 continue;
             }
             let left = off_hand != mob.main_arm_left();
-            // PlayerItemInHandLayer.submitArmWithItem (avatars only): a spyglass
-            // in use, with no swing in progress, is held to the eye (`heldOnHead`).
-            let spyglass_to_eye = &**item == "minecraft:spyglass"
-                && (&*mob.kind.id == "minecraft:player" || mob.species() == Species::Mannequin)
-                && off_hand == mob.extra.using_off_hand
-                && mob.extra.using_item > 0
-                && horizon_client::mobs::anim::state(mob, alpha as f32).swing < 1.0e-5;
-            let t = if spyglass_to_eye {
-                render::held_to_eye_matrix(mob, alpha as f32, camera, self.res.mob_data(), left)
-            } else {
-                skin.as_ref()
-                    .and_then(|(_, hands)| hands.get(left))
-                    .or_else(|| {
-                        render::held_item_transform(
-                            mob,
-                            alpha as f32,
-                            camera,
-                            self.res.mob_data(),
-                            left,
-                        )
-                    })
-            };
-            let Some(t) = t else {
-                continue;
-            };
             let slot = if off_hand {
                 horizon_client::mobs::gear::OFF
             } else {
@@ -561,6 +556,35 @@ impl Game<'_> {
                 };
                 stack
             };
+            // PlayerItemInHandLayer.submitArmWithItem (avatars only): a spyglass
+            // in use, with no swing in progress, is held to the eye (`heldOnHead`).
+            let spyglass_to_eye = self.stack_can_perform(
+                &stack,
+                super::item_abilities::ability::SPYGLASS_SCOPE,
+                &*stack.item == "minecraft:spyglass",
+            ) && (&*mob.kind.id == "minecraft:player"
+                || mob.species() == Species::Mannequin)
+                && off_hand == mob.extra.using_off_hand
+                && mob.extra.using_item > 0
+                && horizon_client::mobs::anim::state(mob, alpha as f32).swing < 1.0e-5;
+            let t = if spyglass_to_eye {
+                render::held_to_eye_matrix(mob, alpha as f32, camera, self.res.mob_data(), left)
+            } else {
+                skin.as_ref()
+                    .and_then(|(_, hands)| hands.get(left))
+                    .or_else(|| {
+                        render::held_item_transform(
+                            mob,
+                            alpha as f32,
+                            camera,
+                            self.res.mob_data(),
+                            left,
+                        )
+                    })
+            };
+            let Some(t) = t else {
+                continue;
+            };
             if !local_player && horizon_client::mobs::gear::enchanted(mob, slot) {
                 // The gear's enchantments are not tracked, only that it has some.
                 stack.enchant("minecraft:unbreaking", 1);
@@ -577,12 +601,9 @@ impl Game<'_> {
                 self.cast_rod().is_some() && self.main_hand_rod() != off_hand
             } else {
                 let active = self.remote_hooks.iter().filter(|h| h.owner_fishing);
-                fishing_cast_item(
-                    mob.id,
-                    active.map(|hook| hook.owner),
-                    mob.extra.main_hand_id() == Some("minecraft:fishing_rod"),
-                    off_hand,
-                )
+                let main_rod = render::held_item_stack(&mob.extra, false)
+                    .is_some_and(|s| self.can_cast_rod(&s));
+                fishing_cast_item(mob.id, active.map(|hook| hook.owner), main_rod, off_hand)
             };
             owner.main_arm_left = mob.main_arm_left();
             if off_hand == mob.extra.using_off_hand && mob.extra.using_item > 0 {
@@ -667,7 +688,7 @@ impl Game<'_> {
     /// `CustomHeadLayer.submit`: non-armour items worn in the head slot (carved
     /// pumpkins, mob skulls and player heads, or custom blocks) on players and
     /// the mobs whose renderer adds the layer ([`custom_head_transforms`]).
-    pub(super) fn head_item_geometry(
+    pub(in crate::game) fn head_item_geometry(
         &self,
         mob: &Mob,
         camera: glam::DVec3,
@@ -678,10 +699,16 @@ impl Game<'_> {
     ) {
         // The layer also draws on an invisible mob. A captain's banner is drawn by
         // `captain_banner_geometry`.
-        if horizon_client::mobs::raider::is_captain(mob) {
+        if horizon_client::mobs::raider::is_captain_display(mob) {
             return;
         }
-        // The entity drawn now, as a mod's `render_worn_equipment` lets its head slot be drawn.
+        // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
+        // head slot be drawn.
+        if horizon_client::mobs::stock_layer_mask::hidden_stock_layers()
+            .contains(mod_api::StockLayer::CustomHead)
+        {
+            return;
+        }
         let shown = render::shown_equipment();
         let worn = mod_api::EquipmentRenderSlot::Head;
         if shown.hides(worn, mod_api::EquipmentRenderPart::Base) {

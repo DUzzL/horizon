@@ -84,25 +84,42 @@ impl Game<'_> {
                 } else {
                     format!("minecraft:{sound}")
                 };
-                let source = contents
-                    .and_then(|(content, empty, _)| {
-                        let mob = content == horizon_world::level::BucketContent::MobWater;
-                        Game::bucket_sound_source(&name, empty, mob)
-                    })
-                    .unwrap_or(mod_api::SoundSource::Blocks);
+                // `BucketItem.use`'s pickup is `player.playSound(...)`: the
+                // Players source (`Player.getSoundSource`), powder snow's
+                // fill included. An empty bucket has no contents entry to
+                // ask for its empty sound's category, so the powder fill
+                // names Players here instead of falling back to Blocks.
+                let source = if name == "minecraft:item.bucket.fill_powder_snow" {
+                    mod_api::SoundSource::Players
+                } else {
+                    contents
+                        .and_then(|(content, empty, _)| {
+                            let mob = content == horizon_world::level::BucketContent::MobWater;
+                            Game::bucket_sound_source(&name, empty, mob)
+                        })
+                        .unwrap_or(mod_api::SoundSource::Blocks)
+                };
                 self.play_client_local_sound(
                     LevelSound::new(&name, at, volume, pitch).in_source(source),
                 );
             }
-            // BucketItem.use's SUCCESS (SwingSource.CLIENT) on this client.
+            // `ItemStack.use` runs `applyAfterUseComponentSideEffects` when the
+            // use consumes the action, so a successful bucket use starts a
+            // patched `use_cooldown` on this client too, not only when the
+            // server's cooldown packet arrives.
             if succeeded {
+                self.apply_use_cooldown(&held);
+                // BucketItem.use's SUCCESS (SwingSource.CLIENT) on this client.
                 self.with_hand(hand, Game::swing_arm);
             }
             return succeeded;
         }
         // SpawnEggItem.use on the client succeeds after a SOURCE_ONLY block
         // hit; the server alone tests LiquidBlock and the placement permission.
-        if held.item.ends_with("_spawn_egg") {
+        if horizon_client::block_entity_item::is_spawn_egg(
+            &held,
+            world_items!(self).get(&held.item),
+        ) {
             let succeeded = self.spawn_egg_allowed(&held) && self.bucket_hit().is_some();
             if succeeded {
                 self.with_hand(hand, Game::swing_arm);

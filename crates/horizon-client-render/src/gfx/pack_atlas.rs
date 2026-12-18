@@ -182,6 +182,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let atlas = Self {
@@ -301,6 +302,7 @@ impl PackAtlas {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -910,41 +912,41 @@ impl PackAtlas {
         // The mesher's owning cell, even for inset, offset, multipart or extended faces;
         // w is the source's emitted light, independent of sprite and smooth light.
         let mid_block = "(hz_known_source ? vec4((vec3(float(hz_source.y & 15u), float((hz_source.y >> 4u) & 15u), float((hz_source.y >> 8u) & 15u)) + 0.5 - hz_v_pos) * 64.0, float((hz_source.y >> 14u) & 15u)) : vec4(0.0))";
-        let attributes = [
+        let attributes = vec![
             // section_instance stores 1 - visibility in a positive origin's mantissa.
             // Negative origins encode a distant-terrain handover, fully visible here
             // just as terrain.wgsl's instance_visibility treats them.
             (
                 "mc_chunkFade",
+                "float",
                 "(hz_origin.w > 0.0 ? 1.0 - float(floatBitsToUint(hz_origin.w) & 0x7fffffu) / 8388608.0 : 1.0)",
             ),
-            ("mc_Entity", entity),
-            ("at_midBlock", mid_block),
+            ("mc_Entity", "vec4", entity),
+            ("at_midBlock", "vec4", mid_block),
             // Horizon's own: the face's HDR tier (`mesher::emitting`'s code in the colour's low
             // alpha nibble): 0 for none, 1 to 4 for low to very bright, plus 4 when the whole
             // face shines (`mesher::WHOLE`).
             (
                 "horizonTier",
+                "float",
                 "float(15u - (uint(round(hz_v_color.a * 255.0)) & 15u))",
             ),
             (
                 "mc_midTexCoord",
+                "vec4",
                 "vec4((hz_cell + hz_mid) * hz_scale, 0.0, 1.0)",
             ),
-            ("at_tangent", "hz_tangent"),
-            ("vaPosition", "hz_Vertex.xyz"),
-            ("vaUV0", "hz_MultiTexCoord0.xy"),
-            ("vaUV2", "hz_MultiTexCoord1.xy"),
-            ("vaColor", "hz_Color"),
-            ("vaNormal", "hz_Normal"),
+            ("at_tangent", "vec4", "hz_tangent"),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_MultiTexCoord0.xy"),
+            ("vaUV2", "ivec2", "hz_MultiTexCoord1.xy"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ];
         horizon_shaders::GbuffersInputs {
             declarations,
             body,
-            attributes: attributes
-                .iter()
-                .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-                .collect(),
+            attributes,
             after: String::new(),
             alpha_test: None,
             parts: None,
@@ -1032,10 +1034,9 @@ void main() {{
             )
             .expect("GLSL decoder parses");
         let _gpu = test_gpu::lock();
-        let Some(adapter) = test_gpu::adapter() else {
+        let Some((_, device, queue)) = test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = test_gpu::device(&adapter);
         let size = std::mem::size_of_val(&vertices) as u64;
         let buffer = |usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1098,12 +1099,9 @@ void main() {{
     #[test]
     fn layers_land_in_their_cells() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let (split, layers, sprite) = (3u32, 5u32, 2u32);
         let arrays: Vec<wgpu::Texture> = (0..2)
             .map(|a| {
@@ -1127,6 +1125,7 @@ void main() {{
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     &pixels,
@@ -1212,6 +1211,7 @@ void main() {{
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &data,
@@ -1224,12 +1224,9 @@ void main() {{
     #[test]
     fn stitched_sprites_keep_their_own_size_and_padding() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let array = upscaled_array(&device, &queue, &[2, 4, 1]);
         let mut encoder = device.create_command_encoder(&Default::default());
         let atlas =
@@ -1292,13 +1289,10 @@ void main() {{
     }
 
     fn material_fixture(animated: bool) {
-        let instance = crate::gfx::test_gpu::instance();
         // No adapter (a CI runner without a GPU): skip, as the module's other readback tests do.
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let colour_array = upscaled_array(&device, &queue, &[2, 4, 1]);
         let mut encoder = device.create_command_encoder(&Default::default());
         let colour = PackAtlas::stitched(
@@ -1344,6 +1338,7 @@ void main() {{
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &pixels,
@@ -1434,11 +1429,9 @@ void main() {{
     #[test]
     fn terrain_inputs_respects_separate_ao() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, _)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -1452,6 +1445,7 @@ void main() {{
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let mut atlas = PackAtlas {

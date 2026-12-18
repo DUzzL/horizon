@@ -162,6 +162,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         Ok(self.sim.level.world_seed())
     }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        Ok(self.sim.level.level_key().id())
+    }
     fn state_collision_empty(
         &mut self,
         state: BlockStateId,
@@ -406,6 +409,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
             .biome_name(pos(position))
             .and_then(|name| self.features.biome_id(name))
             .ok_or(PlacementQueryError::Unavailable)
+    }
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        self.features.biome_name(biome)
     }
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
         Ok(self.sim.state(pos(position)))

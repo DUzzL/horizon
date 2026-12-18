@@ -253,6 +253,9 @@ impl Game<'_> {
     /// `StructureTemplateManager.get`: the cache (misses included), else the
     /// world's saved structures, else the game's own.
     pub(super) fn template_entry(&mut self, name: &str) -> Option<TemplateEntry> {
+        if self.regions.worker && self.fns.refresh_resources(&self.regions.global) {
+            self.structure_templates.clear();
+        }
         if let Some(cached) = self.structure_templates.get(name) {
             return cached.clone();
         }
@@ -321,7 +324,7 @@ impl Game<'_> {
                     let nbt = self.world.block_entities.get(&at).map(|entity| {
                         let name = &*self.res.facts().get(state).name;
                         let mut tag = save::block_entity_encode::encode(at, entity, name);
-                        Self::write_pending_loot(&self.world, at, &mut tag);
+                        Self::write_pending_loot(&self.world, at, name, &mut tag);
                         let Tag::Compound(mut c) = tag else {
                             return Compound::new();
                         };

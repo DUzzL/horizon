@@ -113,21 +113,24 @@ pub(super) fn hanging_drop_position(center: [f64; 3], step: [i32; 3]) -> [f64; 3
         center[2] + f64::from(step[2]) * 0.15,
     ]
 }
-/// Index of a frame's item stack in `Game::item_frames`, avoiding cloning `ItemStack`
-/// while collecting visible framed items.
-#[derive(Clone, Copy)]
-struct FramedStack(usize);
+/// Atlas slots go to the closest visible maps, independent of frame submission order.
+#[derive(Default)]
+pub(super) struct FrameScratch {
+    cache: Option<PreparedFrameCache>,
+    layers: Vec<horizon_client::item_render::LayerRender>,
+    maps: Vec<FramedMap>,
+    map_vertices: Vec<Vertex>,
+}
 
-/// A frame's item, waiting for its model after all frame backings are emitted.
-struct FramedItem {
-    stack: FramedStack,
-    id: u32,
-    matrix: glam::Mat4,
-    light: u8,
-    cull: bool,
-    kind: &'static str,
-    /// `None` for plain static items whose resolution does not read the frame owner.
-    owner: Option<OwnerState>,
+struct FramedMap {
+    id: i32,
+    pose: glam::Mat4,
+    light: u32,
+    owner: u32,
+    culling: super::entity_culling::EntityCullDecision,
+    vertices: std::ops::Range<usize>,
+    distance: f32,
+    order: usize,
 }
 
 struct PreparedFrameQuad {
@@ -241,10 +244,6 @@ fn prepare_frame_quads(
     out
 }
 
-thread_local! {
-    static PREPARED_FRAMES: std::cell::RefCell<Option<PreparedFrameCache>> =
-        const { std::cell::RefCell::new(None) };
-}
 /// `ItemFrameRenderer.extractRenderState`'s `ItemOwner` (`updateForNonLiving`
 /// with the frame entity): `ItemFrame.position` and
 /// `ItemFrame.getVisualRotationYInDegrees`.
@@ -367,14 +366,20 @@ impl Game<'_> {
             // `applyComponentsFromItemStack` sets `CUSTOM_NAME`.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
             random: horizon_core::random::EntityRandom::own(horizon_client::random_source::entity()),
+            size_answer: None,
         };
         // `EntityType.createDefaultStackConfig`: the item's `custom_data`, then its
         // `entity_data` merged over the frame (`TypedEntityData.loadInto`), before
         // `survives` runs on the configured frame.
         let kind = frame.kind();
         let own = horizon_client::entity_nbt::item_frame_to_nbt(&frame, [0; 4], None);
-        let configured =
-            horizon_client::block_entity_item::stack_configured_entity(stack, kind, &own);
+        let configured = horizon_client::block_entity_item::stack_configured_entity_by(
+            stack,
+            world_items!(self).get(&stack.item),
+            kind,
+            &own,
+            false,
+        );
         if let Some(mut loaded) =
             horizon_client::entity_nbt::item_frame_from_nbt(&configured, frame.id)
         {
@@ -415,7 +420,7 @@ impl Game<'_> {
     /// The frame under the crosshair within reach and its distance.
     pub(super) fn frame_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
         for (i, f) in self.item_frames.iter().enumerate() {
             let mut canceled = self.same_camera_vehicle_chain(f.id);
@@ -590,36 +595,40 @@ impl Game<'_> {
     /// gives way to a creative player's shot (`canHurtWhenFixed`), and then
     /// breaks whole (`BlockAttachedEntity.hurtServer`). `creative`: that player
     /// has infinite materials. False when the frame refused the hit.
-    #[allow(dead_code)] // The mod point's original signature; callers with a source use the `_from` form.
-    pub(super) fn projectile_hurts_frame(
-        &mut self,
-        id: u32,
-        by_player: bool,
-        creative: bool,
-    ) -> bool {
-        let source = by_player.then_some(super::commands::Target::Player);
-        self.projectile_hurts_frame_from(id, source, creative)
-    }
-    /// `ItemFrame.hurtServer` from a projectile, with the damage source's entity:
-    /// `source` is that entity and `creative` says it has infinite materials.
     pub(super) fn projectile_hurts_frame_from(
         &mut self,
         id: u32,
         source: Option<super::commands::Target>,
         creative: bool,
+        damage_type: &str,
     ) -> bool {
+        use super::commands::Target;
         let Some(i) = self.item_frames.iter().position(|f| f.id == id) else {
             return false;
         };
-        if self.item_frames[i].fixed {
-            if !creative {
-                return false;
-            }
-            // `ItemFrame.dropItem` does nothing for a fixed frame: the item goes
-            // with the frame, so leave it in place for the break below.
-            return self.hit_frame_from(i, true, source, creative);
+        // `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase` refuses the hit.
+        if self.saved_refuses_damage(id, damage_type, creative) {
+            return false;
         }
-        let with_frame = self.item_frames[i].item.is_none();
+        let fixed = self.item_frames[i].fixed;
+        if fixed && !creative {
+            return false;
+        }
+        // `BlockAttachedEntity.hurtServer`: without `mobGriefing` a mob's hit
+        // is refused when the frame itself would break, not when only its
+        // item comes out (`ItemFrame.dropItem` before the super call).
+        let mob_refused = !self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
+            && matches!(source, Some(Target::Mob(_)));
+        if mob_refused && (fixed || self.item_frames[i].item.is_none()) {
+            return false;
+        }
+        // A fixed frame keeps its item until the frame breaks whole
+        // (`ItemFrame.dropItem` does nothing for it); a filled non-fixed
+        // frame only gives its item up.
+        let with_frame = fixed || self.item_frames[i].item.is_none();
         self.hit_frame_from(i, with_frame, source, creative)
     }
     /// `ItemFrame.hurtServer`'s non-fixed part: a filled frame gives its item
@@ -826,9 +835,12 @@ impl Game<'_> {
         }
         // DamageSource.isCreativePlayer: a creative player's blast can hurt
         // a fixed frame; another player's, a mob's or an ownerless one cannot.
-        let creative = self
-            .blast_attacker()
-            .is_some_and(|(id, _)| self.creative_damage_source_id(id as i32));
+        // The causing entity is the kill credit (`DamageSource.getEntity`),
+        // whose crystal fallback names the player who broke the crystal
+        // (`EndCrystal.hurtServer` builds its blast from that player):
+        // `blast_attacker` names no one there, and the hanging path already
+        // credits the crystal player.
+        let creative = self.creative_source_of(self.explosion_kill_credit());
         let mut i = 0;
         while i < self.item_frames.len() {
             let c = center(&self.item_frames[i]);
@@ -840,13 +852,17 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
+            // No `isInvulnerableToBase` refusal here: vanilla's blast kills
+            // blocklike entities without going through `hurtServer`, so a
+            // saved-`Invulnerable` frame breaks to an ownerless blast too
+            // (the frame-projectile parity harness's blast lanes).
             let gone = if self.item_frames[i].fixed {
                 if !creative {
                     i += 1;
                     continue;
                 }
                 // A fixed frame breaks whole and drops neither itself nor its
-                // item, as on the projectile path (`projectile_hurts_frame`).
+                // item, as on the projectile path (`projectile_hurts_frame_from`).
                 let before = self.item_frames.len();
                 self.hit_frame(i, true, true, true);
                 self.item_frames.len() < before
@@ -892,13 +908,56 @@ impl Game<'_> {
     }
     /// BlockAttachedEntity.tick for frames.
     pub(super) fn tick_item_frames(&mut self) {
+        self.native_item_frame_sizes();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
-        let mut i = 0;
-        while i < self.item_frames.len() {
+        let mut round = self.native_tick_round();
+        let ids: Vec<u32> = self.item_frames.iter().map(|f| f.id).collect();
+        let mut hint = 0;
+        for id in ids {
+            let Some(i) = (if self.item_frames.get(hint).is_some_and(|f| f.id == id) {
+                Some(hint)
+            } else {
+                self.item_frames.iter().position(|f| f.id == id)
+            }) else {
+                continue;
+            };
+            hint = i + 1;
             let at = center(&self.item_frames[i]);
             if !ticking(at[0].floor() as i32, at[2].floor() as i32) {
-                i += 1;
+                continue;
+            }
+            let kind = self.item_frames[i].kind();
+            if !self.native_tick_pre_one(&mut round, id, kind) {
+                continue;
+            }
+            // The hook had `&mut self`: find the frame again by id.
+            let Some(i) = (if self.item_frames.get(i).is_some_and(|f| f.id == id) {
+                Some(i)
+            } else {
+                self.item_frames.iter().position(|f| f.id == id)
+            }) else {
+                continue;
+            };
+            hint = i + 1;
+            // A Pre hook may have discarded this frame: removal is only
+            // queued, so it is still listed. A discard promises no loot,
+            // so skip its tick body and Post and leave it for the sweep.
+            if self
+                .persist
+                .removals
+                .contains(&super::commands::Target::Frame(id))
+            {
+                continue;
+            }
+            // `Entity.checkBelowWorld`: discarded silently every tick, before
+            // the 100-tick survival check below (no drop, no sound).
+            if at[1] < self.world.below_world_y() {
+                let f = self.item_frames.remove(i);
+                self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+                if f.item.is_some() {
+                    self.frame_output_changed(f.pos);
+                }
                 continue;
             }
             self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
@@ -906,7 +965,10 @@ impl Game<'_> {
                 let mut f = self.item_frames[i].clone();
                 if !self.frame_survives(&f) && !self.hanging_break_cancelled(f.kind(), f.pos, false)
                 {
-                    self.item_frames.remove(i);
+                    if let Some(rm) = self.item_frames.iter().position(|g| g.id == id) {
+                        self.item_frames.remove(rm);
+                        hint = rm;
+                    }
                     // BlockAttachedEntity.tick discards without a death event.
                     self.audio
                         .play(&sound(&f, "break"), Some(center(&f)), 1.0, 1.0);
@@ -920,14 +982,19 @@ impl Game<'_> {
                     continue;
                 }
             }
-            i += 1;
+            if self.item_frames.get(i).is_some_and(|f| f.id == id)
+                || self.item_frames.iter().any(|f| f.id == id)
+            {
+                self.native_tick_post_one(&round, id, kind);
+            }
         }
     }
     /// ItemFrameRenderer: the frame model, then the item half size on its face.
-    pub(super) fn frame_geometry(&mut self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
-        if self.item_frames.is_empty() {
-            return;
-        }
+    pub(super) fn frame_geometry<'a>(
+        &'a self,
+        camera: glam::DVec3,
+        scratch: &'a mut FrameScratch,
+    ) -> impl FnMut(&ItemFrame, &mut Vec<Vertex>) + 'a {
         let sprites = &self.gui.atlas.sprites;
         let cache_key = PreparedFrameCacheKey {
             pack_generation: self.pack.item_renderer.generation(),
@@ -949,47 +1016,51 @@ impl Game<'_> {
                 ),
             ],
         };
-        let mut frame_cache = PREPARED_FRAMES
-            .with(|cell| cell.borrow_mut().take())
-            .filter(|c| c.key == cache_key)
-            .unwrap_or_else(|| PreparedFrameCache::new(cache_key));
+        let FrameScratch {
+            cache,
+            layers,
+            maps,
+            map_vertices,
+        } = scratch;
+        let mut maps = maps.iter().peekable();
+        let frame_cache = cache.get_or_insert_with(|| PreparedFrameCache::new(cache_key));
+        if frame_cache.key != cache_key {
+            *frame_cache = PreparedFrameCache::new(cache_key);
+        }
         let facing_rotations = frame_facing_rotations();
         let item_rotations = frame_item_rotations();
         let can_use_static = self.pack.item_renderer.cit.is_none();
         // Each with its frame's type: a pack tells a glow frame and what it holds apart by its
         // `entityId` (`glow_item_frame` in entity.properties), the item drawn within its frame.
-        let mut maps: Vec<(i32, glam::Mat4, u32, bool, &'static str)> = Vec::new();
-        let mut items: Vec<FramedItem> = Vec::new();
         // ItemFrame.shouldRenderAtSqrDistance: 1024 blocks at a view scale
         // of 1.
         let range = 16.0 * 64.0 * self.view_scale();
-        for (frame_idx, f) in self.item_frames.iter().enumerate() {
+        // `extractRenderState`: FIXED, seeded by the frame entity.
+        let skinning = self.skinning();
+        let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
+        let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
+        let mut static_cache = self
+            .pack
+            .item_renderer
+            .static_cache_for(horizon_assets::item_model::DisplayContext::Fixed);
+        move |f, out| {
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(f.id) {
-                continue;
+                return;
             }
             let entity_start = out.len();
             self.mark_entity(entity_start, f.kind());
             let map = f.item.as_ref().and_then(super::maps::map_id);
-            // EntityRenderer.shouldRender: its box (a block wide with a map),
-            // measured from the box's centre.
-            let (lo, hi) = f.bounds();
-            let (mut lo, mut hi) = (glam::DVec3::from(lo), glam::DVec3::from(hi));
-            if map.is_some() {
-                let s = f.step();
-                for i in 0..3 {
-                    if s[i] == 0 {
-                        let c = (lo[i] + hi[i]) / 2.0;
-                        (lo[i], hi[i]) = (c - 0.5, c + 0.5);
-                    }
-                }
-            }
-            let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
-                continue;
+            let (culling, prepared) = if map.is_some() {
+                let Some(prepared) = maps.next_if(|m| m.owner == f.id) else {
+                    return;
+                };
+                (prepared.culling, Some(prepared))
+            } else {
+                (self.frame_culling(f, camera, range, false), None)
             };
-            let culling = self.sighted_decision(sight, || self.entity_cull_decision(f, 1.0));
             if culling.hides_entity() {
-                continue;
+                return;
             }
             let entity_start = out.len();
             self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(f.id));
@@ -1000,7 +1071,6 @@ impl Game<'_> {
                 f64::from(f.pos[2]) + 0.5,
             ) - camera;
             let light = self.world.light(f.pos[0], f.pos[1], f.pos[2]);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             // ItemFrameRenderer.getBlockLightLevel: a glow frame's model is at least 5 bright.
             let frame_light = if f.glow {
                 (light & 0xF0) | (light & 15).max(5)
@@ -1021,6 +1091,7 @@ impl Game<'_> {
                         yaw: visual_rotation_y_degrees(f),
                         pitch,
                         living: None,
+                        item: None,
                         values: Default::default(),
                     }
                     .into();
@@ -1042,7 +1113,7 @@ impl Game<'_> {
                 ) {
                     self.finish_lit_entity(culling, f, out, entity_start);
                     self.lit_entity(entity_start..out.len());
-                    continue;
+                    return;
                 }
             }
             if !f.invisible {
@@ -1079,37 +1150,24 @@ impl Game<'_> {
             // The frame; what it shows is an item or a map, Horizon's to light: not the layer's.
             self.lit_entity(entity_start..out.len());
             if culling.rays_only() {
-                continue;
+                return;
             }
             let cull_contents = culling.checks_vertices();
             if let Some(stack) = &f.item {
                 let mut canceled = false;
                 self.native_render_item_in_frame(f.id, f.pos, stack, &mut canceled);
                 if canceled {
-                    continue;
+                    return;
                 }
             }
             let Some(stack) = f.item.as_ref() else {
-                continue;
+                return;
             };
-            let pose = glam::DMat4::from_translation(origin) * facing_rotations[facing_idx];
-            if let Some(id) = map {
-                // ItemFrameRenderer: the map fills the face, in 90-degree steps.
-                let depth = if f.invisible { 0.5 } else { 0.4375 };
-                // A glow frame's map is 15728850 = 0xF000D2 (sky coordinate 240,
-                // block coordinate 210), not full bright.
-                let item_light = if f.glow { 240 | 210 << 8 } else { packed };
-                let m = pose
-                    * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
-                    * glam::DMat4::from_rotation_z(
-                        (f64::from(f.rotation % 4 * 2) * 45.0).to_radians(),
-                    )
-                    * glam::DMat4::from_rotation_z(std::f64::consts::PI)
-                    * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
-                    * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
-                maps.push((id, m.as_mat4(), item_light, cull_contents, f.kind()));
-                continue;
+            if let Some(prepared) = prepared {
+                out.extend_from_slice(&map_vertices[prepared.vertices.clone()]);
+                return;
             }
+            let pose = glam::DMat4::from_translation(origin) * facing_rotations[facing_idx];
             // `GlowItemFrame` items render full bright (15728880).
             let item_light = if f.glow { 0xFF } else { light };
             let depth = if f.invisible { 0.5 } else { 0.4375 };
@@ -1127,94 +1185,145 @@ impl Game<'_> {
                 && stack.damage == 0
                 && stack.data().is_none()
                 && self.pack.item_renderer.is_static_item(&stack.item);
-            items.push(FramedItem {
-                stack: FramedStack(frame_idx),
-                id: f.id,
-                matrix: m.as_mat4(),
-                light: item_light,
-                cull: cull_contents,
-                kind: f.kind(),
-                // `ItemFrameRenderer.extractRenderState` hands the frame entity
-                // itself to the item model (`updateForNonLiving`), so a framed
-                // compass's needle reads the frame's position and yaw.
-                owner: (!use_static).then(|| frame_owner(f)),
-            });
+            let matrix = m.as_mat4();
+            let entity_start = out.len();
+            self.mark_entity(entity_start, f.kind());
+            self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(f.id));
+            self.mark_material(entity_start, &stack.item, EntityKind::Item);
+            let posed = self.posed_vertices();
+            let light = horizon_client::block_entity_render::vertex_light(item_light);
+            let mut dynamic_state: Option<horizon_client::item_render::ItemRenderState> = None;
+            let (state, hdr) = if use_static
+                && let Some(cached) = static_cache
+                    .as_mut()
+                    .and_then(|cache| cache.get(&stack.item))
+            {
+                (&cached.state, self.item_hdr(&stack.item, hdr_on))
+            } else {
+                let owner = frame_owner(f);
+                let resolved = self.resolve_item_uncached_into(
+                    stack,
+                    horizon_assets::item_model::DisplayContext::Fixed,
+                    Some(&owner),
+                    f.id as i32,
+                    horizon_client::cit::Hand::Main,
+                    std::mem::take(layers),
+                );
+                let hdr = (resolved.hdr_tier, resolved.hdr_light);
+                let state_ref = dynamic_state.insert(resolved);
+                (&*state_ref, hdr)
+            };
+            // Posed on the GPU when every layer can be.
+            let skinned = skinning
+                .then(|| self.submit_item_skinned_hdr(state, hdr, &[matrix], light, lights))
+                .flatten();
+            if skinned.is_none() {
+                self.submit_item_world_hdr(state, hdr, matrix, light, out);
+            }
+            if cull_contents {
+                self.cull_skinned(out, entity_start, skinned);
+            }
+            self.lit_item(entity_start..out.len(), posed);
+            if let Some(owned) = dynamic_state {
+                *layers = owned.layers;
+            }
         }
-        PREPARED_FRAMES.with(|cell| *cell.borrow_mut() = Some(frame_cache));
-        if !items.is_empty() {
-            // `extractRenderState`: FIXED, seeded by the frame entity.
-            let skinning = self.skinning();
-            let lights =
-                horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
-            let hdr_on = self.renderer.as_ref().is_some_and(|r| r.hdr_on());
-            let mut static_cache = self
-                .pack
-                .item_renderer
-                .static_cache_for(horizon_assets::item_model::DisplayContext::Fixed);
-            let mut scratch_layers: Vec<horizon_client::item_render::LayerRender> = Vec::new();
-            for item in items {
-                let frame = &self.item_frames[item.stack.0];
-                let Some(stack) = frame.item.as_ref() else {
-                    continue;
-                };
-                let entity_start = out.len();
-                self.mark_entity(entity_start, item.kind);
-                self.mark_motion(entity_start, Self::MOTION_FRAME_ITEM | u64::from(item.id));
-                self.mark_material(entity_start, &stack.item, EntityKind::Item);
-                let posed = self.posed_vertices();
-                let light = horizon_client::block_entity_render::vertex_light(item.light);
-                let mut dynamic_state: Option<horizon_client::item_render::ItemRenderState> = None;
-                let (state, hdr) = if item.owner.is_none()
-                    && let Some(cached) = static_cache
-                        .as_mut()
-                        .and_then(|cache| cache.get(&stack.item))
-                {
-                    (&cached.state, self.item_hdr(&stack.item, hdr_on))
-                } else {
-                    let owner = item.owner.unwrap_or_else(|| frame_owner(frame));
-                    let resolved = self.resolve_item_uncached_into(
-                        stack,
-                        horizon_assets::item_model::DisplayContext::Fixed,
-                        Some(&owner),
-                        item.id as i32,
-                        horizon_client::cit::Hand::Main,
-                        std::mem::take(&mut scratch_layers),
-                    );
-                    let hdr = (resolved.hdr_tier, resolved.hdr_light);
-                    let state_ref = dynamic_state.insert(resolved);
-                    (&*state_ref, hdr)
-                };
-                // Posed on the GPU when every layer can be.
-                let skinned = skinning
-                    .then(|| {
-                        self.submit_item_skinned_hdr(state, hdr, &[item.matrix], light, lights)
-                    })
-                    .flatten();
-                if skinned.is_none() {
-                    self.submit_item_world_hdr(state, hdr, item.matrix, light, out);
-                }
-                if item.cull {
-                    self.cull_skinned(out, entity_start, skinned);
-                }
-                self.lit_item(entity_start..out.len(), posed);
-                if let Some(owned) = dynamic_state {
-                    scratch_layers = owned.layers;
+    }
+
+    fn frame_culling(
+        &self,
+        f: &ItemFrame,
+        camera: glam::DVec3,
+        range: f64,
+        map: bool,
+    ) -> super::entity_culling::EntityCullDecision {
+        // EntityRenderer.shouldRender: its box (a block wide with a map),
+        // measured from the box's centre.
+        let (lo, hi) = f.bounds();
+        let (mut lo, mut hi) = (glam::DVec3::from(lo), glam::DVec3::from(hi));
+        if map {
+            let s = f.step();
+            for i in 0..3 {
+                if s[i] == 0 {
+                    let c = (lo[i] + hi[i]) / 2.0;
+                    (lo[i], hi[i]) = (c - 0.5, c + 0.5);
                 }
             }
         }
-        // Maps: keyed by their map id, which several frames can show, so they stay unmarked.
-        self.mark_motion(out.len(), 0);
-        // Nearest first: past the atlas's map slots, the far ones go without.
-        maps.sort_by(|a, b| {
-            let d = |m: &glam::Mat4| {
-                m.transform_point3(glam::Vec3::new(64.0, 64.0, 0.0))
-                    .length_squared()
+        let Some(sight) = self.entity_sight(camera, (lo + hi) / 2.0, range, lo, hi) else {
+            return super::entity_culling::EntityCullDecision::Hidden;
+        };
+        self.sighted_decision(sight, || self.entity_cull_decision(f, 1.0))
+    }
+
+    /// Atlas admission needs mutable access before the joined pass borrows the
+    /// lists. Stage only map pixels and decorations; the frame owns submission,
+    /// its motion and the native render hooks, even when its backing is invisible.
+    pub(super) fn framed_maps(&mut self, camera: glam::DVec3, scratch: &mut FrameScratch) {
+        let maps = &mut scratch.maps;
+        maps.clear();
+        let out = &mut scratch.map_vertices;
+        out.clear();
+        let range = 16.0 * 64.0 * self.view_scale();
+        let facing_rotations = frame_facing_rotations();
+        for f in &self.item_frames {
+            let Some(id) = f.item.as_ref().and_then(super::maps::map_id) else {
+                continue;
             };
-            d(&a.1).total_cmp(&d(&b.1))
+            if self.hides_as_camera(f.id) {
+                continue;
+            }
+            let culling = self.frame_culling(f, camera, range, true);
+            if culling.hides_entity() {
+                continue;
+            }
+            let facing_idx = usize::from(f.facing.min(5));
+            let origin = glam::DVec3::new(
+                f64::from(f.pos[0]) + 0.5,
+                f64::from(f.pos[1]) + 0.5,
+                f64::from(f.pos[2]) + 0.5,
+            ) - camera;
+            let light = self.world.light(f.pos[0], f.pos[1], f.pos[2]);
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            let pose = glam::DMat4::from_translation(origin) * facing_rotations[facing_idx];
+            // ItemFrameRenderer: the map fills the face, in 90-degree steps.
+            let depth = if f.invisible { 0.5 } else { 0.4375 };
+            // A glow frame's map is 15728850 = 0xF000D2 (sky coordinate 240,
+            // block coordinate 210), not full bright.
+            let item_light = if f.glow { 240 | 210 << 8 } else { packed };
+            let m = pose
+                * glam::DMat4::from_translation(glam::DVec3::new(0.0, 0.0, depth))
+                * glam::DMat4::from_rotation_z((f64::from(f.rotation % 4 * 2) * 45.0).to_radians())
+                * glam::DMat4::from_rotation_z(std::f64::consts::PI)
+                * glam::DMat4::from_scale(glam::DVec3::splat(0.0078125))
+                * glam::DMat4::from_translation(glam::DVec3::new(-64.0, -64.0, -1.0));
+            let pose = m.as_mat4();
+            maps.push(FramedMap {
+                id,
+                pose,
+                light: item_light,
+                owner: f.id,
+                culling,
+                vertices: 0..0,
+                distance: pose
+                    .transform_point3(glam::Vec3::new(64.0, 64.0, 0.0))
+                    .length_squared(),
+                order: maps.len(),
+            });
+        }
+        // Sort by distance only for atlas admission, retaining join order on ties.
+        maps.sort_unstable_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(a.order.cmp(&b.order))
         });
-        for (id, m, light, cull, kind) in maps {
+        for map in maps.iter_mut() {
+            if map.culling.rays_only() {
+                continue;
+            }
+            let cull = map.culling.checks_vertices();
+            let m = map.pose;
             let entity_start = out.len();
-            self.mark_entity(entity_start, kind);
             // Its outline first: a map out of sight takes no slot in the atlas, or with
             // more maps around than slots, the ones in view lost theirs to it.
             if cull {
@@ -1232,11 +1341,13 @@ impl Game<'_> {
                 }
                 out.truncate(entity_start);
             }
-            self.map_vertices(id, true, m, light, out);
+            self.map_vertices(map.id, true, m, map.light, out);
             if cull {
                 self.cull_entity_vertices(out, entity_start);
             }
+            map.vertices = entity_start..out.len();
         }
+        maps.sort_unstable_by_key(|map| map.order);
     }
 }
 
@@ -1466,6 +1577,7 @@ mod map_limit_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         }
     }
     /// A map whose `count` frame markers all count toward the limit.
@@ -1545,6 +1657,7 @@ mod game_event_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         }
     }
     fn at(id: u32) -> Option<InteractTarget> {
@@ -1693,6 +1806,113 @@ mod game_event_tests {
                 "{case}: a fixed frame drops nothing"
             );
         }
+    }
+
+    /// Vanilla's blast kills blocklike entities without `hurtServer`'s
+    /// `isInvulnerableToBase` refusal: an ownerless blast breaks a
+    /// saved-`Invulnerable` frame (item included) and drops both.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_frame_breaks_to_a_blast() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, 64, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "the blast breaks it despite the flag"
+        );
+        assert_eq!(game.dropped.len(), 2, "frame and item drop");
+    }
+
+    /// `EndCrystal.hurtServer`: a crystal's blast carries the player who
+    /// broke the crystal as its causing entity (`DamageSource.getEntity`),
+    /// so a crystal-credited creative player's blast passes the fixed-frame
+    /// gate (`ItemFrame.canHurtWhenFixed`) for frames too; a survival
+    /// player's crystal blast does not. `blast_attacker` names no one for a
+    /// crystal blast, so the credit must come from the kill credit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_crystal_credited_creative_blast_breaks_a_fixed_frame() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        let mut f = frame(
+            1,
+            [0, 64, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        );
+        f.fixed = true;
+        game.item_frames.extend([f]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        // No blast owner, no attacker: only the crystal credit names a player.
+        game.set_blast_by_player(true);
+        game.creative = false;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert_eq!(
+            game.item_frames.len(),
+            1,
+            "a survival crystal credit leaves it"
+        );
+        assert!(game.dropped.is_empty(), "and drops nothing");
+
+        game.creative = true;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "a creative crystal blast breaks it"
+        );
+        assert!(game.dropped.is_empty(), "a fixed frame drops nothing");
+    }
+
+    /// `Entity.checkBelowWorld`: a frame more than 64 blocks under the level
+    /// floor is discarded silently on the next tick, without waiting for the
+    /// 100-tick check, without dropping and without a game event.
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_below_the_world_is_discarded_without_a_drop() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, -200, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        reset();
+        game.tick_item_frames();
+        assert!(
+            game.item_frames.is_empty(),
+            "below the line it is gone at once"
+        );
+        assert!(game.dropped.is_empty(), "and no drop");
+        assert_eq!(posted(), [], "no game event");
     }
 }
 

@@ -65,8 +65,18 @@ pub const INTANGIBLE: &str = "minecraft:intangible_projectile";
 /// `ProjectileWeaponItem.useAmmo`'s drawn stack: one of the ammo, marked
 /// intangible when no ammo was used (creative, Infinity, multishot extras).
 pub fn drawn_ammo(ammo: &crate::items::ItemStack, intangible: bool) -> crate::items::ItemStack {
+    drawn_ammo_with_count(ammo, 1, intangible)
+}
+/// `useAmmo`'s split stack: `projectile.split(amount)` (or the zero
+/// amount's intangible `copyWithCount(1)`), so the drawn projectile
+/// carries the amount `ammo_use` settled on, not always one.
+pub fn drawn_ammo_with_count(
+    ammo: &crate::items::ItemStack,
+    count: u32,
+    intangible: bool,
+) -> crate::items::ItemStack {
     let mut drawn = crate::items::ItemStack {
-        count: 1,
+        count,
         ..ammo.clone()
     };
     if intangible {
@@ -700,6 +710,11 @@ pub fn reads_targets(p: &Projectile) -> bool {
 /// entity stops there and is not kept: the game hands it to
 /// `finish_entity_hit` once it has hurt the entity.
 pub fn tick(p: &mut Projectile, scene: &ArrowScene, targets: &[(Who, Aabb)]) -> (bool, Hit) {
+    horizon_threads::work::set_chunk(
+        horizon_core::jmath::floor_i32(p.position.x) >> 4,
+        horizon_core::jmath::floor_i32(p.position.z) >> 4,
+    );
+    horizon_threads::work::set_entity(horizon_threads::work::entity_id(p.entity_type()));
     tick_with(p, scene, targets, true, false)
 }
 /// One arrow tick whose hit is canceled (`ProjectileImpactEvent`): the arrow

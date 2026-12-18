@@ -29,7 +29,7 @@ mod saved_attributes;
 pub use refs::who_by_uuid;
 
 use {
-    horizon_core::nbt::{Compound, Tag},
+    horizon_core::nbt::{Compound, JavaString, Tag},
     horizon_world::registry::{BlockRegistry, BlockStateId},
 };
 
@@ -45,6 +45,57 @@ pub fn conversion_tags(raw: Option<&Tag>) -> Option<Tag> {
 
 fn string(s: &str) -> Tag {
     Tag::String(s.into())
+}
+
+/// `key` in UTF-16 in a buffer kept per thread (the same trick as
+/// `horizon_core::nbt::with_key`), so overwriting or removing a key of a
+/// compound being built does not allocate a `JavaString` only to drop it.
+/// The buffer is borrowed only for the call: never nest these helpers.
+fn with_key_scratch<R>(key: &str, f: impl FnOnce(&JavaString) -> R) -> R {
+    thread_local! {
+        static KEY_SCRATCH: std::cell::RefCell<JavaString> = const {
+            std::cell::RefCell::new(JavaString(Vec::new()))
+        };
+    }
+    KEY_SCRATCH.with_borrow_mut(|units| {
+        units.0.clear();
+        if key.is_ascii() {
+            units.0.extend(key.bytes().map(u16::from));
+        } else {
+            units.0.extend(key.encode_utf16());
+        }
+        f(units)
+    })
+}
+
+/// [`put`](crate::save::put) without allocating the key when it already exists.
+fn put_map(map: &mut Compound, key: &str, value: Tag) {
+    with_key_scratch(key, |k| match map.get_mut(k) {
+        Some(slot) => *slot = value,
+        None => {
+            map.insert(k.clone(), value);
+        }
+    });
+}
+fn put_tag(tag: &mut Tag, key: &str, value: Tag) {
+    if let Tag::Compound(map) = tag {
+        put_map(map, key, value);
+    }
+}
+fn or_insert_map(map: &mut Compound, key: &str, value: Tag) {
+    with_key_scratch(key, |k| {
+        if !map.contains_key(k) {
+            map.insert(k.clone(), value);
+        }
+    });
+}
+fn remove_map(map: &mut Compound, key: &str) {
+    with_key_scratch(key, |k| {
+        map.remove(k);
+    });
+}
+fn get_map<'a>(map: &'a Compound, key: &str) -> Option<&'a Tag> {
+    with_key_scratch(key, |k| map.get(k))
 }
 
 fn hidden_effect_nbt(effect: &crate::effects::EffectInstance) -> Tag {
@@ -66,6 +117,42 @@ fn hidden_effect_nbt(effect: &crate::effects::EffectInstance) -> Tag {
         fields.push(("hidden_effect", hidden_effect_nbt(hidden)));
     }
     Tag::compound(fields)
+}
+/// `LivingEntity.addAdditionalSaveData`'s `active_effects` list
+/// (`MobEffectInstance.CODEC`): each active effect with its flags and modeled
+/// weaker instance, as `mob_to_nbt` and `armor_stand_to_nbt` save it.
+fn effects_nbt(
+    effects: &[crate::mobs::StoredEffect],
+    chains: &[crate::effects::EffectInstance],
+    hidden_effects: &[&'static str],
+    ambient_effects: &[&'static str],
+) -> Vec<Tag> {
+    effects
+        .iter()
+        .map(|effect| {
+            let show_icon = effect.show_icon;
+            let (effect, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
+            let shown = !hidden_effects.contains(&effect);
+            let ambient = ambient_effects.contains(&effect);
+            let mut e = vec![("id", string(crate::brewing::namespaced(effect)))];
+            // The codec leaves out an amplifier of 0 (its default).
+            if amplifier != 0 {
+                e.push(("amplifier", Tag::Byte(amplifier.clamp(0, 255) as u8 as i8)));
+            }
+            e.push(("duration", Tag::Int(duration)));
+            if ambient {
+                e.push(("ambient", Tag::Byte(1)));
+            }
+            if !shown {
+                e.push(("show_particles", Tag::Byte(0)));
+            }
+            e.push(("show_icon", Tag::Byte(i8::from(show_icon))));
+            if let Some(hidden) = chains.iter().find(|e| e.id == effect) {
+                e.push(("hidden_effect", hidden_effect_nbt(hidden)));
+            }
+            Tag::compound(e)
+        })
+        .collect()
 }
 
 /// A saved effect's `amplifier` (`MobEffectInstance.Details`): Codec.BYTE uses boxed
@@ -132,20 +219,20 @@ pub fn rotation(tag: &Tag) -> [f32; 2] {
 /// one tick off a positive `Fire`, which an unset or spent `Fire` leaves alone.
 pub fn count_down_fire(tag: &mut Tag) {
     let Tag::Compound(c) = tag else { return };
-    if let Some(ticks) = number(c.get(&"Fire".into())).map(|v| v as i16)
+    if let Some(ticks) = number(get_map(c, "Fire")).map(|v| v as i16)
         && ticks > 0
     {
-        c.insert("Fire".into(), Tag::Short(ticks - 1));
+        put_map(c, "Fire", Tag::Short(ticks - 1));
     }
 }
 /// `Entity.baseTick` of a fire-immune entity (an `AreaEffectCloud`): a positive
 /// `Fire` is cleared on its tick, while a loaded 0 or negative value stays.
 pub fn clear_positive_fire(tag: &mut Tag) {
     let Tag::Compound(c) = tag else { return };
-    if let Some(ticks) = number(c.get(&"Fire".into())).map(|v| v as i16)
+    if let Some(ticks) = number(get_map(c, "Fire")).map(|v| v as i16)
         && ticks > 0
     {
-        c.insert("Fire".into(), Tag::Short(0));
+        put_map(c, "Fire", Tag::Short(0));
     }
 }
 /// `Entity.load`'s angles on a fresh entity: `setYRot` and `setXRot` discard a
@@ -193,14 +280,13 @@ pub fn write_saved_flags(tag: &mut Tag, on_ground: bool, no_gravity: bool) {
     let Tag::Compound(map) = tag else {
         return;
     };
-    map.insert("OnGround".into(), Tag::Byte(i8::from(on_ground)));
-    map.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
+    put_map(map, "OnGround", Tag::Byte(i8::from(on_ground)));
+    put_map(map, "Invulnerable", Tag::Byte(i8::from(invulnerable)));
     for (key, value) in optional {
-        let key = key.into();
         if value {
-            map.insert(key, Tag::Byte(1));
+            put_map(map, key, Tag::Byte(1));
         } else {
-            map.remove(&key);
+            remove_map(map, key);
         }
     }
 }
@@ -266,12 +352,12 @@ fn legacy_keys(id: &str) -> &'static [&'static str] {
 /// (command tags, `CustomData`, mod data) are not touched.
 pub fn strip_legacy_entity_keys(tag: &mut Tag) {
     let Tag::Compound(map) = tag else { return };
-    map.remove(&horizon_core::nbt::JavaString::from("FallDistance"));
-    let Some(id) = text(map.get(&"id".into())) else {
+    remove_map(map, "FallDistance");
+    let Some(id) = text(get_map(map, "id")) else {
         return;
     };
     for key in legacy_keys(&id) {
-        map.remove(&horizon_core::nbt::JavaString::from(*key));
+        remove_map(map, key);
     }
 }
 
@@ -318,12 +404,12 @@ impl Base<'_> {
             ("OnGround", Tag::Byte(i8::from(self.on_ground))),
             ("fall_distance", Tag::Double(self.fall_distance.to_bits())),
         ] {
-            put(&mut tag, key, value);
+            put_tag(&mut tag, key, value);
         }
         if let Tag::Compound(map) = &mut tag {
             // Entity.saveWithoutId writes Tags only for a nonempty live set.
-            if matches!(map.get(&"Tags".into()), Some(Tag::List(tags)) if tags.is_empty()) {
-                map.remove(&"Tags".into());
+            if matches!(get_map(map, "Tags"), Some(Tag::List(tags)) if tags.is_empty()) {
+                remove_map(map, "Tags");
             }
             for (key, value) in [
                 // Entity.remainingFireTicks starts at 0 (-1 was the old default).
@@ -332,7 +418,7 @@ impl Base<'_> {
                 ("Invulnerable", Tag::Byte(0)),
                 ("PortalCooldown", Tag::Int(0)),
             ] {
-                map.entry(key.into()).or_insert(value);
+                or_insert_map(map, key, value);
             }
             // Vanilla saves these from typed fields (getShortOr/getIntOr on
             // load): a raw value of another numeric type is rewritten in
@@ -360,8 +446,8 @@ impl Base<'_> {
     fn non_mob_tag(&self, raw: Option<&Tag>) -> Tag {
         let mut tag = self.tag(raw);
         if let Tag::Compound(map) = &mut tag {
-            map.remove(&"NoAI".into());
-            map.remove(&"PersistenceRequired".into());
+            remove_map(map, "NoAI");
+            remove_map(map, "PersistenceRequired");
         }
         tag
     }
@@ -382,7 +468,7 @@ pub fn fill_common_defaults(tag: &mut Tag) {
         ("Invulnerable", Tag::Byte(0)),
         ("PortalCooldown", Tag::Int(0)),
     ] {
-        map.entry(key.into()).or_insert(value);
+        or_insert_map(map, key, value);
     }
 }
 
@@ -437,13 +523,18 @@ use crate::mobs::persistent_anger;
 /// The single player's UUID (`offline_uuid("Player")`): the entity the
 /// neutral mobs are angry at.
 pub(crate) fn player_uuid() -> [i32; 4] {
-    let u = horizon_protocol::crypto::offline_uuid("Player");
-    [
-        (u >> 96) as u32 as i32,
-        (u >> 64) as u32 as i32,
-        (u >> 32) as u32 as i32,
-        u as u32 as i32,
-    ]
+    // The offline UUID is a pure function of "Player"; computing its MD5 on
+    // every save of a mob angry at the player is pure waste.
+    static PLAYER_UUID: std::sync::OnceLock<[i32; 4]> = std::sync::OnceLock::new();
+    *PLAYER_UUID.get_or_init(|| {
+        let u = horizon_protocol::crypto::offline_uuid("Player");
+        [
+            (u >> 96) as u32 as i32,
+            (u >> 64) as u32 as i32,
+            (u >> 32) as u32 as i32,
+            u as u32 as i32,
+        ]
+    })
 }
 /// The UUID a save writes for a reference to `who`. A mob is only an id here:
 /// its UUID lives in the game layer (`EntityMemory.uuids`), which is what
@@ -680,21 +771,6 @@ pub fn state_to_nbt(registry: &BlockRegistry, state: BlockStateId) -> Tag {
         None => string("minecraft:air"),
     }
 }
-/// The string-valued entries of a compound tag field, lossily decoded: a
-/// missing or non-compound field reads as no entries, and a non-string
-/// value is skipped (an invalid value for its property).
-fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
-    match tag.get(key) {
-        Some(Tag::Compound(map)) => map
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
 /// A modern saved entry read tolerantly: a bare block name, or
 /// `{id, properties}` with its string-valued properties. `None` when the
 /// entry carries no readable block name.
@@ -705,7 +781,10 @@ fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> 
             let Tag::String(name) = tag.get("id")? else {
                 return None;
             };
-            Some((name.to_string_lossy(), string_properties(tag, "properties")))
+            Some((
+                name.to_string_lossy(),
+                horizon_world::registry::string_properties(tag, "properties"),
+            ))
         }
     }
 }
@@ -716,7 +795,10 @@ fn modern_name_properties(tag: &Tag) -> Option<(String, Vec<(String, String)>)> 
 /// own property's default. A name the registry does not know is `None`.
 pub fn state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateId> {
     let (name, properties) = match tag.get("Name") {
-        Some(Tag::String(name)) => (name.to_string_lossy(), string_properties(tag, "Properties")),
+        Some(Tag::String(name)) => (
+            name.to_string_lossy(),
+            horizon_world::registry::string_properties(tag, "Properties"),
+        ),
         _ => modern_name_properties(tag)?,
     };
     let properties: Vec<(&str, &str)> = properties
@@ -772,7 +854,7 @@ pub fn mob_to_nbt(
         ("CanPickUpLoot", Tag::Byte(i8::from(m.can_pick_up_loot()))),
         ("PersistenceRequired", Tag::Byte(i8::from(m.persistent))),
     ] {
-        put(&mut tag, key, value);
+        put_tag(&mut tag, key, value);
     }
     mob_death::write(m, &mut tag);
     ai_pause::write_ai_paused(m.ai.ai_paused, &mut tag);
@@ -782,11 +864,11 @@ pub fn mob_to_nbt(
         unreachable!()
     };
     if let Some((pos, radius)) = m.ai.home.filter(|(_, radius)| *radius != -1) {
-        map.insert("home_radius".into(), Tag::Int(radius));
-        map.insert("home_pos".into(), Tag::IntArray(pos.to_vec()));
+        put_map(map, "home_radius", Tag::Int(radius));
+        put_map(map, "home_pos", Tag::IntArray(pos.to_vec()));
     } else {
-        map.remove(&"home_radius".into());
-        map.remove(&"home_pos".into());
+        remove_map(map, "home_radius");
+        remove_map(map, "home_pos");
     }
     // AbstractFish/Axolotl.addAdditionalSaveData always write the flag.
     // Tadpole.fromBucket is always true, and its setter ignores loaded input.
@@ -798,14 +880,14 @@ pub fn mob_to_nbt(
         _ => None,
     };
     if let Some(value) = from_bucket {
-        put(&mut tag, "FromBucket", Tag::Byte(i8::from(value)));
+        put_tag(&mut tag, "FromBucket", Tag::Byte(i8::from(value)));
     }
     // Mob.addAdditionalSaveData: the death loot table, and its seed when set.
     if let Some(table) = &m.extra.death_loot_table {
-        put(&mut tag, "DeathLootTable", string(table));
+        put_tag(&mut tag, "DeathLootTable", string(table));
     }
     if m.extra.death_table_seed != 0 {
-        put(
+        put_tag(
             &mut tag,
             "DeathLootTableSeed",
             Tag::Long(m.extra.death_table_seed),
@@ -814,7 +896,7 @@ pub fn mob_to_nbt(
     // `NeutralMob.addPersistentAngerSaveData`: the anger ends at an
     // absolute game time, and the target is the entity the mob is angry at.
     if persistent_anger(m.species()) {
-        put(
+        put_tag(
             &mut tag,
             "anger_end_time",
             // The absolute value as it is, also zero or one already past.
@@ -824,14 +906,14 @@ pub fn mob_to_nbt(
         // the level has (`uuid_of`). A mob target read from the save that is
         // not yet resolved in the world keeps the loaded UUID.
         match m.extra.angry_at_ref {
-            Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
+            Some(uuid) => put_tag(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
             None => match m.extra.angry_at {
                 Some(crate::mobs::Who::Mob(0)) => {}
                 target => match target.and_then(|who| who_uuid(who, &mut uuid_of)) {
-                    Some(uuid) => put(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
+                    Some(uuid) => put_tag(&mut tag, "angry_at", Tag::IntArray(uuid.to_vec())),
                     None => {
                         if let Tag::Compound(map) = &mut tag {
-                            map.remove(&"angry_at".into());
+                            remove_map(map, "angry_at");
                         }
                     }
                 },
@@ -886,15 +968,15 @@ pub fn mob_to_nbt(
     }
     // `Entity.saveWithoutId` writes the flag only when set.
     if m.name_visible {
-        put(&mut tag, "CustomNameVisible", Tag::Byte(1));
+        put_tag(&mut tag, "CustomNameVisible", Tag::Byte(1));
     } else if let Tag::Compound(map) = &mut tag {
-        map.remove(&"CustomNameVisible".into());
+        remove_map(map, "CustomNameVisible");
     }
     // A styled name from the save stays unless the name changed.
     if m.custom_name_changed(tag.get("CustomName"))
         && let Some(name) = m.custom_name_tag()
     {
-        put(&mut tag, "CustomName", name);
+        put_tag(&mut tag, "CustomName", name);
     }
     let Tag::Compound(map) = &mut tag else {
         return tag;
@@ -906,57 +988,41 @@ pub fn mob_to_nbt(
         ("Glowing", m.glowing),
     ] {
         if on {
-            map.insert(key.into(), Tag::Byte(1));
+            put_map(map, key, Tag::Byte(1));
         } else {
-            map.remove(&horizon_core::nbt::JavaString::from(key));
+            remove_map(map, key);
         }
     }
     // LivingEntity.addAdditionalSaveData: `active_effects` only when there are
     // any (MobEffectInstance.CODEC), including their modeled weaker instances.
     if m.extra.effects.is_empty() {
-        map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        remove_map(map, "active_effects");
     } else {
-        let effects = m.extra.effects.iter().map(|effect| {
-            let show_icon = effect.show_icon;
-            let (effect, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
-            let shown = !m.extra.hidden_effects.contains(&effect);
-            let ambient = m.extra.ambient_effects.contains(&effect);
-            let mut e = vec![("id", string(crate::brewing::namespaced(effect)))];
-            // The codec leaves out an amplifier of 0 (its default).
-            if amplifier != 0 {
-                e.push(("amplifier", Tag::Byte(amplifier.clamp(0, 255) as u8 as i8)));
-            }
-            e.push(("duration", Tag::Int(duration)));
-            if ambient {
-                e.push(("ambient", Tag::Byte(1)));
-            }
-            if !shown {
-                e.push(("show_particles", Tag::Byte(0)));
-            }
-            e.push(("show_icon", Tag::Byte(i8::from(show_icon))));
-            if let Some(hidden) = m.extra.effect_chains.iter().find(|e| e.id == effect) {
-                e.push(("hidden_effect", hidden_effect_nbt(hidden)));
-            }
-            Tag::compound(e)
-        });
-        map.insert("active_effects".into(), Tag::List(effects.collect()));
+        put_map(
+            map,
+            "active_effects",
+            Tag::List(effects_nbt(
+                &m.extra.effects,
+                &m.extra.effect_chains,
+                &m.extra.hidden_effects,
+                &m.extra.ambient_effects,
+            )),
+        );
     }
-    map.insert(
-        "Invulnerable".into(),
+    put_map(
+        map,
+        "Invulnerable",
         Tag::Byte(i8::from(m.invulnerable_flag)),
     );
     // Entity.saveWithoutId: `invulnerable_time` — the entity-level window
     // (arismoko/horizon#916), not the hurt cooldown (LivingEntity saves none) — only while
     // it runs.
     if m.invulnerable_time > 0 {
-        map.insert("invulnerable_time".into(), Tag::Int(m.invulnerable_time));
+        put_map(map, "invulnerable_time", Tag::Int(m.invulnerable_time));
     } else {
-        map.remove(&horizon_core::nbt::JavaString::from("invulnerable_time"));
+        remove_map(map, "invulnerable_time");
     }
-    map.insert(
-        "LeftHanded".into(),
-        Tag::Byte(i8::from(m.extra.left_handed)),
-    );
+    put_map(map, "LeftHanded", Tag::Byte(i8::from(m.extra.left_handed)));
     // Keys of older formats that structure templates still carry.
     for key in [
         "HandItems",
@@ -967,18 +1033,15 @@ pub fn mob_to_nbt(
         "HurtByTimestamp",
         "Leashed",
     ] {
-        map.remove(&horizon_core::nbt::JavaString::from(key));
+        remove_map(map, key);
     }
     if m.ticks_frozen > 0 {
-        map.insert("TicksFrozen".into(), Tag::Int(m.ticks_frozen));
+        put_map(map, "TicksFrozen", Tag::Int(m.ticks_frozen));
     } else {
-        map.remove(&horizon_core::nbt::JavaString::from("TicksFrozen"));
+        remove_map(map, "TicksFrozen");
     }
     // LivingEntity.addAdditionalSaveData: `putBoolean(FallFlying, isFallFlying())`.
-    map.insert(
-        "FallFlying".into(),
-        Tag::Byte(i8::from(m.extra.fall_flying)),
-    );
+    put_map(map, "FallFlying", Tag::Byte(i8::from(m.extra.fall_flying)));
     for (key, value) in [
         ("AbsorptionAmount", Tag::Float(0)),
         (
@@ -986,12 +1049,44 @@ pub fn mob_to_nbt(
             Tag::compound([("memories", Tag::Compound(Compound::new()))]),
         ),
     ] {
-        map.entry(key.into()).or_insert(value);
+        or_insert_map(map, key, value);
     }
-    map.insert(
-        "current_impulse_context_reset_grace_time".into(),
+    put_map(
+        map,
+        "current_impulse_context_reset_grace_time",
         Tag::Int(m.impulse_grace_time),
     );
+    // `LivingEntity.addAdditionalSaveData`:
+    // `storeNullable(current_explosion_impact_pos, …)` writes no key for a
+    // null impact point, so a stale loaded copy goes too.
+    match m.impulse_impact_pos {
+        Some(pos) => {
+            map.insert(
+                "current_explosion_impact_pos".into(),
+                crate::save::doubles(&[pos.x, pos.y, pos.z]),
+            );
+        }
+        None => {
+            map.remove(&"current_explosion_impact_pos".into());
+        }
+    }
+    // `LivingEntity.addAdditionalSaveData`: `lastHurtByPlayer` and its memory
+    // time, only while the reference stands; otherwise neither key (a stale
+    // loaded copy included). The mob reference beside it is the game layer's
+    // save-time projection (`put_last_hurt_by_mob`).
+    match m.ai.last_hurt_by_player_ref {
+        Some(uuid) => {
+            map.insert("last_hurt_by_player".into(), Tag::IntArray(uuid.to_vec()));
+            map.insert(
+                "last_hurt_by_player_memory_time".into(),
+                Tag::Int(m.ai.last_hurt_by_player),
+            );
+        }
+        None => {
+            map.remove(&"last_hurt_by_player".into());
+            map.remove(&"last_hurt_by_player_memory_time".into());
+        }
+    }
     // What the mob's class saves: a content mod's living type saves as its
     // template does (the `id` written above stays its own).
     let id = m.kind.class_id();
@@ -999,10 +1094,10 @@ pub fn mob_to_nbt(
     // parrot); a tadpole saves its own age.
     let species = m.species();
     if saves_age(species) {
-        map.insert("Age".into(), Tag::Int(m.extra.age));
-        map.insert("AgeLocked".into(), Tag::Byte(i8::from(m.extra.age_locked)));
+        put_map(map, "Age", Tag::Int(m.extra.age));
+        put_map(map, "AgeLocked", Tag::Byte(i8::from(m.extra.age_locked)));
         if species != crate::mobs::Species::Tadpole {
-            map.insert("ForcedAge".into(), Tag::Int(m.extra.forced_age));
+            put_map(map, "ForcedAge", Tag::Int(m.extra.forced_age));
         }
     } else if crate::mobs::finalize::ageable(species) {
         // AgeableMob.addAdditionalSaveData writes nothing when canBeABaby is
@@ -1010,23 +1105,24 @@ pub fn mob_to_nbt(
         // the slime and the magma cube: drop the ignored values a raw input
         // compound carried rather than writing them back out.
         for key in ["Age", "ForcedAge", "AgeLocked"] {
-            map.remove(&key.into());
+            remove_map(map, key);
         }
     }
     // Animal.addAdditionalSaveData: the love ticks left, whatever the save had.
     if is_animal(id) {
-        map.insert("InLove".into(), Tag::Int(m.extra.in_love));
+        put_map(map, "InLove", Tag::Int(m.extra.in_love));
         // Animal.addAdditionalSaveData: the player who fed it.
         if let Some(cause) = m.extra.love_cause {
-            map.insert("LoveCause".into(), Tag::IntArray(cause.to_vec()));
+            put_map(map, "LoveCause", Tag::IntArray(cause.to_vec()));
         } else {
-            map.remove(&"LoveCause".into());
+            remove_map(map, "LoveCause");
         }
     }
     // InventoryCarrier.writeInventoryToTag: the occupied stacks, even when empty.
     if matches!(id, "minecraft:pillager" | "minecraft:wandering_trader") {
-        map.insert(
-            "Inventory".into(),
+        put_map(
+            map,
+            "Inventory",
             Tag::List(
                 m.extra
                     .inventory
@@ -1044,18 +1140,21 @@ pub fn mob_to_nbt(
         && let Some((_, variant)) =
             crate::mobs::finalize::species_variant_component(species, m.extra.variant)
     {
-        map.insert("variant".into(), string(&variant));
+        put_map(map, "variant", string(&variant));
     }
     if species == crate::mobs::Species::Chicken {
-        map.insert("EggLayTime".into(), Tag::Int(m.extra.egg_time));
+        put_map(map, "EggLayTime", Tag::Int(m.extra.egg_time));
     }
-    let sounds = crate::mobs::finalize::sound_variants(species);
-    if !sounds.is_empty() {
-        let sound = m.extra.sound_variant.and_then(|i| sounds.get(i as usize));
-        let sound = sound.copied().unwrap_or("classic");
-        map.insert(
-            "sound_variant".into(),
-            string(&format!("minecraft:{sound}")),
+    if !crate::mobs::finalize::sound_variants(species).is_empty() {
+        let sound = m
+            .extra
+            .sound_variant
+            .and_then(|i| crate::mobs::finalize::sound_name(species, i));
+        let sound = sound.unwrap_or("classic");
+        put_map(
+            map,
+            "sound_variant",
+            string(&crate::mobs::pack_variants::qualified(sound)),
         );
     }
     match id {
@@ -1205,6 +1304,10 @@ pub fn mob_to_nbt(
             map.insert("EatingHaystack".into(), Tag::Byte(i8::from(m.extra.flag)));
             if let Some(owner) = m.extra.owner {
                 map.insert("Owner".into(), Tag::IntArray(owner.to_vec()));
+            } else {
+                // `EntityReference.store` writes nothing for a null owner, so
+                // a cleared owner must not resurrect from the loaded compound.
+                map.remove(&"Owner".into());
             }
             if id == "minecraft:horse" {
                 let loaded = map.get(&"Variant".into()).and_then(int_value);
@@ -1721,14 +1824,9 @@ pub fn mob_to_nbt(
         for slot in horizon_items::equipment::MAINHAND..=head {
             equipment[slot] = crate::mobs::finalize::item_stack(m, slot);
         }
-        // The captain's ominous banner keeps its patterns.
-        if equipment[head].as_ref().is_some_and(|banner| {
-            &*banner.item == crate::mobs::raider::BANNER
-                && banner.extra.is_none()
-                && crate::mobs::raider::is_raider(m.species())
-        }) {
-            equipment[head] = Some(crate::mobs::raider::ominous_banner());
-        }
+        // The head stack is saved as worn: a plain white banner a raider
+        // holds stays plain (a patrol leader wearing one is no captain, and
+        // saving must not make it one on reload).
         equipment.store(map);
         put_live_attributes(map, &m.extra.live);
     }
@@ -1767,14 +1865,14 @@ const MOB_ONLY_KEYS: [&str; 10] = [
 /// The live map's instances and the loaded attributes nothing else models,
 /// over the saved `attributes` list (`AttributeMap.pack`).
 pub fn put_live_attributes(map: &mut Compound, live: &crate::living_attributes::LivingAttributes) {
-    let mut list = match map.get(&"attributes".into()) {
+    let mut list = match get_map(map, "attributes") {
         Some(Tag::List(l)) => l.clone(),
         _ => Vec::new(),
     };
     let before = list.clone();
     live.save_into(&mut list);
     if list != before {
-        map.insert("attributes".into(), Tag::List(list));
+        put_map(map, "attributes", Tag::List(list));
     }
 }
 /// `AttributeInstance.Packed` of the attributes with a base or permanent
@@ -2275,8 +2373,12 @@ fn mob_from_nbt_at(
     }
     mob_death::read(&mut m, tag);
     m.ai.ai_paused = ai_pause::read(tag);
-    m.impulse_grace_time =
-        number(tag.get("current_impulse_context_reset_grace_time")).unwrap_or(0) as i32;
+    // `LivingEntity.readAdditionalSaveData`: the grace time
+    // (`getIntOr(…, 0)`) and the impact point (`read(…).orElse(null)`), as
+    // `save::saved_impulse` reads them for a player.
+    let impulse = crate::save::saved_impulse(Some(tag));
+    m.impulse_grace_time = impulse.reset_grace_time;
+    m.impulse_impact_pos = impulse.impact_position;
     // Mob.readAdditionalSaveData overrides what the constructor set (copper
     // golems and elder guardians start persistent).
     m.persistent = flag(tag, "PersistenceRequired");
@@ -2285,9 +2387,27 @@ fn mob_from_nbt_at(
     m.extra.death_table_seed = number(tag.get("DeathLootTableSeed")).unwrap_or(0);
     refs::read_last_hurt_by(&mut m, tag);
     // `NeutralMob.readPersistentAngerSaveData`: the anger end time and the
-    // target come back with the mob.
+    // target come back with the mob. `anger_end_time` by `getLong` wins;
+    // absent, the legacy `AngerTime` by `getInt` is ticks remaining, turned
+    // into an end time by `setTimeToRemainAngry` once a clock is known (see
+    // `neutral_anger::finish_load_anger`); both absent, -1.
     if persistent_anger(m.species()) {
-        m.extra.anger_end = number(tag.get("anger_end_time")).unwrap_or(-1);
+        match number(tag.get("anger_end_time")) {
+            Some(end) => {
+                m.extra.anger_end = end;
+                m.extra.anger_time = None;
+            }
+            None => match tag.get("AngerTime").and_then(int_value) {
+                Some(remaining) => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = Some(i64::from(remaining));
+                }
+                None => {
+                    m.extra.anger_end = -1;
+                    m.extra.anger_time = None;
+                }
+            },
+        }
         // Anger at an entity other than the player is anger at a mob that may
         // not be resolved yet (`EntityReference`): kept as its UUID beside
         // the `Who::Mob(0)` sentinel, and still not `isAngryAtAllPlayers`.
@@ -2528,20 +2648,25 @@ fn mob_from_nbt_at(
             };
         }
     }
+    // `VariantUtils.readVariant(...).ifPresent(setVariant)`: a name the world's
+    // registry lacks leaves the variant as it was.
     if crate::mobs::finalize::saves_variant_name(m.species())
         && let Some(v) = text(tag.get("variant"))
+        && let Some(i) = crate::mobs::finalize::world_variant_index(m.species(), &v)
     {
-        m.extra.variant = crate::mobs::finalize::variant_index(m.species(), &v);
+        m.extra.variant = i;
     }
     if m.species() == crate::mobs::Species::Chicken
         && let Some(t) = number(tag.get("EggLayTime"))
     {
         m.extra.egg_time = t as i32;
     }
-    if let Some(v) = text(tag.get("sound_variant")) {
-        let v = v.trim_start_matches("minecraft:");
-        let sounds = crate::mobs::finalize::sound_variants(m.species());
-        m.extra.sound_variant = sounds.iter().position(|n| *n == v).map(|i| i as u8);
+    // As the variant above: a name the world's registry lacks leaves the
+    // sound variant as it was, instead of clearing it.
+    if let Some(v) = text(tag.get("sound_variant"))
+        && let Some(i) = crate::mobs::finalize::world_sound_index(m.species(), &v)
+    {
+        m.extra.sound_variant = Some(i);
     }
     match m.species() {
         crate::mobs::Species::Fox => {
@@ -2586,10 +2711,11 @@ fn mob_from_nbt_at(
         }
         crate::mobs::Species::Rabbit => {
             // Rabbit.Variant.byId: an unknown id is brown.
-            m.extra.variant = match number(tag.get("RabbitType")).unwrap_or(0) {
+            let variant = match number(tag.get("RabbitType")).unwrap_or(0) {
                 v @ (0..=5 | 99) => v as u8,
                 _ => 0,
             };
+            crate::mobs::rabbit::set_variant(&mut m, variant);
         }
         crate::mobs::Species::Goat => crate::mobs::goat::read_nbt(&mut m, tag),
         _ => {}
@@ -3004,17 +3130,17 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
             ),
         ),
     ] {
-        put(&mut tag, key, value);
+        put_tag(&mut tag, key, value);
     }
     if let Some(thrower) = e.thrower {
-        put(&mut tag, "Thrower", Tag::IntArray(thrower.to_vec()));
+        put_tag(&mut tag, "Thrower", Tag::IntArray(thrower.to_vec()));
     } else if let Tag::Compound(map) = &mut tag {
-        map.remove(&"Thrower".into());
+        remove_map(map, "Thrower");
     }
     if let Some(target) = e.target {
-        put(&mut tag, "Owner", Tag::IntArray(target.to_vec()));
+        put_tag(&mut tag, "Owner", Tag::IntArray(target.to_vec()));
     } else if let Tag::Compound(map) = &mut tag {
-        map.remove(&"Owner".into());
+        remove_map(map, "Owner");
     }
     // Entity.saveWithoutId writes NoGravity from the live flag, only when set: a
     // loaded raw copy must not outlive a flag cleared since.
@@ -3169,6 +3295,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         previous: position,
         velocity: motion(tag),
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         vertical_collision: false,
         horizontal_collision: false,
         // Entity.load: getDoubleOr, any number widened.
@@ -3182,6 +3309,7 @@ pub fn item_entity_from_nbt(tag: &Tag, id: u32, bob_offset: f32) -> Option<ItemE
         was_touching_water: false,
         // The caller gives it the own random that drew its UUID and bobOffs.
         random: horizon_core::random::EntityRandom::own(LegacyRandom::new(0)),
+        size_answer: None,
     })
 }
 
@@ -3284,6 +3412,7 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         value: tag.get("Value").and_then(int_value).unwrap_or(0) as i16 as i32,
         age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         on_ground: flag(tag, "OnGround"),
+        support: Default::default(),
         count,
         ticks: 0,
         health: number(tag.get("Health")).unwrap_or(5) as i32,
@@ -3291,6 +3420,9 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         // ExperienceOrb's followingPlayer is transient: never saved, so a
         // loaded orb starts without one.
         following: None,
+        // A loaded entity starts with `firstTick` set again.
+        first_tick: true,
+        size_answer: None,
     };
     vec![orb]
 }
@@ -3330,7 +3462,7 @@ pub fn arrow_to_nbt(
     let mut tag = base.tag(raw);
     // `SpectralArrow.addAdditionalSaveData` always writes its integer duration.
     if base.id == "minecraft:spectral_arrow" {
-        put(&mut tag, "Duration", Tag::Int(a.spectral_duration));
+        put_tag(&mut tag, "Duration", Tag::Int(a.spectral_duration));
     }
     for (key, value) in [
         ("Fire", Tag::Short(a.fire_ticks as i16)),
@@ -3345,37 +3477,37 @@ pub fn arrow_to_nbt(
         ("HasBeenShot", Tag::Byte(i8::from(a.has_been_shot))),
         ("item", item_to_nbt(&a.pickup_item)),
     ] {
-        put(&mut tag, key, value);
+        put_tag(&mut tag, key, value);
     }
     if let Tag::Compound(map) = &mut tag {
-        let sound = a.saved_sound_event(map.get(&"SoundEvent".into()));
-        map.insert("SoundEvent".into(), sound);
+        let sound = a.saved_sound_event(get_map(map, "SoundEvent"));
+        put_map(map, "SoundEvent", sound);
         // Projectile: LeftOwner only when set; Owner as the UUID.
-        map.remove(&"LeftOwner".into());
-        map.remove(&"inBlockState".into());
-        map.remove(&"weapon".into());
-        map.remove(&"can_break".into());
+        remove_map(map, "LeftOwner");
+        remove_map(map, "inBlockState");
+        remove_map(map, "weapon");
+        remove_map(map, "can_break");
     }
     if let Some(weapon) = &a.fired_from_weapon {
-        put(&mut tag, "weapon", item_to_nbt(weapon));
+        put_tag(&mut tag, "weapon", item_to_nbt(weapon));
     }
     // `Projectile.addAdditionalSaveData`: the actual decoded predicate,
     // never a stale source compound or the pickup item's component patch.
     if let Some(predicate) = &p.can_break {
-        put(&mut tag, "can_break", predicate.clone());
+        put_tag(&mut tag, "can_break", predicate.clone());
     }
     if p.left_owner {
-        put(&mut tag, "LeftOwner", Tag::Byte(1));
+        put_tag(&mut tag, "LeftOwner", Tag::Byte(1));
     }
     if let Some(state) = in_block {
-        put(&mut tag, "inBlockState", state);
+        put_tag(&mut tag, "inBlockState", state);
     }
     // Entity.saveWithoutId writes NoGravity only when set.
     if p.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
+        put_tag(&mut tag, "NoGravity", Tag::Byte(1));
     }
     if let Some(owner) = owner {
-        put(&mut tag, "Owner", Tag::IntArray(owner.to_vec()));
+        put_tag(&mut tag, "Owner", Tag::IntArray(owner.to_vec()));
     }
     Some(tag)
 }
@@ -3605,7 +3737,7 @@ pub fn throwable_to_nbt(
     put_projectile_entity_fields(&mut tag, p);
     // Entity.saveWithoutId writes NoGravity only when set.
     if p.no_gravity {
-        put(&mut tag, "NoGravity", Tag::Byte(1));
+        put_tag(&mut tag, "NoGravity", Tag::Byte(1));
     }
     // the loaded item stays (blue egg, potion effects) at `setItem`'s count 1.
     if let Tag::Compound(m) = &mut tag {
@@ -3661,8 +3793,12 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
 /// `LlamaSpit` and `ShulkerBullet` as `/summon` or a chunk loads them, with
 /// `ShulkerBullet.readAdditionalSaveData`'s `Dir`, `Steps` and per-axis target
 /// deltas: `Projectile`'s `Owner`, `LeftOwner`, `NoGravity` and the motion.
-/// `target` is the entity the caller resolved from `Target`; a bullet loaded
-/// without one falls (`ShulkerBullet.tick`).
+/// `target` is the entity the caller resolved from `Target` at load; the
+/// bullet also keeps the `Target` UUID itself (`target_uuid`), until its
+/// first tick: the game layer resolves it then, and a lookup that answers
+/// nothing drops it for good (vanilla latches `finalTarget` null), while a
+/// save before that tick writes it back. A bullet with neither falls
+/// (`ShulkerBullet.tick`).
 pub fn spit_or_bullet_from_nbt(
     tag: &Tag,
     player: Option<[i32; 4]>,
@@ -3697,6 +3833,11 @@ pub fn spit_or_bullet_from_nbt(
     p.velocity = motion(tag);
     [p.yaw, p.pitch] = rotation(tag);
     p.owner_uuid = owner;
+    // `EntityReference.read`: the `Target` UUID is kept even while the entity
+    // it names is not in the level; `target` above is only its first answer.
+    if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+        p.target_uuid = bullet_target(tag);
+    }
     // `Projectile.readAdditionalSaveData`'s can_break.
     p.can_break = tag
         .get("can_break")
@@ -3734,8 +3875,10 @@ pub fn spit_or_bullet_to_nbt(
     put_projectile(&mut tag, p, owner);
     put_projectile_entity_fields(&mut tag, p);
     // `ShulkerBullet.addAdditionalSaveData`: the target it homes on (written
-    // only while it has one), the step it is on (omitted while it has not
-    // chosen one), the steps left and the per-axis target deltas.
+    // while it has one — the retained `Target` UUID even while that entity is
+    // away, which the caller's resolved `target` only stands in for), the step
+    // it is on (omitted while it has not chosen one), the steps left and the
+    // per-axis target deltas.
     if let ProjectileKind::ShulkerBullet {
         dir, steps, delta, ..
     } = &p.kind
@@ -3744,7 +3887,7 @@ pub fn spit_or_bullet_to_nbt(
             map.remove(&"Target".into());
             map.remove(&"Dir".into());
         }
-        if let Some(target) = target {
+        if let Some(target) = p.target_uuid.or(target) {
             put(&mut tag, "Target", uuid_tag(target));
         }
         if let Some(dir) = dir {
@@ -4048,6 +4191,7 @@ pub fn cushion_from_nbt(tag: &Tag, id: u32) -> Option<Cushion> {
         color,
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
+        size_answer: None,
     })
 }
 
@@ -4128,6 +4272,7 @@ pub fn item_frame_from_nbt(tag: &Tag, id: u32) -> Option<ItemFrame> {
         check_interval: 0,
         custom_name: tag.get("CustomName").cloned(),
         random: horizon_core::random::EntityRandom::own(crate::random_source::entity()),
+        size_answer: None,
     })
 }
 /// ArmorStand.addAdditionalSaveData with LivingEntity's `equipment`.
@@ -4145,30 +4290,6 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     // `equipment` is saved only when something is worn, `Marker` only when set.
     if let Tag::Compound(map) = &mut tag {
         a.equipment.store(map);
-    }
-    // LivingEntity.addAdditionalSaveData: `active_effects` only when there
-    // are any. (Hidden chains are not modeled on stands.)
-    if let Tag::Compound(map) = &mut tag {
-        if a.effects.is_empty() {
-            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
-        } else {
-            let effects = a.effects.iter().map(|effect| {
-                let mut e = vec![("id", string(crate::brewing::namespaced(effect.id)))];
-                if effect.amplifier != 0 {
-                    e.push((
-                        "amplifier",
-                        Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
-                    ));
-                }
-                e.push(("duration", Tag::Int(effect.duration)));
-                if a.hidden_effects.contains(&effect.id) {
-                    e.push(("show_particles", Tag::Byte(0)));
-                }
-                e.push(("show_icon", Tag::Byte(i8::from(effect.show_icon))));
-                Tag::compound(e)
-            });
-            map.insert("active_effects".into(), Tag::List(effects.collect()));
-        }
     }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
     for (key, value) in [
@@ -4256,6 +4377,21 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
             ]));
         }
         put_live_attributes(map, &a.live);
+        // LivingEntity.addAdditionalSaveData (through ArmorStand's): the
+        // stand's active effects, only when there are any.
+        if a.effects.is_empty() {
+            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        } else {
+            map.insert(
+                "active_effects".into(),
+                Tag::List(effects_nbt(
+                    &a.effects,
+                    &a.effect_chains,
+                    &a.hidden_effects,
+                    &a.ambient_effects,
+                )),
+            );
+        }
     }
     tag
 }
@@ -4274,6 +4410,10 @@ fn normalize_pitch(pitch: f32) -> f32 {
 pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
+    // Entity.load sets yaw/head yaw from Rotation without writing yBodyRot,
+    // so a freshly loaded stand starts with zero current body yaw.
+    a.body_yaw = 0.0;
+    a.previous_body_yaw = 0.0;
     a.pitch = normalize_pitch(rot[1]);
     a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
@@ -4301,7 +4441,7 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     }
     a.live.load(tag.get("attributes"), |_| true);
     // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the
-    // last entry of an effect winning (hidden chains are not modeled).
+    // last entry of an effect winning (as the mob load reads them).
     if let Some(Tag::List(effects)) = tag.get("active_effects") {
         for e in effects {
             let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
@@ -4310,14 +4450,24 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
             let effect = crate::brewing::namespaced(def.id);
             let duration = number(e.get("duration")).unwrap_or(0) as i32;
             let amplifier = saved_amplifier(e);
+            // Details.CODEC: `show_particles` defaults to true, `show_icon` to `show_particles`.
             let particles = number(e.get("show_particles")) != Some(0);
             let mut stored = crate::mobs::StoredEffect::new(effect, duration, amplifier);
             stored.show_icon = number(e.get("show_icon")).map_or(particles, |v| v != 0);
             a.effects.retain(|x| x.id != effect);
             a.effects.push(stored);
+            a.effect_chains.retain(|x| x.id != effect);
+            if let Some(hidden) = e.get("hidden_effect") {
+                a.effect_chains.push(hidden_effect_from_nbt(effect, hidden));
+            }
             a.hidden_effects.retain(|h| *h != effect);
             if !particles {
                 a.hidden_effects.push(effect);
+            }
+            // Details.CODEC: `ambient` defaults to false.
+            a.ambient_effects.retain(|h| *h != effect);
+            if number(e.get("ambient")).is_some_and(|v| v != 0) {
+                a.ambient_effects.push(effect);
             }
         }
     }
@@ -4421,12 +4571,19 @@ pub fn ground_from_nbt(tag: &Tag) -> (bool, f64) {
 }
 
 use crate::mobs::villager::professions::save::villager_data;
-/// `AbstractVillager` "Offers" (`MerchantOffers.CODEC`).
+/// `AbstractVillager` "Offers" (`MerchantOffers.CODEC`): written only when
+/// the offers are made (not null); a null offers leaves no key, so the
+/// offers a loaded villager carried are not resurrected after its
+/// profession changed them away (`Villager.setVillagerData`).
 fn put_offers(map: &mut Compound, m: &Mob) {
-    let Some(t) = m.extra.trade.as_ref().filter(|t| !t.unset) else {
-        return;
-    };
-    map.insert("Offers".into(), offers_to_nbt(&t.offers));
+    match m.extra.trade.as_ref().filter(|t| !t.unset) {
+        Some(t) => {
+            map.insert("Offers".into(), offers_to_nbt(&t.offers));
+        }
+        None => {
+            map.remove(&"Offers".into());
+        }
+    }
 }
 /// `ItemCost.CODEC`: id, count (always written) and the exact components.
 fn item_cost_to_nbt(stack: &crate::items::ItemStack) -> Tag {
@@ -4482,34 +4639,52 @@ pub fn offers_to_nbt(offers: &[crate::merchant::MerchantOffer]) -> Tag {
     }
     Tag::compound([("Recipes", Tag::List(recipes))])
 }
-/// The offers of a `MerchantOffers.CODEC` tag.
-pub fn offers_from_nbt(tag: &Tag) -> Vec<crate::merchant::MerchantOffer> {
+/// The offers of a `MerchantOffers.CODEC` tag, or `None` for null offers.
+/// `MerchantOffers.CODEC` is a list codec of record codecs inside an
+/// `optionalFieldOf("Recipes", [])`: DFU's list decoder always partials the
+/// recipes that decoded, so one recipe without its required `buy`/`sell`
+/// is dropped and the surviving recipes (possibly none) are the offers —
+/// a present list never reads as null. An absent or non-list `Recipes` is
+/// the field's default empty list (the lenient optional replaces the
+/// decode error); only a non-compound offers tag reads as absent (null
+/// offers). The other fields are lenient
+/// optionals in vanilla and keep their defaults when unreadable or absent,
+/// `buyB` included.
+pub fn offers_from_nbt(tag: &Tag) -> Option<Vec<crate::merchant::MerchantOffer>> {
     use crate::merchant::{ItemCost, MerchantOffer};
-    let Some(Tag::List(recipes)) = tag.get("Recipes") else {
-        return Vec::new();
+    if !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let Some(recipes) = tag.get("Recipes") else {
+        return Some(Vec::new());
     };
-    recipes
-        .iter()
-        .filter_map(|r| {
-            let cost = |key| {
-                r.get(key)
-                    .and_then(item_from_nbt)
-                    .map(|stack| ItemCost { stack })
-            };
-            Some(MerchantOffer {
-                base_cost_a: cost("buy")?,
-                cost_b: cost("buyB"),
-                result: r.get("sell").and_then(item_from_nbt)?,
-                uses: number(r.get("uses")).unwrap_or(0) as i32,
-                max_uses: number(r.get("maxUses")).unwrap_or(4) as i32,
-                reward_exp: number(r.get("rewardExp")).unwrap_or(1) != 0,
-                special_price_diff: number(r.get("specialPrice")).unwrap_or(0) as i32,
-                demand: number(r.get("demand")).unwrap_or(0) as i32,
-                price_multiplier: float(r.get("priceMultiplier")).unwrap_or(0.0) as f32,
-                xp: number(r.get("xp")).unwrap_or(1) as i32,
+    let Tag::List(recipes) = recipes else {
+        return Some(Vec::new());
+    };
+    Some(
+        recipes
+            .iter()
+            .filter_map(|r| {
+                let cost = |key| {
+                    r.get(key)
+                        .and_then(item_from_nbt)
+                        .map(|stack| ItemCost { stack })
+                };
+                Some(MerchantOffer {
+                    base_cost_a: cost("buy")?,
+                    cost_b: cost("buyB"),
+                    result: r.get("sell").and_then(item_from_nbt)?,
+                    uses: number(r.get("uses")).unwrap_or(0) as i32,
+                    max_uses: number(r.get("maxUses")).unwrap_or(4) as i32,
+                    reward_exp: number(r.get("rewardExp")).unwrap_or(1) != 0,
+                    special_price_diff: number(r.get("specialPrice")).unwrap_or(0) as i32,
+                    demand: number(r.get("demand")).unwrap_or(0) as i32,
+                    price_multiplier: float(r.get("priceMultiplier")).unwrap_or(0.0) as f32,
+                    xp: number(r.get("xp")).unwrap_or(1) as i32,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 /// The villager brain's `job_site`, `home` and `meeting_point` memories.
 fn put_memories(map: &mut Compound, m: &Mob) {
@@ -4520,8 +4695,12 @@ fn put_memories(map: &mut Compound, m: &Mob) {
     ]
     .into_iter()
     .filter_map(|(key, p)| {
+        // `GlobalPos.CODEC`: the dimension the memory was loaded with.
         let pos = Tag::compound([
-            ("dimension", string("minecraft:overworld")),
+            (
+                "dimension",
+                string(crate::mobs::villager::memory_dimension(m, key)),
+            ),
             ("pos", Tag::IntArray(p?.to_vec())),
         ]);
         Some((key, Tag::compound([("value", pos)])))
@@ -4534,30 +4713,45 @@ fn put_memories(map: &mut Compound, m: &Mob) {
     );
 }
 fn read_villager(m: &mut Mob, tag: &Tag) {
-    use crate::{merchant::Trader, mobs::render::VILLAGER_TYPES};
-    if let Some(data @ Tag::Compound(_)) = tag.get("VillagerData") {
-        let name = |key| text(data.get(key)).map(|s| s.trim_start_matches("minecraft:").to_owned());
-        if let Some(t) = name("type").and_then(|t| VILLAGER_TYPES.iter().position(|v| *v == t)) {
-            m.extra.variant = t as u8;
-        }
-        crate::mobs::villager::professions::save::read_identity(m, data);
-        m.extra.villager_level = number(data.get("level"))
-            .unwrap_or(1)
-            .clamp(1, i64::from(i32::MAX)) as i32;
+    use crate::merchant::Trader;
+    // `VillagerData.CODEC` is a record codec: a tag that does not decode is
+    // reported and read as absent, leaving the constructor's data (and, for
+    // a zombie villager, its drawn profession) in place.
+    if let Some(data) = tag.get("VillagerData")
+        && let Some(decoded) = crate::mobs::villager::professions::save::decode_villager_data(data)
+    {
+        crate::mobs::villager::professions::save::apply_villager_data(m, &decoded);
     }
-    let memory = |key: &str| {
-        tag.get("Brain")
+    // `GlobalPos.CODEC` memories: the dimension rides with the position.
+    let memory_keys = [
+        "minecraft:job_site",
+        "minecraft:home",
+        "minecraft:meeting_point",
+    ];
+    let mut positions: [Option<[i32; 3]>; 3] = [None; 3];
+    let mut dimensions: [Option<&'static str>; 3] = [None; 3];
+    for (i, key) in memory_keys.iter().enumerate() {
+        let value = tag
+            .get("Brain")
             .and_then(|b| b.get("memories"))
             .and_then(|b| b.get(key))
-            .and_then(|j| j.get("value"))
-            .and_then(|v| match v.get("pos") {
-                Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
-                _ => None,
-            })
-    };
-    m.extra.home = memory("minecraft:job_site");
-    m.extra.bed = memory("minecraft:home");
-    m.extra.meeting = memory("minecraft:meeting_point");
+            .and_then(|j| j.get("value"));
+        positions[i] = value.and_then(|v| match v.get("pos") {
+            Some(Tag::IntArray(a)) if a.len() == 3 => Some([a[0], a[1], a[2]]),
+            _ => None,
+        });
+        if let Some(Tag::String(dimension)) = value.and_then(|v| v.get("dimension")) {
+            dimensions[i] = Some(crate::mobs::allay::dimension_id(
+                &dimension.to_string_lossy(),
+            ));
+        }
+    }
+    [m.extra.home, m.extra.bed, m.extra.meeting] = positions;
+    for (i, key) in memory_keys.iter().enumerate() {
+        if let Some(dimension) = dimensions[i] {
+            crate::mobs::villager::set_memory_dimension(m, key, dimension);
+        }
+    }
     if m.species() == crate::mobs::Species::Villager {
         crate::mobs::villager::read_nbt(m, tag);
     }
@@ -4573,16 +4767,24 @@ fn read_villager(m: &mut Mob, tag: &Tag) {
             _ => None,
         };
     }
-    let offers_tag = tag.get("Offers");
+    // `AbstractVillager.readAdditionalSaveData` reads the offers (null when
+    // the field is absent or does not decode), and `Villager` reads `Xp`,
+    // `LastRestock` and `RestocksToday` unconditionally: a save carrying
+    // only `RestocksToday` still counts its restocks for the day.
+    let offers = tag.get("Offers").and_then(offers_from_nbt);
     let xp = number(tag.get("Xp")).unwrap_or(0) as i32;
-    if offers_tag.is_none() && xp == 0 && tag.get("LastRestock").is_none() {
+    if offers.is_none()
+        && tag.get("Offers").is_none()
+        && xp == 0
+        && tag.get("LastRestock").is_none()
+        && tag.get("RestocksToday").is_none()
+    {
         return;
     }
-    let offers = offers_tag.map(offers_from_nbt).unwrap_or_default();
     m.extra.trade = Some(Box::new(Trader {
-        unset: offers_tag.is_none(),
-        xp: number(tag.get("Xp")).unwrap_or(0) as i32,
-        offers,
+        unset: offers.is_none(),
+        xp,
+        offers: offers.unwrap_or_default(),
         last_restock: number(tag.get("LastRestock")).unwrap_or(0),
         restocks_today: number(tag.get("RestocksToday")).unwrap_or(0) as i32,
         check_day: 0,
@@ -4729,10 +4931,11 @@ fn read_variant(m: &mut Mob, tag: &Tag) {
         S::Axolotl => m.extra.variant = ((int("Variant") as u32).min(5) % 5) as u8, // ZERO: lucy
         // Rabbit.Variant.LEGACY_CODEC: an unknown id is brown.
         S::Rabbit => {
-            m.extra.variant = match int("RabbitType") {
+            let variant = match int("RabbitType") {
                 v @ (0..=5 | 99) => v as u8,
                 _ => 0,
-            }
+            };
+            crate::mobs::rabbit::set_variant(m, variant);
         }
         S::Salmon => {
             m.extra.variant = text(tag.get("type"))
@@ -4791,7 +4994,7 @@ fn restore_axolotl_memories(m: &mut Mob, tag: &Tag) {
 /// `Axolotl.Variant` names, by id.
 pub const AXOLOTL_VARIANTS: [&str; 5] = ["lucy", "wild", "gold", "cyan", "blue"];
 /// `Salmon.Variant` names, by id.
-const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
+pub(crate) const SALMON_SIZES: [&str; 3] = ["small", "medium", "large"];
 /// `TropicalFish.Pattern` names in enum order: the six small patterns, then
 /// the six large ones (the order of `extra.variant`).
 pub const TROPICAL_PATTERNS: [&str; 12] = [
@@ -4924,7 +5127,11 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         }
         // Keep old Horizon buckets readable; the modern component below takes precedence.
         if let Some(v) = number(data.get("Variant")) {
-            m.extra.variant = v as u8;
+            if m.species() == crate::mobs::Species::Rabbit {
+                crate::mobs::rabbit::set_variant(m, v as u8);
+            } else {
+                m.extra.variant = v as u8;
+            }
         }
         if let Some(v) = float(data.get("Health")) {
             m.health = v as f32;
@@ -5035,7 +5242,17 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         _ => (None, None),
     };
     if let Some(name) = variant.and_then(|id| text(components.other(id))) {
-        m.extra.variant = crate::mobs::finalize::variant_index(species, &name);
+        if species == crate::mobs::Species::Rabbit {
+            // Rabbit.applyImplicitComponents: `setVariant` from the component,
+            // so an evil egg hatches the killer bunny kitted.
+            let variant = crate::mobs::finalize::variant_index(species, &name);
+            crate::mobs::rabbit::set_variant(m, variant);
+        } else {
+            // As the network path (`remote_mob_data`): an entry this process has
+            // not added yet (a server's pack variant on a spawn egg's component)
+            // takes its index instead of falling back to the default.
+            m.extra.variant = crate::mobs::finalize::add_variant(species, &name);
+        }
     }
     // Cat and Wolf.applyImplicitComponent also read the collar colour.
     if matches!(
@@ -5049,11 +5266,9 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
         m.extra.color = id as u8;
     }
     if let Some(name) = sound.and_then(|id| text(components.other(id)))
-        && let Some(i) = crate::mobs::finalize::sound_variants(species)
-            .iter()
-            .position(|v| *v == name.trim_start_matches("minecraft:"))
+        && let Some(i) = crate::mobs::finalize::add_sound_index(species, &name)
     {
-        m.extra.sound_variant = Some(i as u8);
+        m.extra.sound_variant = Some(i);
     }
     // MushroomCow.applyImplicitComponents: `Variant.DEFAULT` is red, as the
     // save's `Type` reads it.
@@ -5082,7 +5297,7 @@ pub fn apply_item_components(m: &mut Mob, stack: &crate::items::ItemStack) {
             .iter()
             .position(|v| *v == name.trim_start_matches("minecraft:"))
     {
-        m.extra.variant = t as u8;
+        crate::mobs::villager_types::VillagerType::Vanilla(t as u8).apply(m);
         crate::mobs::villager::ext_mut(m).data_finalized = true;
     }
 }
