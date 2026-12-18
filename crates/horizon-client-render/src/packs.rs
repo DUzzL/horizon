@@ -757,10 +757,16 @@ fn pack(id: String, title: Text, source: Source) -> Option<Pack> {
 pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> Option<Pack> {
     let meta = read_meta(&source)?;
     // `Pack.readPackMetadata`: even its fallback codec requires a pack
-    // section and description, so a pack without one is not a pack at all —
-    // neither listed here nor, through `folder`, offered or installed by
-    // the data-pack screen, matching the world-load gate in `datapack`.
-    if !crate::datapack::metadata_present(&meta) {
+    // section and description, so a pack without one is not a pack at all.
+    // Data packs additionally require the description to decode with the
+    // Component codec, matching the world-load gate in `datapack`; resource
+    // packs keep the presence gate.
+    let admissible = if format == horizon_core::version::DATA_PACK_FORMAT {
+        crate::datapack::metadata_admissible(&meta)
+    } else {
+        crate::datapack::metadata_present(&meta)
+    };
+    if !admissible {
         return None;
     }
     let polytone_configs = polytone_configs(&source);
@@ -1078,23 +1084,48 @@ struct ResolvedPacks {
     hidden: BTreeSet<String>,
 }
 
+fn open_layers(packs: &[Pack]) -> io::Result<Vec<crate::resource_source::ResourceSource>> {
+    packs.iter().map(|pack| pack.source.open()).collect()
+}
+
 fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
-    let sources: Vec<_> = packs
-        .iter()
-        .map(|pack| pack.source.open())
-        .collect::<io::Result<_>>()?;
+    let sources = open_layers(packs)?;
+    Ok(resolve_opened(packs, &sources, false)?.0)
+}
+
+/// [`resolve`] over pack layers already opened. With `leaf_overrides`, the
+/// same listing also answers whether a pack overrides leaves
+/// ([`packs_override_leaves`]), so a caller asking both opens and lists each
+/// pack once instead of twice.
+fn resolve_opened(
+    packs: &[Pack],
+    sources: &[crate::resource_source::ResourceSource],
+    leaf_overrides: bool,
+) -> io::Result<(ResolvedPacks, bool)> {
     // Final owner of every overridden file.
     let mut files: BTreeMap<String, (usize, Provided)> = BTreeMap::new();
     // Lower-pack copies shadowed by a later pack in `packs`, lowest first.
     let mut shadowed: BTreeMap<String, Vec<crate::resource_source::Resource>> = BTreeMap::new();
     // Every pack's copy of the files vanilla reads as a resource stack.
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
-    for (i, (p, source)) in packs.iter().zip(&sources).enumerate() {
+    let mut overrides_leaves = false;
+    for (i, (p, source)) in packs.iter().zip(sources).enumerate() {
         // A pack's filter hides what the packs below it provide.
         files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         shadowed.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
         stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
-        for (name, provided) in pack_files(p, source)? {
+        if leaf_overrides && !overrides_leaves {
+            overrides_leaves = leaf_overrides::pack_header_overrides_leaves(p);
+        }
+        let listed = pack_files(p, source)?;
+        if leaf_overrides && !overrides_leaves {
+            overrides_leaves = leaf_overrides::listed_files_override_leaves(
+                listed
+                    .iter()
+                    .map(|(name, (_, source, inner))| (name.as_str(), source, inner.as_str())),
+            );
+        }
+        for (name, provided) in listed {
             if merge_kind(&name).is_some() {
                 stacks
                     .entry(name.clone())
@@ -1150,12 +1181,15 @@ fn resolve(packs: &[Pack]) -> io::Result<ResolvedPacks> {
         files.remove(name);
         shadowed.remove(name);
     }
-    Ok(ResolvedPacks {
-        files,
-        shadowed,
-        stacks,
-        hidden,
-    })
+    Ok((
+        ResolvedPacks {
+            files,
+            shadowed,
+            stacks,
+            hidden,
+        },
+        overrides_leaves,
+    ))
 }
 
 /// Resolve a pack selection without creating an overlay directory. Files keep
@@ -1165,16 +1199,46 @@ pub fn resources(
     base: crate::resource_source::ResourceSource,
     packs: &[Pack],
 ) -> io::Result<crate::resource_source::ResourceSource> {
-    use crate::resource_source::{Resource, ResourceSource};
     if packs.is_empty() {
         return Ok(base);
     }
+    let sources = open_layers(packs)?;
+    Ok(resolved_source(
+        base,
+        packs,
+        resolve_opened(packs, &sources, false)?.0,
+    ))
+}
+
+/// [`resources`] and whether any active pack overrides or filters leaf assets
+/// ([`packs_override_leaves`]): both from one open and listing of each pack
+/// layer, where a caller asking for the two separately did it twice.
+pub fn resources_with_leaf_overrides(
+    base: crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> io::Result<(crate::resource_source::ResourceSource, bool)> {
+    if packs.is_empty() {
+        return Ok((base, false));
+    }
+    let sources = open_layers(packs)?;
+    let (resolved, overrides_leaves) = resolve_opened(packs, &sources, true)?;
+    let source = resolved_source(base, packs, resolved);
+    Ok((source, overrides_leaves))
+}
+
+/// The layered source of an already resolved selection.
+fn resolved_source(
+    base: crate::resource_source::ResourceSource,
+    packs: &[Pack],
+    resolved: ResolvedPacks,
+) -> crate::resource_source::ResourceSource {
+    use crate::resource_source::{Resource, ResourceSource};
     let ResolvedPacks {
         mut files,
         shadowed,
         stacks,
         mut hidden,
-    } = resolve(packs)?;
+    } = resolved;
     let filters: Vec<_> = packs.iter().flat_map(|pack| &pack.filter).collect();
     let merged = merged_resources(&base, packs, &stacks);
     add_sprite_renames(&base, &merged, &filters, &mut files, &mut hidden);
@@ -1188,16 +1252,85 @@ pub fn resources(
         })
         .map(|name| (name.clone(), Resource::file(base.clone(), name)))
         .collect();
+    let mut unmerged = BTreeMap::new();
     for (name, (_, (_, source, inner))) in files {
-        index.insert(name, Resource::file(source, inner));
+        let resource = Resource::file(source, inner);
+        if merged.contains_key(&name) {
+            unmerged.insert(name, resource);
+        } else {
+            index.insert(name, resource);
+        }
     }
     for (name, bytes) in merged {
         index.insert(name, Resource::bytes(bytes));
     }
+    // A pack's root `pack.mcmeta` is not an `assets/` file, so nothing above
+    // indexes it — but language discovery reads its declarations from the
+    // merged source's `pack.mcmeta`. Union them in (see `merged_pack_mcmeta`).
+    if let Some(bytes) = merged_pack_mcmeta(&base, packs) {
+        index.insert("pack.mcmeta".into(), Resource::bytes(bytes));
+    }
+    let blocks_underlay: BTreeSet<String> = index
+        .keys()
+        .filter(|name| filters.iter().any(|filter| filter.blocks(name)))
+        .cloned()
+        .collect();
     // The overlay remembers the layer it resolved over: what a file a pack
     // replaces shadows (the atlas falls back to it when a pack texture cannot
     // be decoded, #15523).
-    Ok(ResourceSource::layered_stack(index, shadowed, base))
+    ResourceSource::layered_with_raw_top(index, shadowed, unmerged, blocks_underlay, base)
+}
+
+/// The merged source's `pack.mcmeta`: the topmost readable pack document
+/// (the game's own base first, then the packs in load order, overlays after
+/// their pack's root) with every pack's `language` declarations unioned in,
+/// first declaration winning per code (matching vanilla's
+/// `LanguageManager.extractLanguages`, which uses `putIfAbsent` over
+/// `listPacks()`). Vanilla's LanguageManager collects the languages per pack;
+/// discovery here reads one document, and `pack_files` never indexes a pack's
+/// root `pack.mcmeta`, so without this a pack-only language is loadable but
+/// never offered. `None` when nothing declares a language (the base document
+/// already in the index then stands).
+fn merged_pack_mcmeta(
+    base: &crate::resource_source::ResourceSource,
+    packs: &[Pack],
+) -> Option<Vec<u8>> {
+    let mut languages = serde_json::Map::new();
+    let mut topmost: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut visit = |bytes: &[u8]| {
+        let Some(serde_json::Value::Object(obj)) = parse_meta(bytes) else {
+            return;
+        };
+        if let Some(map) = obj.get("language").and_then(|l| l.as_object()) {
+            for (code, info) in map {
+                languages
+                    .entry(code.clone())
+                    .or_insert_with(|| info.clone());
+            }
+        }
+        topmost = Some(obj);
+    };
+    if let Ok(bytes) = base.read("pack.mcmeta") {
+        visit(&bytes);
+    }
+    for pack in packs {
+        let Ok(source) = pack.source.open() else {
+            continue;
+        };
+        for root in
+            std::iter::once(String::new()).chain(pack.overlays.iter().map(|o| format!("{o}/")))
+        {
+            if let Ok(bytes) = source.read(&format!("{root}pack.mcmeta")) {
+                visit(&bytes);
+            }
+        }
+    }
+    if languages.is_empty() {
+        return None;
+    }
+    let mut top = topmost?;
+    top.insert("language".into(), serde_json::Value::Object(languages));
+    serde_json::to_vec(&serde_json::Value::Object(top)).ok()
 }
 
 fn merged_resources(
@@ -2125,6 +2258,68 @@ mod tests {
             b"reloaded"
         );
         assert_eq!(loaded.read("assets/demo/common.txt").unwrap(), b"overlay");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The merged source's `pack.mcmeta` unions every pack's language
+    /// declarations (later packs win per code), so discovery offers pack-only
+    /// languages; the rest of the document is the topmost pack's.
+    #[test]
+    fn merged_pack_mcmeta_unions_the_packs_languages() {
+        use crate::resource_source::ResourceSource;
+        let root =
+            std::env::temp_dir().join(format!("horizon-packs-languages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |base: &Path, name: &str, bytes: &[u8]| {
+            let path = base.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        let vanilla = root.join("vanilla");
+        write(
+            &vanilla,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":15},"language":{"en_us":{"name":"English","region":"US"}}}"#,
+        );
+        write(&vanilla, "assets/minecraft/lang/en_us.json", b"{}");
+        let low = root.join("low");
+        write(
+            &low,
+            "pack.mcmeta",
+            b"\xEF\xBB\xBF{\"pack\":{\"pack_format\":99},\"language\":{\"xx_yy\":{\"name\":\"Xh\",\"region\":\"Yland\"}}} // signed",
+        );
+        write(&low, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let high = root.join("high");
+        write(
+            &high,
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":100},"language":{"zz_zz":{"name":"Zed","region":"Zland"},"xx_yy":{"name":"Xh2","region":"Yland"}}}"#,
+        );
+        write(&high, "bad_overlay/pack.mcmeta", b"[]");
+        write(&high, "assets/minecraft/lang/zz_zz.json", b"{}");
+        write(&high, "assets/minecraft/lang/xx_yy.json", b"{}");
+        let mut high_pack = Pack::mod_layer("high".into(), Source::Dir(high));
+        high_pack.overlays.push("bad_overlay".into());
+        let packs = [Pack::mod_layer("low".into(), Source::Dir(low)), high_pack];
+        let loaded = resources(ResourceSource::directory(vanilla), &packs).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&loaded.read("pack.mcmeta").unwrap()).unwrap();
+        assert_eq!(
+            meta["pack"]["pack_format"], 100,
+            "the topmost object pack document"
+        );
+        let languages = meta["language"].as_object().unwrap();
+        assert_eq!(
+            languages["xx_yy"]["name"], "Xh",
+            "the first declaration wins per code (vanilla putIfAbsent)"
+        );
+        assert!(languages.contains_key("zz_zz") && languages.contains_key("en_us"));
+        let codes: Vec<String> = crate::lang::available(&[&loaded])
+            .into_iter()
+            .map(|info| info.code)
+            .collect();
+        assert!(codes.iter().any(|c| c == "xx_yy"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "zz_zz"), "{codes:?}");
         let _ = fs::remove_dir_all(root);
     }
 

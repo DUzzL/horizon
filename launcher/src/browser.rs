@@ -16,6 +16,7 @@ pub mod java;
 pub mod java_instance;
 pub mod modrinth;
 
+pub use details::{Dependency, DependencyKind};
 pub use horizon_platform::mod_package::install_lock::{lock_home, try_lock_home, HomeLockGuard};
 
 use serde::{Deserialize, Serialize};
@@ -219,6 +220,8 @@ pub struct Version {
     /// Required dependencies, as project ids on the same source.
     pub required: Vec<String>,
     pub optional: Vec<modrinth::OptionalDependency>,
+    /// Structured dependencies (required, optional, incompatible).
+    pub dependencies: Vec<Dependency>,
     /// Why this version can't be downloaded from here (CurseForge authors can forbid it).
     pub blocked: Option<String>,
 }
@@ -273,9 +276,11 @@ impl Query {
 }
 
 /// A page can consume source hits that the launcher cannot turn into projects.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchPage {
     pub projects: Vec<Project>,
     pub next_offset: Option<usize>,
+    pub total: Option<usize>,
 }
 
 /// A place projects come from.
@@ -289,6 +294,7 @@ pub trait Source: Send + Sync {
         Ok(SearchPage {
             projects,
             next_offset,
+            total: None,
         })
     }
 

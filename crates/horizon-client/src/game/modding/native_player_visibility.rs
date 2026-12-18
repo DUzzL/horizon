@@ -49,8 +49,9 @@ impl Game<'_> {
             .guests
             .iter()
             .find(|g| g.uuid == player && g.participates_online())
-            .ok_or(TerrainViewError::Unavailable)?
-            .conn;
+            .map(|g| g.conn)
+            .or_else(|| host.hub.far_player(player).map(|f| f.conn))
+            .ok_or(TerrainViewError::Unavailable)?;
         host.hub.set_terrain_view(conn, dimension, owner, view)
     }
 
@@ -58,9 +59,19 @@ impl Game<'_> {
     /// the level they are in: the case the anti-xray mods build on `server_define_terrain_view`.
     /// None for a stale, offline or fake player and on a client.
     pub(super) fn player_anti_xray_active(&self, player: PlayerRef) -> Option<bool> {
-        let guest = self.listed_guest(player).ok()?;
         let host = self.lan.as_ref()?;
-        Some(host.hub.terrain_protected(guest.conn, &guest.dimension))
+        if let Ok(guest) = self.listed_guest(player) {
+            return Some(host.hub.terrain_protected(guest.conn, &guest.dimension));
+        }
+        if self.native_lifecycle.epoch() != Some(player.entity().epoch()) {
+            return None;
+        }
+        let far = host
+            .hub
+            .far_player(player.uuid())
+            .filter(|f| f.entity_id == player.entity().id())?;
+        let dim = far.place.as_ref()?.dimension.as_str();
+        Some(host.hub.terrain_protected(far.conn, dim))
     }
 
     /// The server's record of a player in its list, by handle.
@@ -201,11 +212,14 @@ impl Game<'_> {
         }
         // A target hidden by a permission node is shown to the viewers it grants; not while it
         // is being sent again.
-        let refreshing = self
-            .lan
-            .as_ref()
-            .is_some_and(|lan| lan.hub.is_refreshing(t.uuid));
-        let hidden = hidden.filter(|_| refreshing || !v.tracker.sees_hidden(t.uuid));
+        let (refreshing, node_hidden) = self.lan.as_ref().map_or((false, false), |lan| {
+            (
+                lan.hub.is_refreshing(t.uuid),
+                lan.hub.node_hidden.contains_key(&t.uuid),
+            )
+        });
+        let hidden =
+            hidden.filter(|_| refreshing || !(node_hidden && v.tracker.sees_hidden(t.uuid)));
         Ok(player_shown(
             v.spectator(),
             v.permission,

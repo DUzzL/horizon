@@ -18,8 +18,10 @@ use super::rt::scene::GEOMETRIES;
 /// (translucent, emissive, eyes and breeze wind entity models). Off, the tag is
 /// ignored and they stay in the first one, in their order.
 /// Sorted still-fluid geometry follows, then the two native world-canvas text materials,
-/// NORMAL and POLYGON_OFFSET. Material storage order is independent of their draw stages.
-const MATERIALS: usize = 16;
+/// NORMAL and POLYGON_OFFSET, the four native terrain model materials, and finally the two
+/// dynamic-texture entity quad materials (opaque/cutout in submission order, translucent sorted
+/// far to near). Material storage order is independent of their draw stages.
+const MATERIALS: usize = 19;
 /// The materials particle quads take: the ordinary entities' (the opaque particle layer) and the
 /// translucent particle layer's.
 pub(super) const ORDINARY: usize = 0;
@@ -35,6 +37,283 @@ pub const TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY: u32 = 44;
 /// packs' Polytone `additive_translucent`): fog tints its colour as vanilla's particle shader
 /// does, which the other additive geometry does not take.
 pub const ADDITIVE_PARTICLE_OVERLAY: u32 = 45;
+/// Sorted depth-writing translucent terrain-sheet model (`RenderTypes.TRANSLUCENT_MOVING_BLOCK`):
+/// alpha cutout 0.1, alpha blending, back-face culling, depth GreaterEqual with write, min LINEAR
+/// / mag NEAREST mipmapped sampler.
+pub const TERRAIN_MODEL_TRANSLUCENT_OVERLAY: u32 = 48;
+/// Opaque or alpha-cutout entity/block-entity quad sampling a standalone dynamic GPU texture
+/// whose non-zero handle is bit-packed in `Vertex::glint_uv[0]`.
+pub const DYNAMIC_OPAQUE_OVERLAY: u32 = 49;
+/// Alpha-blended entity/block-entity quad sampling a standalone dynamic GPU texture (sorted
+/// far-to-near), whose non-zero handle is bit-packed in `Vertex::glint_uv[0]`.
+pub const DYNAMIC_TRANSLUCENT_OVERLAY: u32 = 50;
+
+/// Whether `layer` names a standalone dynamic-texture quad material.
+#[inline]
+pub fn is_dynamic_overlay(layer: u32) -> bool {
+    matches!(
+        layer & 0xffff,
+        DYNAMIC_OPAQUE_OVERLAY | DYNAMIC_TRANSLUCENT_OVERLAY
+    )
+}
+
+/// Packs a dynamic texture handle into `Vertex::glint_uv` for a dynamic-texture quad.
+#[inline]
+pub fn encode_dynamic_texture_handle(handle: u32) -> [f32; 2] {
+    [f32::from_bits(handle), 0.0]
+}
+
+/// Decodes the dynamic texture handle stored in a dynamic-texture quad vertex.
+#[inline]
+pub fn dynamic_texture_handle(vertex: &Vertex) -> u32 {
+    vertex.glint_uv[0].to_bits()
+}
+
+/// Coalesces consecutive dynamic-texture quads that share the same texture handle into
+/// `(handle, quad_range)` runs relative to the start of `quads`.
+pub fn collect_dynamic_texture_runs(
+    quads: &[[Vertex; 4]],
+    out: &mut Vec<(u32, std::ops::Range<u32>)>,
+) {
+    out.clear();
+    let Some((first, rest)) = quads.split_first() else {
+        return;
+    };
+    let mut handle = dynamic_texture_handle(&first[0]);
+    let mut start = 0u32;
+    for (i, quad) in rest.iter().enumerate() {
+        let next = dynamic_texture_handle(&quad[0]);
+        if next != handle {
+            let end = (i + 1) as u32;
+            out.push((handle, start..end));
+            handle = next;
+            start = end;
+        }
+    }
+    out.push((handle, start..quads.len() as u32));
+}
+
+/// Coalesces consecutive hand quads into `(Option<dynamic_handle>, quad_range)` runs when at
+/// least one quad samples a standalone dynamic GPU texture; leaves `out` empty otherwise.
+pub fn collect_hand_dynamic_runs(
+    quads: &[[Vertex; 4]],
+    out: &mut Vec<(Option<u32>, std::ops::Range<u32>)>,
+) {
+    out.clear();
+    if !quads.iter().any(|q| is_dynamic_overlay(q[0].layer)) {
+        return;
+    }
+    let key =
+        |q: &[Vertex; 4]| is_dynamic_overlay(q[0].layer).then(|| dynamic_texture_handle(&q[0]));
+    let Some((first, rest)) = quads.split_first() else {
+        return;
+    };
+    let mut handle = key(first);
+    let mut start = 0u32;
+    for (i, quad) in rest.iter().enumerate() {
+        let next = key(quad);
+        if next != handle {
+            let end = (i + 1) as u32;
+            out.push((handle, start..end));
+            handle = next;
+            start = end;
+        }
+    }
+    out.push((handle, start..quads.len() as u32));
+}
+
+/// Shared renderer resources passed into [`EntityDynamicTextures::prepare`].
+pub(super) struct EntityDynamicContext<'a> {
+    pub device: &'a wgpu::Device,
+    pub entity_bindings: &'a wgpu::BindGroupLayout,
+    pub globals: &'a wgpu::Buffer,
+    pub hand_globals: &'a wgpu::Buffer,
+    pub lightmap_view: &'a wgpu::TextureView,
+    pub lightmap_sampler: &'a wgpu::Sampler,
+    pub hud: &'a crate::hud::HudBatch,
+}
+
+/// Cached per-handle `entity_bindings` bind groups and per-frame coalesced runs for
+/// standalone dynamic GPU texture quads in the entity/block-entity world and hand passes.
+pub(super) struct EntityDynamicTextures {
+    glint_view: wgpu::TextureView,
+    glint_sampler: wgpu::Sampler,
+    glint_armor_view: wgpu::TextureView,
+    groups: std::collections::HashMap<u32, (u64, wgpu::BindGroup)>,
+    missing: Option<wgpu::BindGroup>,
+    hand_groups: std::collections::HashMap<u32, (u64, wgpu::BindGroup)>,
+    hand_missing: Option<wgpu::BindGroup>,
+    pub opaque_runs: Vec<(u32, std::ops::Range<u32>)>,
+    pub translucent_runs: Vec<(u32, std::ops::Range<u32>)>,
+    pub hand_runs: Vec<(Option<u32>, std::ops::Range<u32>)>,
+}
+
+impl EntityDynamicTextures {
+    pub(super) fn new(
+        glint_view: wgpu::TextureView,
+        glint_sampler: wgpu::Sampler,
+        glint_armor_view: wgpu::TextureView,
+    ) -> Self {
+        Self {
+            glint_view,
+            glint_sampler,
+            glint_armor_view,
+            groups: std::collections::HashMap::default(),
+            missing: None,
+            hand_groups: std::collections::HashMap::default(),
+            hand_missing: None,
+            opaque_runs: Vec::new(),
+            translucent_runs: Vec::new(),
+            hand_runs: Vec::new(),
+        }
+    }
+
+    pub(super) fn group(&self, handle: u32) -> Option<&wgpu::BindGroup> {
+        self.groups
+            .get(&handle)
+            .map(|(_, g)| g)
+            .or(self.missing.as_ref())
+    }
+
+    pub(super) fn hand_group(&self, handle: u32) -> Option<&wgpu::BindGroup> {
+        self.hand_groups
+            .get(&handle)
+            .map(|(_, g)| g)
+            .or(self.hand_missing.as_ref())
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        ctx: EntityDynamicContext<'_>,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        combined: &[Vertex],
+        [first_dynamic_quad, opaque_quads, translucent_quads]: [usize; 3],
+        hand: &[Vertex],
+    ) {
+        self.opaque_runs.clear();
+        self.translucent_runs.clear();
+        self.hand_runs.clear();
+        let Some(store_arc) = ctx.hud.dynamic_store.as_ref() else {
+            self.groups.clear();
+            self.hand_groups.clear();
+            return;
+        };
+        let mut store = store_arc.lock().unwrap();
+        self.groups
+            .retain(|handle, (revision, _)| store.revision(*handle) == Some(*revision));
+        self.hand_groups
+            .retain(|handle, (revision, _)| store.revision(*handle) == Some(*revision));
+        collect_hand_dynamic_runs(hand.as_chunks::<4>().0, &mut self.hand_runs);
+        let has_world = opaque_quads > 0 || translucent_quads > 0;
+        let has_hand = !self.hand_runs.is_empty();
+        if !has_world && !has_hand {
+            return;
+        }
+        if has_world {
+            let all_quads = combined.as_chunks::<4>().0;
+            if first_dynamic_quad + opaque_quads + translucent_quads <= all_quads.len() {
+                collect_dynamic_texture_runs(
+                    &all_quads[first_dynamic_quad..first_dynamic_quad + opaque_quads],
+                    &mut self.opaque_runs,
+                );
+                collect_dynamic_texture_runs(
+                    &all_quads[first_dynamic_quad + opaque_quads
+                        ..first_dynamic_quad + opaque_quads + translucent_quads],
+                    &mut self.translucent_runs,
+                );
+            }
+        }
+        let sampler = store.sampler(ctx.device);
+        let make_group = |globals: &wgpu::Buffer, view: &wgpu::TextureView, label: &'static str| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: ctx.entity_bindings,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: globals.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(ctx.lightmap_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(ctx.lightmap_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&self.glint_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(&self.glint_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&self.glint_armor_view),
+                    },
+                ],
+            })
+        };
+        for &(handle, _) in self.opaque_runs.iter().chain(self.translucent_runs.iter()) {
+            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            if rev == 0 {
+                self.groups.remove(&handle);
+                if self.missing.is_none() {
+                    self.missing = Some(make_group(ctx.globals, &view, "Entity dynamic missing"));
+                }
+                continue;
+            }
+            let cached = self.groups.get(&handle).is_some_and(|(r, _)| *r == rev);
+            if !cached {
+                self.groups.insert(
+                    handle,
+                    (
+                        rev,
+                        make_group(ctx.globals, &view, "Entity dynamic texture"),
+                    ),
+                );
+            }
+        }
+        for &(handle, _) in &self.hand_runs {
+            let Some(handle) = handle else {
+                continue;
+            };
+            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            if rev == 0 {
+                self.hand_groups.remove(&handle);
+                if self.hand_missing.is_none() {
+                    self.hand_missing =
+                        Some(make_group(ctx.hand_globals, &view, "Hand dynamic missing"));
+                }
+                continue;
+            }
+            let cached = self
+                .hand_groups
+                .get(&handle)
+                .is_some_and(|(r, _)| *r == rev);
+            if !cached {
+                self.hand_groups.insert(
+                    handle,
+                    (
+                        rev,
+                        make_group(ctx.hand_globals, &view, "Hand dynamic texture"),
+                    ),
+                );
+            }
+        }
+    }
+}
 /// Native terrain-array UV/payloads must never enter a shared-atlas shader-pack pass.
 pub fn is_native_terrain(layer: u32) -> bool {
     matches!(
@@ -43,6 +322,7 @@ pub fn is_native_terrain(layer: u32) -> bool {
             | TERRAIN_MODEL_SOLID_OVERLAY
             | TERRAIN_MODEL_CUTOUT_OVERLAY
             | TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY
+            | TERRAIN_MODEL_TRANSLUCENT_OVERLAY
     )
 }
 /// Sorted depth-writing still fluid, sampling terrain sprite arrays rather than the shared atlas.
@@ -66,7 +346,7 @@ pub const DISSOLVE_OVERLAY: u32 = 38;
 /// (`OIT_ENTITY`): improved transparency draws them in its stages.
 pub fn mark_oit(quads: &mut [Vertex]) {
     for vertex in quads {
-        if !is_native_terrain(vertex.layer) {
+        if !is_native_terrain(vertex.layer) && !is_dynamic_overlay(vertex.layer) {
             vertex.layer |= OIT_ENTITY;
         }
     }
@@ -77,6 +357,9 @@ pub const WATER_MASK_OVERLAY: u32 = 13;
 /// powered wither's armour). The light bytes carry the sprite's origin and the colour bytes its
 /// size (`breaking::stage_light`), the UV the scrolled position in the sprite.
 pub const ENERGY_SWIRL_OVERLAY: u32 = 34;
+/// Standalone additive armour enchantment foil: submits only the scrolling armour glint where the
+/// armour texture is opaque, without drawing the hidden armour material or writing depth/outlines.
+pub const ARMOR_GLINT_ONLY_OVERLAY: u32 = 47;
 /// The overlay of entity shadow quads (`RenderTypes.entityShadow`).
 pub const SHADOW_OVERLAY: u32 = 14;
 /// The overlay of translucent-layer particles (`SingleQuadParticle.Layer.translucent`).
@@ -86,6 +369,10 @@ pub const TRANSLUCENT_PARTICLE_OVERLAY: u32 = 15;
 pub const TRANSLUCENT_ITEM_OVERLAY: u32 = 32;
 /// A translucent item with an enchantment glint.
 pub const TRANSLUCENT_GLINT_ITEM_OVERLAY: u32 = 33;
+/// A translucent item with an enchantment glint whose caller faded it (`item_tinted`):
+/// the glint still adds its shimmer, but the output alpha is the vertex alpha, with no
+/// glint-strength floor (overlay 33's `glint_over` would stop the fade at that floor).
+pub const FADED_GLINT_ITEM_OVERLAY: u32 = 46;
 /// The overlay of text in `Font.DisplayMode.POLYGON_OFFSET` (text displays):
 /// drawn like an ordinary entity, pulled toward the camera.
 pub const TEXT_POLYGON_OFFSET_OVERLAY: u32 = 35;
@@ -131,8 +418,8 @@ pub(super) fn ordinary_vertices_at_cuts(
     walked
 }
 
-const OVERLAY_MATERIAL: [u8; 45] = {
-    let mut table = [0u8; 45];
+const OVERLAY_MATERIAL: [u8; 51] = {
+    let mut table = [0u8; 51];
     table[11] = 2;
     table[12] = 3;
     table[WATER_MASK_OVERLAY as usize] = 4;
@@ -140,7 +427,9 @@ const OVERLAY_MATERIAL: [u8; 45] = {
     table[TRANSLUCENT_PARTICLE_OVERLAY as usize] = 7;
     table[TRANSLUCENT_ITEM_OVERLAY as usize] = 8;
     table[TRANSLUCENT_GLINT_ITEM_OVERLAY as usize] = 8;
+    table[FADED_GLINT_ITEM_OVERLAY as usize] = 8;
     table[ENERGY_SWIRL_OVERLAY as usize] = 5;
+    table[ARMOR_GLINT_ONLY_OVERLAY as usize] = 5;
     table[TEXT_POLYGON_OFFSET_OVERLAY as usize] = 1;
     table[WORLD_TEXT_OVERLAY as usize] = 11;
     table[WORLD_TEXT_POLYGON_OFFSET_OVERLAY as usize] = 12;
@@ -148,6 +437,9 @@ const OVERLAY_MATERIAL: [u8; 45] = {
     table[TERRAIN_MODEL_SOLID_OVERLAY as usize] = 13;
     table[TERRAIN_MODEL_CUTOUT_OVERLAY as usize] = 14;
     table[TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY as usize] = 15;
+    table[TERRAIN_MODEL_TRANSLUCENT_OVERLAY as usize] = 16;
+    table[DYNAMIC_OPAQUE_OVERLAY as usize] = 17;
+    table[DYNAMIC_TRANSLUCENT_OVERLAY as usize] = 18;
     table
 };
 const _: () = assert!(
@@ -179,8 +471,12 @@ pub(in crate::gfx) fn material(layer: u32, oit: bool) -> usize {
     let overlay = (layer & 0xffff) as usize;
     if oit
         && layer & OIT_ENTITY != 0
-        && !(FLUID_OVERLAY as usize..=TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY as usize)
-            .contains(&overlay)
+        && !matches!(
+            layer & 0xffff,
+            WORLD_TEXT_OVERLAY | WORLD_TEXT_POLYGON_OFFSET_OVERLAY | TEXT_POLYGON_OFFSET_OVERLAY
+        )
+        && !is_native_terrain(layer)
+        && !is_dynamic_overlay(layer)
     {
         return 9;
     }
@@ -224,6 +520,8 @@ pub(super) struct EntityBatch {
     pub(super) particle_room: [(u32, u32); 2],
     /// The last `update`'s `oit`.
     oit: bool,
+    /// Where the last `update` put the first-person hand's vertices in `combined`.
+    hand: std::ops::Range<usize>,
 }
 
 impl EntityBatch {
@@ -411,10 +709,40 @@ impl EntityBatch {
                 }
             }
             // Native solid/cutout models are depth writing and keep their submission order.
-            for runs in &self.runs[13..] {
+            for runs in &self.runs[13..16] {
                 for &(first, count) in runs {
                     self.combined
                         .extend_from_slice(&entities[first * 4..(first + count) * 4]);
+                }
+            }
+            // Keep each translucent material sorted separately, with the
+            // submission-ordered dynamic opaque runs between them.
+            for material in [16, 17, 18] {
+                let count = counts[material];
+                if material == 17 {
+                    for &(first, len) in &self.runs[material] {
+                        self.combined
+                            .extend_from_slice(&entities[first * 4..(first + len) * 4]);
+                    }
+                    continue;
+                }
+                if count == 1 {
+                    let (first, _) = self.runs[material][0];
+                    self.combined.extend_from_slice(&quads[first]);
+                } else if count > 1 {
+                    self.sort_keys.clear();
+                    self.sort_keys.reserve(count);
+                    for &(first, len) in &self.runs[material] {
+                        for (offset, quad) in quads[first..first + len].iter().enumerate() {
+                            self.sort_keys
+                                .push((quad_distance_sq(quad), (first + offset) as u32));
+                        }
+                    }
+                    self.sort_keys
+                        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(_, q) in &self.sort_keys {
+                        self.combined.extend_from_slice(&quads[q as usize]);
+                    }
                 }
             }
         }
@@ -427,6 +755,7 @@ impl EntityBatch {
                 }
             }
         }
+        self.hand = self.combined.len()..self.combined.len() + hand.len();
         self.combined.extend_from_slice(hand);
         self.combined.extend_from_slice(see_through);
         let oit_first: usize = counts[..9].iter().sum();
@@ -436,6 +765,28 @@ impl EntityBatch {
         self.oit = oit;
         self.tag_kinds(&counts);
         counts.map(|count| count as u32)
+    }
+
+    /// After `update`: the hand's quads take its kind, for the entity stage that lights them, and
+    /// the `[[entity_materials]]` ids of `marks` (first vertex in the hand, id; rising): each
+    /// up to the next.
+    pub(super) fn stage_hand(&mut self, marks: &[(u32, u32)]) {
+        let bits = super::native_entity::kind_bits(super::native_entity::EntityKind::Hand);
+        for vertex in &mut self.combined[self.hand.clone()] {
+            vertex.layer |= bits;
+        }
+        if marks.iter().all(|&(_, id)| id == 0) {
+            return;
+        }
+        let quads = self.combined.len() / 4;
+        self.quad_ids.resize(self.quad_ids.len().max(quads), 0);
+        let ends = marks.iter().skip(1).map(|&(at, _)| at as usize);
+        for (&(at, id), end) in marks.iter().zip(ends.chain([self.hand.len()])) {
+            let (start, end) = (self.hand.start + at as usize, self.hand.start + end);
+            if let Some(ids) = self.quad_ids.get_mut(start / 4..end.min(self.hand.end) / 4) {
+                ids.fill(id);
+            }
+        }
     }
 
     /// Writes `quads`' vertices into the room the last `update` left for the GPU
@@ -652,6 +1003,27 @@ mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
 
+    /// The staged hand's quads take the hand's kind, and each held item's id up to the next
+    /// mark (the arm after it 0), beside quads of the batch before it that have none.
+    #[test]
+    fn the_hand_takes_its_items_ids() {
+        use bytemuck::Zeroable;
+        let mut batch = EntityBatch {
+            combined: vec![Vertex::zeroed(); 4 * 5],
+            hand: 4..20,
+            ..Default::default()
+        };
+        batch.stage_hand(&[(0, 0), (4, 7), (12, 0)]);
+        assert_eq!(batch.quad_ids, [0, 0, 7, 7, 0]);
+        let kind = super::super::native_entity::KIND_SHIFT;
+        assert!(batch.combined[4..].iter().all(|v| v.layer >> kind == 4));
+        assert!(batch.combined[..4].iter().all(|v| v.layer == 0));
+        // An arm alone leaves the ids as they were.
+        batch.quad_ids.clear();
+        batch.stage_hand(&[(0, 0)]);
+        assert!(batch.quad_ids.is_empty());
+    }
+
     #[test]
     fn ordinary_cuts_skip_shadows_and_text() {
         let mut stream = Vec::new();
@@ -702,6 +1074,7 @@ mod tests {
             TRANSLUCENT_ITEM_OVERLAY,
             TRANSLUCENT_GLINT_ITEM_OVERLAY,
             ENERGY_SWIRL_OVERLAY,
+            ARMOR_GLINT_ONLY_OVERLAY,
             WATER_MASK_OVERLAY,
             TRANSLUCENT_PARTICLE_OVERLAY,
             7,
@@ -816,7 +1189,10 @@ mod tests {
             &quad(0, 12.0),
             true,
         );
-        assert_eq!(counts, [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 2, 1, 1]);
+        assert_eq!(
+            counts,
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 2, 1, 1, 0, 0, 0]
+        );
         let xs: Vec<_> = batch.combined.iter().step_by(4).map(|v| v.pos[0]).collect();
         assert_eq!(
             xs,
@@ -825,6 +1201,45 @@ mod tests {
         assert_eq!(
             batch.combined[16].layer,
             TERRAIN_MODEL_SOLID_OVERLAY | 279 << 16
+        );
+    }
+    #[test]
+    fn translucent_terrain_models_sort_far_to_near_after_opaque_terrain_models() {
+        let quad = |layer, x| {
+            [Vertex {
+                layer,
+                pos: [x, 0.0, 0.0],
+                ..geometry(1, false)[0]
+            }; 4]
+        };
+        let entities: Vec<_> = [
+            (TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 12 << 16, 2.0),
+            (TERRAIN_MODEL_SOLID_OVERLAY, 1.0),
+            (TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 34 << 16, 9.0),
+            (TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 56 << 16, 5.0),
+        ]
+        .into_iter()
+        .flat_map(|(layer, x)| quad(layer, x))
+        .collect();
+        let mut batch = EntityBatch::default();
+        let counts = batch.update(&entities, &[], &[], &[], true);
+        assert_eq!(
+            counts,
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 0, 0]
+        );
+        let xs: Vec<_> = batch.combined.iter().step_by(4).map(|v| v.pos[0]).collect();
+        assert_eq!(xs, [1.0, 9.0, 5.0, 2.0]);
+        assert_eq!(
+            batch.combined[4].layer,
+            TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 34 << 16
+        );
+        assert_eq!(
+            batch.combined[8].layer,
+            TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 56 << 16
+        );
+        assert_eq!(
+            batch.combined[12].layer,
+            TERRAIN_MODEL_TRANSLUCENT_OVERLAY | 12 << 16
         );
     }
     #[test]
@@ -865,7 +1280,7 @@ mod tests {
         let mut batch = EntityBatch::default();
         assert_eq!(
             batch.update(&entities, &additive, &quad(0, 9.0), &quad(0, 10.0), true),
-            [1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 1, 0, 0, 0]
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0]
         );
         let positions: Vec<_> = batch.combined.iter().step_by(4).map(|v| v.pos[0]).collect();
         assert_eq!(
@@ -956,23 +1371,29 @@ mod tests {
                 TERRAIN_MODEL_SOLID_OVERLAY => return 13,
                 TERRAIN_MODEL_CUTOUT_OVERLAY => return 14,
                 TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY => return 15,
+                TERRAIN_MODEL_TRANSLUCENT_OVERLAY => return 16,
                 FLUID_OVERLAY => return 10,
+                DYNAMIC_OPAQUE_OVERLAY => return 17,
+                DYNAMIC_TRANSLUCENT_OVERLAY => return 18,
+                // Text has its own OIT stages, not the general entity program.
+                WORLD_TEXT_OVERLAY => return 11,
+                WORLD_TEXT_POLYGON_OFFSET_OVERLAY => return 12,
+                TEXT_POLYGON_OFFSET_OVERLAY => return 1,
                 _ => {}
             }
             if oit && layer & OIT_ENTITY != 0 {
                 return 9;
             }
             match layer & 0xffff {
-                WORLD_TEXT_OVERLAY => 11,
-                WORLD_TEXT_POLYGON_OFFSET_OVERLAY => 12,
-                TEXT_POLYGON_OFFSET_OVERLAY => 1,
                 11 => 2,
                 12 => 3,
                 WATER_MASK_OVERLAY => 4,
-                ENERGY_SWIRL_OVERLAY => 5,
+                ENERGY_SWIRL_OVERLAY | ARMOR_GLINT_ONLY_OVERLAY => 5,
                 SHADOW_OVERLAY => 6,
                 TRANSLUCENT_PARTICLE_OVERLAY => 7,
-                TRANSLUCENT_ITEM_OVERLAY | TRANSLUCENT_GLINT_ITEM_OVERLAY => 8,
+                TRANSLUCENT_ITEM_OVERLAY
+                | TRANSLUCENT_GLINT_ITEM_OVERLAY
+                | FADED_GLINT_ITEM_OVERLAY => 8,
                 _ => 0,
             }
         };
@@ -1040,12 +1461,18 @@ mod tests {
         let mut batch = EntityBatch::default();
         // Off: the tag changes nothing, the quads keep their place.
         let counts = batch.update(&entities, &[], &[], &[], false);
-        assert_eq!(counts, [4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts,
+            [4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         let xs: Vec<f32> = batch.combined.iter().step_by(4).map(|v| v.pos[0]).collect();
         assert_eq!(xs, [0.0, 1.0, 2.0, 4.0, 3.0]);
         // On: the tagged quads come last, in order.
         let counts = batch.update(&entities, &[], &[], &[], true);
-        assert_eq!(counts, [2, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            counts,
+            [2, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         let xs: Vec<f32> = batch.combined.iter().step_by(4).map(|v| v.pos[0]).collect();
         assert_eq!(xs, [0.0, 2.0, 3.0, 1.0, 4.0]);
     }
@@ -1327,5 +1754,60 @@ mod tests {
         let particles: Vec<_> = additive_runs(&additive, true).collect();
         assert_eq!(entities, [(2..3, false), (3..5, true)]);
         assert_eq!(particles, [(0..2, false), (5..6, false)]);
+    }
+
+    #[test]
+    fn dynamic_texture_handle_survives_vertex_encoding_and_runs_coalesce() {
+        let quad = |layer: u32, handle: u32, z: f32| {
+            [Vertex {
+                pos: [0.0, 0.0, z],
+                uv: [0.0, 0.0],
+                layer,
+                color: u32::MAX,
+                light: 0x00F0_00F0,
+                normal: [0; 4],
+                glint_uv: encode_dynamic_texture_handle(handle),
+            }; 4]
+        };
+        let mut entities = Vec::new();
+        entities.extend_from_slice(&quad(DYNAMIC_OPAQUE_OVERLAY, 7, 1.0));
+        entities.extend_from_slice(&quad(DYNAMIC_OPAQUE_OVERLAY, 7, 2.0));
+        entities.extend_from_slice(&quad(DYNAMIC_OPAQUE_OVERLAY, 19, 3.0));
+        entities.extend_from_slice(&quad(DYNAMIC_TRANSLUCENT_OVERLAY, 5, 2.0));
+        entities.extend_from_slice(&quad(DYNAMIC_TRANSLUCENT_OVERLAY, 9, 10.0));
+
+        let mut batch = EntityBatch::default();
+        let counts = batch.update(&entities, &[], &[], &[], true);
+        assert_eq!(counts[17], 3);
+        assert_eq!(counts[18], 2);
+
+        let combined_quads = batch.combined.as_chunks::<4>().0;
+        let mut opaque_runs = Vec::new();
+        collect_dynamic_texture_runs(&combined_quads[..3], &mut opaque_runs);
+        assert_eq!(opaque_runs, vec![(7, 0..2), (19, 2..3)]);
+
+        // Translucent dynamic quads sort far to near: z=10 (handle 9) before z=2 (handle 5).
+        let mut trans_runs = Vec::new();
+        collect_dynamic_texture_runs(&combined_quads[3..5], &mut trans_runs);
+        assert_eq!(trans_runs, vec![(9, 0..1), (5, 1..2)]);
+
+        // Hand dynamic runs stay empty when no dynamic quads are present, and coalesce mixed
+        // atlas + dynamic-arm quads otherwise.
+        let mut hand_runs = Vec::new();
+        let plain_hand = [quad(0, 0, 0.0), quad(0, 0, 0.0)];
+        collect_hand_dynamic_runs(&plain_hand, &mut hand_runs);
+        assert!(hand_runs.is_empty());
+
+        let mixed_hand = [
+            quad(DYNAMIC_OPAQUE_OVERLAY, 7, 0.0),
+            quad(DYNAMIC_OPAQUE_OVERLAY, 7, 0.0),
+            quad(0, 0, 0.0),
+            quad(DYNAMIC_OPAQUE_OVERLAY, 11, 0.0),
+        ];
+        collect_hand_dynamic_runs(&mixed_hand, &mut hand_runs);
+        assert_eq!(
+            hand_runs,
+            vec![(Some(7), 0..2), (None, 2..3), (Some(11), 3..4)]
+        );
     }
 }

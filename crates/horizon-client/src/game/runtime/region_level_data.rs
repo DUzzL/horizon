@@ -27,7 +27,9 @@ use super::region_map::RegionId;
 use super::region_tasks::SERVER;
 use horizon_client::raid::Raids;
 use horizon_core::fast_hash::FxHashMap;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// Chunks around a raid's centre that stay in one region: 128 blocks, past `Raid`'s 96-block player range and
 /// its 112-block hold on its raiders.
@@ -57,6 +59,7 @@ pub(super) struct FightMove {
     fight: super::dragon::Fight,
     dragon: Option<super::dragon::Dragon>,
     memory: Vec<(u32, DragonMemory)>,
+    pending_gateways: Vec<[i32; 3]>,
 }
 
 /// What a game keeps of one of the dragon's ids besides the dragon.
@@ -65,6 +68,78 @@ struct DragonMemory {
     uuid: Option<[i32; 4]>,
     raw: Option<horizon_core::nbt::Tag>,
     attached: Option<horizon_mod_runtime::attachments::Attachments>,
+    live: Option<String>,
+}
+
+/// In-memory ownership and recovery epoch for each level's End dragon fight.
+/// Never held across disk I/O so watchdog recovery cannot block on a stalled writer.
+#[derive(Default)]
+struct FightState {
+    holders: FxHashMap<Dim, RegionId>,
+    /// Incremented whenever watchdog recovery revokes fight ownership for a dimension so any
+    /// already-queued commit from an abandoned worker fails its commit-time epoch check.
+    epochs: FxHashMap<Dim, u64>,
+}
+
+struct FightWriteJob {
+    dim: Dim,
+    path: PathBuf,
+    tag: horizon_core::nbt::Tag,
+    fence: Option<Arc<AtomicBool>>,
+    expected_epoch: u64,
+    reply: mpsc::SyncSender<bool>,
+}
+
+/// Single-threaded fenced save coordinator for `ender_dragon_fight.dat`: serializes commits and
+/// re-checks both region abandonment and the recovery epoch before staging and before rename,
+/// without holding `fight_holders` across disk I/O.
+struct FightWriter {
+    sender: Option<mpsc::Sender<FightWriteJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FightWriter {
+    fn spawn(state: Arc<Mutex<FightState>>) -> Self {
+        let (tx, rx) = mpsc::channel::<FightWriteJob>();
+        let thread = std::thread::Builder::new()
+            .name("horizon-fight-writer".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let allow_commit = || {
+                        if job
+                            .fence
+                            .as_deref()
+                            .is_some_and(|abandoned| abandoned.load(Ordering::Acquire))
+                        {
+                            return false;
+                        }
+                        let guard = lock(&state);
+                        guard.epochs.get(&job.dim).copied().unwrap_or(0) == job.expected_epoch
+                    };
+                    let ok = horizon_client::save::write_dat_fenced(
+                        &job.path,
+                        job.tag,
+                        allow_commit,
+                    )
+                    .unwrap_or(false);
+                    let _ = job.reply.send(ok);
+                }
+            })
+            .expect("spawn horizon-fight-writer");
+        Self {
+            sender: Some(tx),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FightWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What every game of a server shares of the level's own data with regions on.
@@ -75,9 +150,11 @@ pub(super) struct SharedLevelData {
     /// Each game's raids as it last told them, by level and game ([`SERVER`] for the server's): what a save of
     /// `raids.dat` writes. Held while the file is written, so two saves never interleave.
     raid_copies: Mutex<FxHashMap<(Dim, RegionId), Raids>>,
-    /// The region that holds each level's dragon fight, as it last told ([`Game::post_level_owned_copies`]): what
-    /// the watchdog needs to know when it lets a region go.
-    fight_holders: Mutex<FxHashMap<Dim, RegionId>>,
+    /// The region that holds each level's dragon fight and its recovery epoch: pure in-memory
+    /// state (never held across disk I/O) so watchdog recovery never waits on a stalled writer.
+    fight_holders: Arc<Mutex<FightState>>,
+    /// Dedicated fenced save coordinator for `ender_dragon_fight.dat` writes.
+    fight_writer: Mutex<Option<FightWriter>>,
     /// What regions gave up, by level.
     home: Mutex<FxHashMap<Dim, Homecoming>>,
 }
@@ -89,6 +166,39 @@ impl SharedLevelData {
         let last = ids.entry(dim).or_insert(local);
         *last = (*last).max(local) + 1;
         *last
+    }
+
+    fn commit_fight_write(
+        &self,
+        dim: Dim,
+        path: PathBuf,
+        tag: horizon_core::nbt::Tag,
+        fence: Option<Arc<AtomicBool>>,
+        expected_epoch: u64,
+    ) -> bool {
+        let sender = {
+            let mut slot = lock(&self.fight_writer);
+            slot.get_or_insert_with(|| FightWriter::spawn(Arc::clone(&self.fight_holders)))
+                .sender
+                .as_ref()
+                .expect("fight writer alive")
+                .clone()
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if sender
+            .send(FightWriteJob {
+                dim,
+                path,
+                tag,
+                fence,
+                expected_epoch,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv().unwrap_or(false)
     }
 }
 
@@ -172,7 +282,7 @@ impl Game<'_> {
     }
 
     /// The fight and its dragon out of this game, which then holds a fight marked as elsewhere.
-    fn take_fight_out(&mut self) -> FightMove {
+    pub(super) fn take_fight_out(&mut self) -> FightMove {
         use horizon_client::join_seq::Joined as _;
 
         let fight = std::mem::replace(&mut self.fight, super::dragon::Fight::elsewhere());
@@ -182,26 +292,35 @@ impl Game<'_> {
             self.dragon.retire_extracted(d.id, d.join_seq());
             if d.id != 0 {
                 for id in d.id..=d.id.saturating_add(8) {
+                    let live = self
+                        .persist
+                        .live
+                        .binary_search_by_key(&id, |entry| entry.0)
+                        .ok()
+                        .map(|i| self.persist.live.remove(i).1);
                     memory.push((
                         id,
                         DragonMemory {
                             uuid: self.persist.uuids.remove(&id),
                             raw: self.persist.raw.remove(&id),
                             attached: self.entity_attachments.remove(&id),
+                            live,
                         },
                     ));
                 }
             }
         }
+        let pending_gateways = std::mem::take(&mut self.end.pending_gateways);
         FightMove {
             fight,
             dragon,
             memory,
+            pending_gateways,
         }
     }
 
     /// The fight and its dragon into this game.
-    fn put_fight_in(&mut self, moving: FightMove) {
+    pub(super) fn put_fight_in(&mut self, moving: FightMove) {
         self.fight = moving.fight;
         for (id, m) in moving.memory {
             if let Some(u) = m.uuid {
@@ -213,9 +332,28 @@ impl Game<'_> {
             if let Some(a) = m.attached {
                 self.entity_attachments.insert(id, a);
             }
+            if let Some(kind) = m.live
+                && let Err(i) = self.persist.live.binary_search_by_key(&id, |entry| entry.0)
+            {
+                self.persist.live.insert(i, (id, kind, true));
+            }
         }
         if let Some(d) = moving.dragon {
+            let unannounced = d.id == 0
+                || self
+                    .persist
+                    .live
+                    .binary_search_by_key(&d.id, |entry| entry.0)
+                    .is_err();
+            if unannounced && d.join.is_joined() {
+                self.persist.joined_seq = self.persist.joined_seq.min(d.join.saturating_prev());
+            }
             self.dragon.replace(d);
+        }
+        for pos in moving.pending_gateways {
+            if !self.end.pending_gateways.contains(&pos) {
+                self.end.pending_gateways.push(pos);
+            }
         }
     }
 
@@ -282,6 +420,23 @@ impl Game<'_> {
         }
     }
 
+    /// Every dimension that currently has raids or a dragon fight returned to `global.data.home`.
+    pub(super) fn level_owned_home_dims(&self) -> Vec<Dim> {
+        lock(&self.regions.global.data.home)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_returned_raids_for_test(&self, dim: Dim, raids: Raids) {
+        lock(&self.regions.global.data.home)
+            .entry(dim)
+            .or_default()
+            .raids
+            .push(raids);
+    }
+
     /// The server's turn with the regions of the level in place: it takes in what they gave up, then sends each raid
     /// and the fight it holds on ground a region owns to that region, as a task its next tick runs.
     pub(super) fn offer_level_owned(&mut self, shared: &super::regions::SetShared) {
@@ -334,17 +489,23 @@ impl Game<'_> {
         let data = &self.regions.global.data;
         if self.raiding.raids_in(self.dim) {
             if self.raiding.raids.map.is_empty() {
-                lock(&data.raid_copies).remove(&(self.dim, id));
+                let mut copies = lock(&data.raid_copies);
+                if !self.region_abandoned() {
+                    copies.remove(&(self.dim, id));
+                }
             } else {
                 self.post_raids_copy();
             }
         }
         if self.dimension_type().has_ender_dragon_fight {
-            let mut holders = lock(&data.fight_holders);
+            let mut state = lock(&data.fight_holders);
+            if self.region_abandoned() {
+                return;
+            }
             if self.holds_fight() {
-                holders.insert(self.dim, id);
-            } else if holders.get(&self.dim) == Some(&id) {
-                holders.remove(&self.dim);
+                state.holders.insert(self.dim, id);
+            } else if state.holders.get(&self.dim) == Some(&id) {
+                state.holders.remove(&self.dim);
             }
         }
     }
@@ -355,10 +516,6 @@ impl Game<'_> {
     pub(super) fn recover_level_owned(&mut self, uid: RegionId) {
         let global = std::sync::Arc::clone(&self.regions.global);
         let raids = lock(&global.data.raid_copies).remove(&(self.dim, uid));
-        let held = {
-            let mut holders = lock(&global.data.fight_holders);
-            holders.get(&self.dim) == Some(&uid) && holders.remove(&self.dim).is_some()
-        };
         let mut recovered = (0, false);
         if let Some(raids) = raids {
             self.load_raids();
@@ -367,6 +524,17 @@ impl Game<'_> {
             self.raiding.raids.dirty = true;
             self.post_raids_copy();
         }
+        let held = {
+            // Only hold `fight_holders` for in-memory state updates (never across disk I/O) so
+            // watchdog recovery stays independent of any stalled fight writer. Bumping the
+            // dimension's recovery epoch fences any already-queued commit from `uid`.
+            let mut state = lock(&global.data.fight_holders);
+            let held = state.holders.get(&self.dim) == Some(&uid)
+                && state.holders.remove(&self.dim).is_some();
+            let epoch = state.epochs.entry(self.dim).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
+            held
+        };
         if held && self.fight.is_elsewhere() && self.dimension_type().has_ender_dragon_fight {
             self.fight = super::dragon::Fight::default();
             self.load_fight();
@@ -391,16 +559,23 @@ impl Game<'_> {
             return;
         }
         let key = self.level_data_key();
-        lock(&self.regions.global.data.raid_copies).insert(key, self.raiding.raids.clone());
+        let mut copies = lock(&self.regions.global.data.raid_copies);
+        if self.region_abandoned() {
+            return;
+        }
+        copies.insert(key, self.raiding.raids.clone());
     }
 
     /// `raids.dat` as every game of the level last told its raids, this one's as they are now: what a save writes
-    /// with regions on. The copies' lock is held for the write.
+    /// with regions on. The copies' lock is held for the write, and the region-abandonment fence is re-checked
+    /// under that lock so a resuming thread after watchdog recovery cannot overwrite newer recovered state.
     pub(super) fn write_shared_raids(&mut self, path: &std::path::Path) -> bool {
         let key = self.level_data_key();
         let global = std::sync::Arc::clone(&self.regions.global);
         let mut copies = lock(&global.data.raid_copies);
-        copies.insert(key, self.raiding.raids.clone());
+        if !self.region_write_allowed() {
+            return false;
+        }
         let mut all = self.raiding.raids.clone();
         let mut others: Vec<_> = copies
             .iter()
@@ -417,7 +592,40 @@ impl Game<'_> {
                 horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
             ),
         ]);
+        if !self.region_write_allowed() {
+            return false;
+        }
+        copies.insert(key, self.raiding.raids.clone());
         horizon_client::save::write_dat(path, tag).is_ok()
+    }
+
+    /// Writes `ender_dragon_fight.dat` through the fenced save coordinator without holding
+    /// `fight_holders` across disk I/O, preserving commit-time abandonment and epoch fencing
+    /// while keeping watchdog recovery non-blocking.
+    pub(super) fn write_shared_fight(
+        &self,
+        path: &std::path::Path,
+        tag: horizon_core::nbt::Tag,
+    ) -> bool {
+        if !self.region_write_allowed() {
+            return false;
+        }
+        let global = std::sync::Arc::clone(&self.regions.global);
+        let expected_epoch = lock(&global.data.fight_holders)
+            .epochs
+            .get(&self.dim)
+            .copied()
+            .unwrap_or(0);
+        if !self.region_write_allowed() {
+            return false;
+        }
+        global.data.commit_fight_write(
+            self.dim,
+            path.to_path_buf(),
+            tag,
+            self.regions.abandoned.clone(),
+            expected_epoch,
+        )
     }
 
     /// The id a new raid of this game takes with regions on: from the level's one counter.
@@ -437,7 +645,13 @@ impl Game<'_> {
     /// A region's own save of what it owns of the level's data: its raids (into `raids.dat`, with every other
     /// game's) and the End's fight when it holds it.
     pub(super) fn save_region_level_data(&mut self) {
+        if self.region_abandoned() {
+            return;
+        }
         self.save_raids();
+        if self.region_abandoned() {
+            return;
+        }
         self.save_fight();
     }
 }

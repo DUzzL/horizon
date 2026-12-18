@@ -64,11 +64,13 @@ impl Game<'_> {
         for h in list {
             let conn = h.kit.guest.conn;
             self.forget_away_conn(conn);
-            let Some(host) = self.lan.as_mut() else {
+            if self.lan.is_none() {
                 continue;
-            };
-            host.give_player_kit(h.kit, h.from);
-            host.hub.release_away_conns(&[conn]);
+            }
+            self.give_player_kit(h.kit, h.from);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.release_away_conns(&[conn]);
+            }
             self.bind_lan_residents();
             self.guest_respawn(conn);
         }
@@ -89,11 +91,13 @@ impl Game<'_> {
             forget_conn(set, conn);
         }
         self.forget_away_conn(conn);
-        let Some(host) = self.lan.as_mut() else {
+        if self.lan.is_none() {
             return;
-        };
-        host.give_player_kit(kit, from);
-        host.hub.release_away_conns(&[conn]);
+        }
+        self.give_player_kit(kit, from);
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.release_away_conns(&[conn]);
+        }
         self.bind_lan_residents();
         if let Some(trip) = trip {
             self.make_portal_trip(conn, from, arrival, trip);
@@ -147,7 +151,11 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g) && !set.games.iter().any(|s| s.conns.contains(&g.conn)))
+            .filter(|g| {
+                host.hub.here(g)
+                    && !set.games.iter().any(|s| s.conns.contains(&g.conn))
+                    && !self.server_trip_needs_server(g.conn)
+            })
             .map(|g| g.conn)
             .collect();
         for conn in strays {
@@ -176,6 +184,9 @@ impl Game<'_> {
         if !at_rest(&mut set.games[k]) {
             return;
         }
+        // Wait for any in-flight server-thread async player autosave before lending the player to
+        // a worker region so an older snapshot can never overwrite a newer region save.
+        let _ = self.finish_player_autosaves(true);
         let dim = self.dim;
         let Some(mut host) = self.lan.take() else {
             return;
@@ -190,6 +201,7 @@ impl Game<'_> {
         host.lend_region(&mut shell, &[conn], &[], dim, guests);
         w.lan = Some(shell);
         w.bind_lan_residents();
+        self.lend_server_trips(w, &[conn]);
         host.hub.away.insert(conn);
         slot.conns.push(conn);
         // Their view reaches chunks the region does not hold yet: its own streamer loads them.
@@ -245,6 +257,9 @@ impl Game<'_> {
             return;
         }
         let layout = Regions::for_area(&area, (id as usize) << 20);
+        // Wait for any in-flight server-thread async player autosave before lending players to
+        // the new region so an older snapshot can never overwrite a newer region save.
+        let _ = self.finish_player_autosaves(true);
         let Some(mut host) = self.lan.take() else {
             self.take_waiting_pearls_back(&mut w);
             self.regions.spares.give(w);
@@ -254,7 +269,11 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g) && layout.of_chunk(g.chunk()).is_some())
+            .filter(|g| {
+                host.hub.here(g)
+                    && layout.of_chunk(g.chunk()).is_some()
+                    && !self.server_trip_needs_server(g.conn)
+            })
             .map(|g| g.conn)
             .collect();
         let mut guests = Vec::new();
@@ -290,6 +309,10 @@ impl Game<'_> {
         }
         w.lan = Some(shell);
         w.bind_lan_residents();
+        self.lend_server_trips(&mut w, &conns);
+        for (_, parcel) in self.take_arrivals_by(|d, c| (d == dim && layout.of_chunk(c).is_some()).then_some(())) {
+            w.give_arrivals(parcel);
+        }
         self.lan = Some(host);
         w.regions.area = area;
         w.regions.topology_seen = None;

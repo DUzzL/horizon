@@ -177,11 +177,21 @@ impl<T: TryIntoApi> TryIntoApi for [T] {
         self.iter().map(TryIntoApi::try_into_api).collect()
     }
 }
-impl<T: TryIntoApi> TryIntoApi for std::sync::Arc<[T]> {
-    type Api = std::sync::Arc<[T::Api]>;
-    type Error = T::Error;
+impl TryIntoApi for std::sync::Arc<[horizon_client::crafting::RecipeSnapshot]> {
+    type Api = std::sync::Arc<[mod_api::Recipe]>;
+    type Error = StackReadError;
     fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
-        Ok(self.as_ref().try_into_api()?.into())
+        let mut recipes = Vec::with_capacity(self.len());
+        for snapshot in self.iter() {
+            match snapshot.try_into_api() {
+                Ok(recipe) => recipes.push(recipe),
+                Err(error) => log::debug!(
+                    "recipes_of_type: skipping unrepresentable recipe {}: {error:?}",
+                    snapshot.id
+                ),
+            }
+        }
+        Ok(recipes.into())
     }
 }
 impl<T: TryIntoApi> TryIntoApi for Vec<T> {
@@ -237,6 +247,20 @@ impl<C: ?Sized> TryIntoEngine<C> for (mod_api::Text, mod_api::Text) {
             self.0.try_into_engine(context)?,
             self.1.try_into_engine(context)?,
         ))
+    }
+}
+impl TryIntoEngine for (i32, ApiStack) {
+    type Engine = (i32, EngineStack);
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok((self.0, self.1.try_into_engine(items)?))
+    }
+}
+impl TryIntoEngine for (i32, Option<ApiStack>) {
+    type Engine = (i32, Option<EngineStack>);
+    type Error = StackWriteError;
+    fn try_into_engine(&self, items: &Items) -> Result<Self::Engine, Self::Error> {
+        Ok((self.0, self.1.try_into_engine(items)?))
     }
 }
 
@@ -590,7 +614,27 @@ impl TryIntoApi for horizon_client::crafting::RecipeRule {
                 result: result.try_into_api()?,
             },
             Self::RepairItem => mod_api::RecipeRule::RepairItem,
+            Self::Brewing {
+                input,
+                reagent,
+                result,
+            } => mod_api::RecipeRule::Brewing {
+                input: input.try_into_api()?,
+                reagent: reagent.try_into_api()?,
+                result: result.try_into_api()?,
+            },
         })
+    }
+}
+
+impl TryIntoApi for horizon_client::crafting::PotionIngredient {
+    type Api = mod_api::PotionIngredient;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(mod_api::PotionIngredient::new(
+            self.ingredient.try_into_api()?,
+            self.potions.clone(),
+        ))
     }
 }
 
@@ -862,6 +906,25 @@ impl TryIntoEngine<()> for mod_api::BlockEntityTypeDecl {
         })
     }
 }
+impl TryIntoApi for horizon_world::level::PlacementSource {
+    type Api = mod_api::PlacementSource;
+    type Error = StackReadError;
+    fn try_into_api(&self) -> Result<Self::Api, Self::Error> {
+        Ok(match *self {
+            Self::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } => mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            },
+            Self::Directional { direction } => mod_api::PlacementSource::Directional { direction },
+        })
+    }
+}
+
 impl TryIntoApi for horizon_world::level::PlacementContext {
     type Api = mod_api::PlacementContext;
     type Error = StackReadError;
@@ -875,9 +938,7 @@ impl TryIntoApi for horizon_world::level::PlacementContext {
         snapshot.hit_pos = self.hit_pos;
         snapshot.hit = [self.hit.x, self.hit.y, self.hit.z];
         snapshot.inside = self.inside;
-        snapshot.yaw = self.yaw;
-        snapshot.pitch = self.pitch;
-        snapshot.sneaking = self.sneaking;
+        snapshot.source = self.source.try_into_api()?;
         snapshot.replace_clicked = self.replace_clicked;
         Ok(snapshot)
     }
@@ -943,4 +1004,39 @@ impl TryIntoApi for horizon_world::chunk::BlockState {
 pub fn block_metadata_table()
 -> Result<&'static horizon_mod_runtime::block_definitions::Blocks, mod_api::BlockStateError> {
     mod_api::__private::block_definitions().ok_or(mod_api::BlockStateError::Unavailable)
+}
+
+#[cfg(test)]
+mod recipe_list_tests {
+    use super::*;
+    use horizon_client::{crafting::RecipeSnapshot, items::ItemStack};
+
+    #[test]
+    fn bad_recipe_in_list_is_skipped_without_emptying_good_recipes() {
+        mod_api::__private::resolve_items(["minecraft:stick"]).unwrap();
+        let mut good = RecipeSnapshot::new(
+            "test:good",
+            "minecraft:crafting",
+            serde_json::json!({}).into(),
+        );
+        good.results = vec![ItemStack::new("minecraft:stick", 1)];
+        let mut bad = RecipeSnapshot::new(
+            "test:bad",
+            "minecraft:crafting",
+            serde_json::json!({}).into(),
+        );
+        bad.results = vec![ItemStack::new("unknown:missing_item", 1)];
+
+        let list: std::sync::Arc<[RecipeSnapshot]> = std::sync::Arc::from([good, bad]);
+        let converted = list
+            .try_into_api()
+            .expect("recipe list conversion succeeds");
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].id, "test:good");
+        assert_eq!(converted[0].results.len(), 1);
+        assert_eq!(
+            mod_api::__private::item_key_id(converted[0].results[0].item()),
+            Some("minecraft:stick")
+        );
+    }
 }

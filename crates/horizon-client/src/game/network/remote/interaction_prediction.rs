@@ -361,6 +361,29 @@ impl Game<'_> {
             // or a lit candle cake (CandleCakeBlock.useItemOn).
             if !spectator && vanilla_block {
                 self.redstone_ore_particles(hit.pos);
+                // `RedStoneOreBlock.useItemOn` on the server: SUCCESS (this
+                // hand swings) whenever the held block cannot be placed in
+                // this click's context, however the dry template above
+                // answered (Pass). A placeable block still places below and
+                // swings there, so gate on `redstone_ore_can_place` alone and
+                // keep the dust and the placement path unchanged.
+                if held_block
+                    && !result.consumes_action()
+                    && matches!(
+                        &*self.block_name(hit.pos),
+                        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore"
+                    )
+                    && !self.redstone_ore_can_place(
+                        hit.pos,
+                        hit.face,
+                        hit.point,
+                        hit.inside,
+                        sneaking,
+                        held.as_ref(),
+                    )
+                {
+                    self.with_hand(hand, Game::swing_arm);
+                }
                 let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                 let name = self.block_name(hit.pos);
                 let lit =
@@ -512,11 +535,9 @@ impl Game<'_> {
                 // and the click ends.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if let Some(stack) = held
-                .as_ref()
-                .filter(|_| item_used)
-                .filter(|s| s.item.ends_with("_spawn_egg"))
-            {
+            } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
+                horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+            }) {
                 // SpawnEggItem.useOn on a client level: FAIL for a mob that
                 // cannot spawn (the click ends, no swing), else SUCCESS (swing).
                 // Either way no UseItem follows, so the server does not spawn
@@ -535,6 +556,18 @@ impl Game<'_> {
                 if self.predict_fire_starter(stack, &hit, hand, seq) {
                     self.with_hand(hand, Game::swing_arm);
                 }
+                return true;
+            } else if let Some(stack) = held
+                .as_ref()
+                .filter(|_| item_used)
+                .filter(|s| self.stack_fire_starter(s))
+                && self.predict_fire_starter(stack, &hit, hand, seq)
+            {
+                // A non-fire-starter stack granted `firestarter_light` ends the
+                // click only when it actually lights or primes; otherwise
+                // `use_tool` returns PASS and the click falls through to other
+                // item handlers, block placement, or the off hand.
+                self.with_hand(hand, Game::swing_arm);
                 return true;
             } else if let Some(stack) = held.as_ref().filter(|_| item_used)
                 && &*stack.item == "minecraft:potion"
@@ -608,8 +641,10 @@ impl Game<'_> {
                     if let Some(stack) = &held {
                         let pos = placed.0;
                         self.apply_predicted_item([pos.x, pos.y, pos.z], stack);
+                        self.with_hand(hand, |g| {
+                            g.consume_placed_item(&*stack.item == "minecraft:powder_snow_bucket");
+                        });
                     }
-                    self.with_hand(hand, Game::consume_held);
                 } else if let Some(r) = self.remote.as_mut() {
                     // BlockItem.place plays its sound only once the block is set: the
                     // server's resend of the target it refused is no placement.

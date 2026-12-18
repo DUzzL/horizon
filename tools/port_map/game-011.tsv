@@ -29,7 +29,7 @@ AbstractHorse.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/m
 AbstractHorse.setOffspringAttribute	port	crates/horizon-client/src/mobs/equine.rs::offspring	the per-attribute draw: both parents clamped, margin 15% of the range, reflected at the bounds; OffspringAttributes::draw calls it for max health, jump strength and speed, and apply_offspring sets them on the baby (split from the old inherit)
 AbstractHorse.onPlayerJump	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::tick_mount_riding	gap: minor: the rear and the jump sound; donkeys and mules play the horse jump sound
 AbstractHorse.handleEntityEvent	port	crates/horizon-client-render/src/particles.rs::entity_event_burst	events 7 and 6: hearts and smoke around the mount
-AbstractHorse.positionRider	port	crates/horizon-client/src/game/mobs/mounts.rs::Game::position_rider	gap: minor: the player's own body yaw is not copied (its model is drawn by solveBodyRot); mob riders take it in riders::takes_vehicle_body
+AbstractHorse.positionRider	port	crates/horizon-client/src/game/mobs/mounts.rs::Game::position_rider	riders::positions_living_body also assigns the mount's body yaw to living riders including players
 AbstractHorse.generateMaxHealth	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_health
 AbstractHorse.generateJumpStrength	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_jump
 AbstractHorse.generateSpeed	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_speed
@@ -133,7 +133,7 @@ Pufferfish.registerGoals	port	crates/horizon-client/src/mobs/aquatic.rs::registe
 Pufferfish.touch	inline	crates/horizon-client/src/mobs/aquatic.rs::ai_step	sting_touching_mobs: alive mobs outside #not_scary_for_pufferfish whose box meets the fish's inflated by 0.3, when teams allow damage, take a mobAttack hit for puff state + 1, then, once it lands, POISON for 60 * puff state and the sting sound (game/mobs/creatures/mod.rs PufferfishSting)
 Salmon.defineSynchedData	port	crates/horizon-client/src/game/network/lan/mod.rs::mob_meta	size entry, small 0 to large 2
 Salmon.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::read_variant	the type tag, medium by default
-Salmon.get	inline	crates/horizon-client/src/entity_nbt.rs::bucket_components	the size component goes onto the bucket
+Salmon.get	inline	crates/horizon-client/src/entity_nbt.rs::bucket_components	the size component goes onto the bucket; entity predicates read salmon/size through mobs/finalize.rs::species_variant_component
 Salmon.applyImplicitComponent	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	size from the bucket, the salmon/size component
 Salmon.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	weighted size: small 30, medium 50, large 15
 Salmon.getDefaultDimensions	port	crates/horizon-client/src/mobs/living.rs::Mob::dims_in_pose	the variant's bounding box scale (small 0.5, medium 1.0, large 1.5) over the whole box, through aquatic::salmon_scale (renamed from awake_dims_in)

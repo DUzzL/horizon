@@ -50,6 +50,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::creative_catalog_tests::compiled_wasm_creative_catalog_game_dispatch",
+    "path": "crates/horizon-client/src/game/modding/creative_catalog_tests.rs",
+    "reason": "requires prepared resources and compiled HORIZON_WASM_FIXTURE/HORIZON_WASM_STD",
+    "rationale": "The wasm-fixture runner requires separately supplied HORIZON_WASM_FIXTURE and HORIZON_WASM_STD from this tree. The native case uses only prepared resources and runs in the daily shard."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::creatures::mob_islands::tests::a_fast_mob_joins_only_the_herds_its_bound_reaches",
     "path": "crates/horizon-client/src/game/creatures/mob_islands.rs",
     "reason": "needs the upstream-parallel-mobs feature and prepared resources",
@@ -186,6 +194,22 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::fireworks::impact::tests::firework_deflect_parity_fixture",
+    "path": "crates/horizon-client/src/game/entities/fireworks/impact_tests.rs",
+    "reason": "run by tools/test_firework_deflect_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_firework_deflect_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::fireworks::impact::tests::firework_wall_parity_fixture",
+    "path": "crates/horizon-client/src/game/entities/fireworks/impact_tests.rs",
+    "reason": "run by tools/test_firework_deflect_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_firework_deflect_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::fishing::tests::breeze_hook_parity_fixture",
     "path": "crates/horizon-client/src/game/items/fishing.rs",
     "reason": "run by tools/test_breeze_hook_parity.py",
@@ -298,6 +322,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::native_hooks::player_bed_leave::player_bed_leave_tests::bed_rule_wake_parity_fixture",
+    "path": "crates/horizon-client/src/game/native_hooks/player_bed_leave.rs",
+    "reason": "run by tools/test_bed_rule_wake_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_bed_rule_wake_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::native_hooks::runtime_environment::tests::native_and_wasm_process_environment_in_registration_and_game_hosts",
     "path": "crates/horizon-client/src/game/native_hooks/runtime_environment/tests.rs",
     "reason": "requires prepared HORIZON_TEST_RESOURCES and rebuilt HORIZON_WASM_FIXTURE/HORIZON_WASM_STD",
@@ -342,6 +374,14 @@
     "path": "crates/horizon-client/src/game/modding/native_server/wasm_selector_tests.rs",
     "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree",
     "rationale": "Existing separately supplied input HORIZON_WASM_FIXTURE in tools/ci/ignored-tests/wasm-fixture.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD built from this tree"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::natural_spawning::parallel::tests::a_lane_reads_the_worlds_biome_tags",
+    "path": "crates/horizon-client/src/game/mobs/natural_spawning/parallel.rs",
+    "reason": "needs the upstream-parallel-mobs feature and prepared resources",
+    "rationale": "Compiled only with the upstream-parallel-mobs feature, which no daily shard builds; explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-parallel-mobs.txt. Not selected by daily shards."
   },
   {
     "package": "horizon-client",
@@ -458,10 +498,26 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::server_travel::tests::end_portal_vehicle_credits_gate_matches_vanilla_can_teleport",
+    "path": "crates/horizon-client/src/game/world/server_travel.rs",
+    "reason": "needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE",
+    "rationale": "Existing separately supplied input HORIZON_CAN_TELEPORT_REFERENCE in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs explicit HORIZON_TEST_RESOURCES and HORIZON_CAN_TELEPORT_REFERENCE"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::stats::stat_award_tests::wasm_real_break_and_jump_rewrite_awards",
     "path": "crates/horizon-client/src/game/interface/tests/stat_award_tests.rs",
     "reason": "needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD; build with horizon-mod-wasm/listener-fixture",
     "rationale": "Existing separately supplied input HORIZON_WASM_FIXTURE in tools/ci/ignored-tests/stat-award-wasm.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs HORIZON_TEST_RESOURCES, HORIZON_WASM_FIXTURE and HORIZON_WASM_STD; build with horizon-mod-wasm/listener-fixture"
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
+    "test": "game::remote::tests::sync_parity_tests::connected_player_sync",
+    "path": "crates/horizon-client/src/game/network/remote/sync_parity_tests.rs",
+    "reason": "parity harness: tools/test_remote_sync_parity.py runs it",
+    "rationale": "The driver compiles the 26.3 client oracle and runs this exact probe with HORIZON_REMOTE_SYNC_TRACE pointing to the loopback trace file. It compares the result to the shipped client, which a prepared-resource daily shard alone cannot do."
   },
   {
     "package": "horizon-client",
@@ -526,6 +582,14 @@
     "path": "crates/horizon-client/src/lan/entity/send_bench.rs",
     "reason": "performance measurement; requires HORIZON_SEND_BENCH=1 on an idle machine",
     "rationale": "Existing separately supplied input HORIZON_SEND_BENCH in tools/ci/ignored-tests/sync-38-resources.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. performance measurement; requires HORIZON_SEND_BENCH=1 on an idle machine"
+  },
+  {
+    "package": "horizon-client-lib",
+    "target": "lib",
+    "test": "lan::guest::tests::reach_cases_without_world_startup",
+    "path": "crates/horizon-client/src/lan/guest.rs",
+    "reason": "needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT",
+    "rationale": "Existing separately supplied input HORIZON_REACH_CASES in tools/ci/ignored-tests/harness-inputs.txt; tools/test_special_attack_parity.py supplies its independent vanilla oracle and drives it separately, not as a prepared-resource daily test. needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT"
   },
   {
     "package": "horizon-client-lib",
@@ -786,7 +850,7 @@
   {
     "package": "horizon-client-render",
     "target": "lib",
-    "test": "level_loading::styled_loading_overlay_blends_both_logo_halves_on_gpu",
+    "test": "level_loading::styled_loading_overlay_blends_the_logo_fills_on_gpu",
     "path": "crates/horizon-client-render/src/level_loading.rs",
     "reason": "requires a software Vulkan adapter",
     "rationale": "Explicit software Vulkan test in tools/ci/ignored-tests/manual-horizon-client-render.txt; asserts both logo halves and the stock and styled progress bar on the real HUD pipeline."
@@ -1258,6 +1322,14 @@
   {
     "package": "horizon-world",
     "target": "lib",
+    "test": "chunk::tests::benchmark_block_section_from_nbt",
+    "path": "crates/horizon-world/src/chunk/tests.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib chunk::tests::benchmark_block_section_from_nbt -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-world.txt: microbenchmark from_nbt A/B (baseline replay vs packed storage); run with --release --ignored --nocapture. Opt-in measurement, not an ordinary daily correctness check: the correctness comparison against the baseline replay runs inside the benchmark, but timing is not a daily gate. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
     "test": "chunk::tests::benchmark_paletted_container_baseline",
     "path": "crates/horizon-world/src/chunk/tests.rs",
     "reason": "headless palette baseline; run with --ignored --nocapture",
@@ -1270,6 +1342,14 @@
     "path": "crates/horizon-world/src/chunk.rs",
     "reason": "microbenchmark; run with --ignored --nocapture",
     "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
+    "test": "heightmap::tests::benchmark_heightmap_prime",
+    "path": "crates/horizon-world/src/heightmap.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib heightmap::tests::benchmark_heightmap_prime -- --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark. Run by hand on an idle machine with the optimized profile; all assertions remain in the test."
   },
   {
     "package": "horizon-world",
@@ -1326,6 +1406,22 @@
     "path": "crates/horizon-client/src/lan/hub/tests/provenance_tests.rs",
     "reason": "runs 56000 clean clicks and repeated durable census cycles",
     "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-lib-antidupe.txt: runs 56000 clean clicks and repeated durable census cycles. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-core",
+    "target": "lib",
+    "test": "paletted::tests::benchmark_warm_reads",
+    "path": "crates/horizon-core/src/paletted/tests.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-core.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-client-render",
+    "target": "lib",
+    "test": "chunk::light_rows::bench::benchmark_rows_against_a_layer",
+    "path": "crates/horizon-client-render/src/chunk/light_rows.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-client-render.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
   },
   {
     "package": "horizon-client-lib",

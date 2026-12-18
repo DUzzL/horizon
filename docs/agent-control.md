@@ -20,7 +20,7 @@ The command lists are generated, so they can't drift:
 | Surface | Where | Transport |
 | --- | --- | --- |
 | Game control socket | `horizon-client --control` / `--control-socket PATH`, or Agent Control on in Horizon Settings > AI Agent (`crates/horizon-client/src/control.rs`; commands in `src/game/runtime/control.rs`, `agent.rs`, `ui_control.rs`, `saves_control.rs` and friends) | text line in, one JSON line out; Unix socket, or localhost TCP and a token where there is none |
-| `horizon-ctl` | `crates/horizon-client/src/bin/horizon-ctl/` | CLI over the socket; one table of commands (`commands.rs`) gives the help, the argument checks, the MCP tools and the reference |
+| `horizon-ctl` | `crates/horizon-ctl/src/` | CLI over the socket; one table of commands (`commands.rs`) gives the help, the argument checks, the MCP tools and the reference |
 | `horizon-ctl mcp` | same | MCP over stdio, one tool per command of the table |
 | Launcher CLI | `launcher/src/cli.rs` | `horizon-launcher <command> [--json]` |
 | Launcher MCP | `launcher/src/mcp.rs`, `cli_tools.rs`, `game_tools.rs` | `horizon-launcher mcp` (stdio): every CLI command as a tool, the session tools, and the game's tools as `game_*` |
@@ -144,7 +144,7 @@ passes on without checking it).
 | Trading, riding, shearing (right-click an entity) | Merchant, Horse | yes | yes | `interact-entity ID` |
 | Horse, llama inventory | Horse | yes | yes | `mount-menu` |
 | Books, lecterns, signs | Book, Sign | yes | yes | `book [next\|back\|take\|done]`, `signedit X Y Z` |
-| Move, look, find a path | (playing) | yes | yes | `move`, `goto`, `look`, `look-at`, `turn`, `jump`; view-only rendering camera: `camera` |
+| Move, look, find a path | (playing) | yes | yes | `move`, `goto`, `look`, `look-at`, `turn`, `jump`; view-only rendering camera: `camera`, `camera-path` |
 | Mine, place, use, attack, hotbar, drop | (playing) | yes | yes | `break`, `place`, `interact`, `use-item`, `attack`, `select`, `drop` |
 | Raw keys and mouse buttons | (all) | yes | yes | `key`, `mouse`, `release` |
 | Controllers | (all) | yes | yes | `pad` |
@@ -159,12 +159,24 @@ passes on without checking it).
 
 ## View-only camera
 
-`camera pose X Y Z YAW PITCH` draws the world from that position and rotation without moving the
-player entity, changing its input or sending movement packets for it. Only the rendered picture, the
-sound listener and camera-facing billboards follow the pose; chunk streaming and server movement
-validation still follow the player. `camera status` returns the active pose, and `camera off`
-returns to normal control. The coordinates and angles must be finite; pitch clamps to `-90..90`.
-Studio freecam keeps its existing precedence while it is flying.
+`camera pose X Y Z YAW PITCH [--roll ROLL] [--fov FOV]` draws the world from that position and rotation without
+moving the player entity, changing its input or sending movement packets for it. Only the rendered
+picture, the sound listener, camera-facing billboards and the optional roll/field of view follow the
+pose; chunk streaming and server movement validation still follow the player. `camera status`
+returns the active pose and path state, and `camera off` returns to normal control. The coordinates and angles must
+be finite; pitch clamps to `-90..90` and FOV to `1..179`. `--roll` and `--fov` are independent;
+without one the game keeps its ordinary calculation. Studio freecam keeps its existing precedence while it is flying.
+
+Use `horizon-ctl camera-path` on the command line or `camera path` on the socket. Add at least two distinct keyframe times
+before playing. `camera path add TIME_MS X Y Z YAW PITCH [--roll ROLL] [--fov FOV]`
+inserts or replaces a keyframe at `TIME_MS` milliseconds after playback starts; `camera path play` starts it and replies when the
+last keyframe is reached, and `camera path clear` removes the keyframes. Positions use Studio's Catmull-Rom interpolation and
+rotations use quaternion slerp, so multi-keyframe paths curve smoothly. An omitted roll or FOV repeats the path's last keyframe;
+the first keyframe defaults to roll `0` and the game's current FOV. Before the first keyframe time the camera holds its first pose.
+Playback leaves the final pose active. `camera pose` or `camera off` stops playback, while the stored keyframes remain until
+`camera path clear`. Clearing stops playback and keeps the current pose. Use `camera off` to restore the normal view.
+For a held export, start `camera-path play` in the background and send `export step N` from another connection.
+Playback advances on the export clock, so waiting for the play reply before stepping would stall the export.
 
 ## No AI
 

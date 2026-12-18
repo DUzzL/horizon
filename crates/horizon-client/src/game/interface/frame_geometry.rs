@@ -126,17 +126,35 @@ impl Game<'_> {
             (sky.star_brightness > 0.0).then(|| (frame(sky.star_angle), sky.star_brightness));
         (out, stars)
     }
-    /// The atlas entry and model width that the first-person arms use, including
-    /// the fallback when the player's skin has not reached the atlas.
-    fn first_person_arm_skin(&self) -> Option<(&str, &horizon_client::hud::Rect, bool)> {
+    /// The texture, UV region, optional standalone dynamic handle, and model width that the
+    /// first-person arms use, including the fallback when the player's skin has not reached the
+    /// atlas.
+    fn first_person_arm_skin(&self) -> Option<(&str, horizon_client::hud::Rect, Option<u32>, bool)> {
         let model = self.player_model.as_ref();
         let slim = model.is_some_and(|m| m.slim);
+        if let Some(skin) = model.and_then(|m| m.skin.as_deref())
+            && let Some((handle, [w, h])) = self.dynamic_textures.lookup(skin)
+        {
+            return Some((
+                skin,
+                horizon_client::hud::Rect {
+                    u0: 0.0,
+                    v0: 0.0,
+                    u1: 1.0,
+                    v1: 1.0,
+                    w,
+                    h,
+                },
+                Some(handle),
+                slim,
+            ));
+        }
         let sprites = &self.gui.atlas.sprites;
         let (sprite, rect) = model
             .and_then(|m| m.skin.as_deref())
             .and_then(|skin| sprites.get_key_value(skin))
             .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
-        Some((sprite.as_str(), rect, slim))
+        Some((sprite.as_str(), *rect, None, slim))
     }
 
     pub(in crate::game) fn local_player_arm_skin(&self) -> Option<(&str, bool)> {
@@ -144,7 +162,7 @@ impl Game<'_> {
             return None;
         }
         self.first_person_arm_skin()
-            .map(|(sprite, _, slim)| (sprite, slim))
+            .map(|(sprite, _, _, slim)| (sprite, slim))
     }
 
     /// `renderPlayerHand` (`AvatarRenderer.renderHand`): the player's own
@@ -184,7 +202,7 @@ impl Game<'_> {
                 return;
             }
         }
-        let Some((_, r, slim)) = self.first_person_arm_skin() else {
+        let Some((_, r, dynamic_handle, slim)) = self.first_person_arm_skin() else {
             return;
         };
         let Some(arm) = self.res.player_arm(slim, left).as_ref() else {
@@ -198,8 +216,31 @@ impl Game<'_> {
             pose[5] = if p.name == arm.name { z_rot } else { 0.0 };
             pose
         };
+        let arm_start = out.len();
         horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
+        if let Some(handle) = dynamic_handle {
+            let glint_uv = horizon_client::gfx::encode_dynamic_texture_handle(handle);
+            for v in &mut out[arm_start..] {
+                v.layer = (v.layer & !0xffff) | horizon_client::gfx::DYNAMIC_OPAQUE_OVERLAY;
+                v.glint_uv = glint_uv;
+            }
+        }
     }
+    /// The hand's vertices from `start` on are item `name` (an arm or a mod's drawing with
+    /// `None`) for the `[entity]` stage, up to the next mark: its `[[entity_materials]]` id, or 0.
+    pub(in crate::game) fn mark_hand_material(&self, start: usize, name: Option<&str>) {
+        let Some(r) = self.renderer.as_ref().filter(|r| r.draws_entity_stage()) else {
+            return;
+        };
+        let id = name.map_or(0, |name| {
+            r.native_entity_material(name, horizon_client::gfx::native_entity::EntityKind::Item)
+        });
+        self.native_shaders
+            .hand_materials
+            .borrow_mut()
+            .push((start as u32, id));
+    }
+
     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
     /// both hands in view space, converted to camera-relative world space,
     /// and where the arm and each item start, with the `currentRenderedItemId`
@@ -207,6 +248,7 @@ impl Game<'_> {
     pub(super) fn hand_geometry(&mut self, alpha: f64) -> (Vec<Vertex>, Vec<(u32, i32)>) {
         let mut out = Vec::new();
         let mut runs = Vec::new();
+        self.native_shaders.hand_materials.borrow_mut().clear();
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person; freecam has
         // no player-view hand.
@@ -259,19 +301,7 @@ impl Game<'_> {
         let off_hand_empty = items[1].is_none();
         // Combat feel Legacy: a sword is held up while use is held, as 1.8.9's block looked.
         // Only the picture changes: the clicks and what they send stay 26.3's.
-        let legacy_block = self.pvp_legacy_look()
-            && self.right
-            && self.screen == Screen::Playing
-            && items[0]
-                .as_ref()
-                .is_some_and(|s| s.item.ends_with("_sword"))
-            && match used_hand {
-                None => true,
-                Some(Hand::Off) => items[1]
-                    .as_ref()
-                    .is_some_and(|s| &*s.item == "minecraft:shield"),
-                Some(Hand::Main) => false,
-            };
+        let legacy_block = self.legacy_sword_blocking(items[0].as_ref(), items[1].as_ref());
         for (i, (hand, item)) in Hand::BOTH.into_iter().zip(items).enumerate() {
             if !shown[i] {
                 continue;
@@ -341,6 +371,7 @@ impl Game<'_> {
                 let m = to_world
                     * horizon_client::first_person::player_arm_pose(left, inverse_height, attack);
                 runs.push((out.len() as u32, 0));
+                self.mark_hand_material(out.len(), None);
                 self.first_person_arm(left, m, packed, a, &mut out);
                 continue;
             };
@@ -352,12 +383,14 @@ impl Game<'_> {
                 // the map, unless the player is invisible.
                 if !self.own_invisible() {
                     runs.push((out.len() as u32, 0));
+                    self.mark_hand_material(out.len(), None);
                     for (arm, pose) in map_arm_poses(hold, left, self.pitch, inverse_height, attack)
                     {
                         self.first_person_arm(arm, to_world * pose, packed, a, &mut out);
                     }
                 }
                 runs.push((out.len() as u32, item_id));
+                self.mark_hand_material(out.len(), Some(&stack.item));
                 match hold {
                     MapHold::TwoHanded => self.two_handed_map_geometry(
                         to_world,
@@ -482,6 +515,7 @@ impl Game<'_> {
                 m = to_world * legacy;
             }
             runs.push((out.len() as u32, item_id));
+            self.mark_hand_material(out.len(), Some(&stack.item));
             let light = self.world.light(
                 eye[0].floor() as i32,
                 eye[1].floor() as i32,
@@ -501,6 +535,86 @@ impl Game<'_> {
             vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
         }
         (out, runs)
+    }
+    /// Whether a held sword is shown in the Legacy 1.8.9 blocking pose for this frame/tick.
+    /// Only changes the visual pose (first-person and third-person); gameplay and packets stay
+    /// 26.3's.
+    pub(in crate::game) fn legacy_sword_blocking(
+        &self,
+        main: Option<&ItemStack>,
+        off: Option<&ItemStack>,
+    ) -> bool {
+        let pending_use = self.use_clicks.count() > 0
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.input.queued()[1] > 0);
+        self.pvp_legacy_look()
+            && self.right
+            && !pending_use
+            && (self.legacy_block_suppressed != Some(self.selected)
+                || self.is_using_offhand_shield())
+            && self.screen == Screen::Playing
+            && self.sleeping.is_none()
+            && !self.spectator()
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| !p.health.dead_or_dying())
+            && main.is_some_and(|s| s.item.ends_with("_sword"))
+            && match self.used_hand() {
+                None => true,
+                Some(Hand::Off) => off.is_some_and(|s| &*s.item == "minecraft:shield"),
+                Some(Hand::Main) => false,
+            }
+    }
+
+    /// Whether the player is actively raising an off-hand shield (which Legacy sword blocking
+    /// visually replaces with the main-hand sword block pose).
+    pub(in crate::game) fn is_using_offhand_shield(&self) -> bool {
+        self.used_hand() == Some(Hand::Off)
+            && self
+                .offhand
+                .as_ref()
+                .is_some_and(|s| &*s.item == "minecraft:shield")
+    }
+
+    /// Suppress the Legacy 1.8.9 sword-blocking pose for the rest of the current `key.use` hold
+    /// on the selected hotbar slot (e.g. after a block, entity, or non-shield item interaction
+    /// consumed the click).
+    pub(in crate::game) fn suppress_legacy_block(&mut self) {
+        self.legacy_block_suppressed = Some(self.selected);
+    }
+
+    /// The frame's rain and snow columns: none where the level can't have weather; otherwise
+    /// `render_weather` is asked first (even with Horizon's Weather option off), and a cancel or the
+    /// option skips them.
+    pub(in crate::game) fn frame_weather(
+        &mut self,
+        camera: glam::DVec3,
+        alpha: f64,
+    ) -> Vec<horizon_client::weather::Vertex> {
+        if !self.can_have_weather() {
+            return Vec::new();
+        }
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::RenderWeather) {
+            let (rain, _) = self.view_weather(alpha as f32);
+            let dimension = self.remote.as_ref().and_then(|r| r.heard_level.clone());
+            let dimension = dimension.as_deref().unwrap_or_else(|| self.dim.id());
+            let dimension = dimension.to_owned();
+            self.native_render_weather(
+                &dimension,
+                camera.to_array(),
+                alpha as f32,
+                rain,
+                &mut canceled,
+            );
+        }
+        if canceled || !self.settings.horizon.weather {
+            return Vec::new();
+        }
+        horizon_client::spans::time("weather", || self.weather_geometry(camera, alpha))
     }
     /// WeatherEffectRenderer: rain and snow columns within the weather radius.
     pub(super) fn weather_geometry(
@@ -797,5 +911,193 @@ mod crack_sprite_tests {
         let (lo, hi) = horizon_client::weather::column_bounds(5, 60, 80, -10, camera);
         assert_eq!(lo, [4.5, -10.0, -10.5]);
         assert_eq!(hi, [6.5, 10.0, -8.5]);
+    }
+}
+
+#[cfg(test)]
+mod legacy_block_tests {
+    use super::*;
+    use horizon_client::mobs::anim;
+    use horizon_core::arm_pose::ArmPose;
+
+    struct LegacyLookGuard;
+    impl LegacyLookGuard {
+        fn set(on: bool) -> Self {
+            horizon_hooks::look::update(|look| look.legacy_pose = on);
+            Self
+        }
+    }
+    impl Drop for LegacyLookGuard {
+        fn drop(&mut self) {
+            horizon_hooks::look::update(|look| look.legacy_pose = false);
+        }
+    }
+
+    fn setup_sword_player(game: &mut Game<'_>) {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(4.5, 64.0, 4.5),
+            )
+            .unwrap(),
+        );
+        game.yaw = 0.0;
+        game.pitch = 0.0;
+        game.screen = Screen::Playing;
+        let sword = horizon_client::items::ItemStack::new("minecraft:iron_sword", 1);
+        game.inventory[0] = Some(sword.clone());
+        game.inventory[1] = Some(sword.clone());
+        game.selected = 0;
+        game.visible_hands[0] = (0, Some(sword));
+    }
+
+    fn own_main_arm_pose(game: &mut Game<'_>) -> ArmPose {
+        game.tick_player_model();
+        let m = game.player_model.as_ref().unwrap();
+        anim::humanoid_arm_poses(m, m.extra.held_arm_pose, 0.0)[0]
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn block_interaction_suppresses_legacy_sword_blocking_until_release() {
+        let _look = LegacyLookGuard::set(true);
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            setup_sword_player(game);
+            let door = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:oak_door")
+                .unwrap();
+            // Player at (4.5, 64.0, 4.5), yaw 0 faces +Z; eye height is ~65.62.
+            // Place a door at (4, 65, 6) so right-clicking ahead interacts with it.
+            game.world.set(4, 65, 6, door).unwrap();
+
+            // 1. Right-click while aiming at air (look up) -> legacy sword block activates in
+            //    both first-person and third-person.
+            game.pitch = -60.0;
+            let (idle_geo, _) = game.hand_geometry(0.0);
+            assert_eq!(own_main_arm_pose(game), ArmPose::Item);
+
+            game.play_mouse(winit::event::MouseButton::Right, true)
+                .unwrap();
+            game.tick_local_hand().unwrap();
+            assert!(
+                game.legacy_sword_blocking(
+                    game.inventory[game.selected].as_ref(),
+                    game.offhand.as_ref(),
+                ),
+                "right-clicking air with a sword in Legacy mode must enable legacy_block"
+            );
+            let (blocking_geo, _) = game.hand_geometry(0.0);
+            assert!(!blocking_geo.is_empty());
+            assert!(
+                blocking_geo
+                    .iter()
+                    .zip(&idle_geo)
+                    .any(|(a, b)| a.pos != b.pos),
+                "first-person sword geometry must change while legacy blocking"
+            );
+            assert_eq!(
+                own_main_arm_pose(game),
+                ArmPose::Block,
+                "third-person local player arm must enter ArmPose::Block while legacy blocking"
+            );
+
+            // Release right-click -> both first-person and third-person return to idle.
+            game.play_mouse(winit::event::MouseButton::Right, false)
+                .unwrap();
+            assert!(!game.legacy_sword_blocking(
+                game.inventory[game.selected].as_ref(),
+                game.offhand.as_ref(),
+            ));
+            assert_eq!(own_main_arm_pose(game), ArmPose::Item);
+
+            // 2. Aim at the oak door and right-click (and hold) -> click is consumed by the door,
+            //    so legacy_block stays suppressed while right-click is held.
+            game.pitch = 0.0;
+            let before_door = game.world.block(4, 65, 6);
+            game.play_mouse(winit::event::MouseButton::Right, true)
+                .unwrap();
+            game.tick_local_hand().unwrap();
+            assert_ne!(
+                game.world.block(4, 65, 6),
+                before_door,
+                "right-clicking the oak door should toggle it"
+            );
+            assert!(game.right, "right-click is still held after interacting");
+            assert!(
+                !game.legacy_sword_blocking(
+                    game.inventory[game.selected].as_ref(),
+                    game.offhand.as_ref(),
+                ),
+                "holding right-click from a door interaction must not trigger legacy_block"
+            );
+            assert_eq!(
+                own_main_arm_pose(game),
+                ArmPose::Item,
+                "third-person local player arm must not block when suppressed by door interaction"
+            );
+
+            // Looking away into air while still holding the same press keeps it suppressed.
+            game.pitch = -60.0;
+            assert!(!game.legacy_sword_blocking(
+                game.inventory[game.selected].as_ref(),
+                game.offhand.as_ref(),
+            ));
+
+            // A raised off-hand shield still transitions into Legacy sword blocking even if an
+            // earlier interaction in the same hold set suppression.
+            game.offhand = Some(ItemStack::new("minecraft:shield", 1));
+            game.using = Some((crate::game::shield::OFFHAND_SLOT, 1));
+            assert!(
+                game.legacy_sword_blocking(
+                    game.inventory[game.selected].as_ref(),
+                    game.offhand.as_ref(),
+                ),
+                "an active off-hand shield must override earlier hold suppression"
+            );
+            game.using = None;
+            game.offhand = None;
+
+            // Scrolling to slot 1 and back to slot 0 before the next hand tick clears suppression.
+            game.hotbar_step(true);
+            assert_eq!(game.selected, 1);
+            game.hotbar_step(false);
+            assert_eq!(game.selected, 0);
+            assert!(
+                game.legacy_sword_blocking(
+                    game.inventory[game.selected].as_ref(),
+                    game.offhand.as_ref(),
+                ),
+                "changing hotbar slots and returning before the next hand tick must clear suppression"
+            );
+            assert_eq!(own_main_arm_pose(game), ArmPose::Block);
+
+            // Disabling Legacy mode disables legacy blocking in third-person too.
+            horizon_hooks::look::update(|look| look.legacy_pose = false);
+            assert!(!game.legacy_sword_blocking(
+                game.inventory[game.selected].as_ref(),
+                game.offhand.as_ref(),
+            ));
+            assert_eq!(own_main_arm_pose(game), ArmPose::Item);
+
+            // Re-enable Legacy mode, release, and press on air -> works cleanly again.
+            horizon_hooks::look::update(|look| look.legacy_pose = true);
+            game.play_mouse(winit::event::MouseButton::Right, false)
+                .unwrap();
+            game.play_mouse(winit::event::MouseButton::Right, true)
+                .unwrap();
+            game.tick_local_hand().unwrap();
+            assert!(game.legacy_sword_blocking(
+                game.inventory[game.selected].as_ref(),
+                game.offhand.as_ref(),
+            ));
+            assert_eq!(own_main_arm_pose(game), ArmPose::Block);
+        });
     }
 }

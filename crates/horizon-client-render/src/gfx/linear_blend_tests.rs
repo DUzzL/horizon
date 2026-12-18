@@ -32,9 +32,7 @@ override TEST_PACK: bool = false;
 ";
 
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    pollster::block_on(adapter.request_device(&Default::default())).ok()
+    crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
 }
 
 /// What a 0.2 stage reads of a 1x1 frame (`scene_color`): the world cleared to `clear`, in
@@ -59,6 +57,7 @@ fn stage_input(
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let frame = texture(LINEAR_FRAME, wgpu::TextureUsages::TEXTURE_BINDING);
@@ -351,6 +350,7 @@ fn a_fading_section_mixes_toward_the_fog_in_gamma() {
             format: LINEAR_FRAME,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -391,12 +391,9 @@ fn only_a_float_frame_holds_linear_light() {
         for (linear_pack, linear_blend) in [(false, false), (true, false), (true, true)] {
             let (mut caps, reading) = window(None, None);
             caps.float_frame = float_frame;
-            let request = FrameRequest {
-                linear_pack,
-                linear_blend,
-                ray_tracing: false,
-                shaders_pack: false,
-            };
+            let request = FrameRequest::new()
+                .with_linear_pack(linear_pack)
+                .with_linear_blend(linear_blend);
             let frame = resolve_frame(
                 &settings,
                 request,

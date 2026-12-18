@@ -40,7 +40,8 @@ pub(super) struct Raiding {
     unseeded: Option<Vec<(i32, usize)>>,
     /// The last raider hurt each raid's bar has seen (`Raider.hurtServer`).
     bar_hurts: HashMap<i32, u64>,
-    attributes: Option<std::sync::Arc<GameplayAttributes>>,
+    /// Standalone levels without world registries use the prepared patrol tracks.
+    attributes: std::sync::OnceLock<Box<GameplayAttributes>>,
     /// Beds near each raid's centre, rescanned now and then (`HOME` points
     /// of interest for `RaiderMoveThroughVillageGoal`).
     homes: HashMap<i32, (i64, std::sync::Arc<Vec<[i32; 3]>>)>,
@@ -301,7 +302,7 @@ impl Game<'_> {
         // Marked not read: a game lent again for another level reads that level's.
         w.raiding.loaded = None;
     }
-    fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
+    pub(super) fn raids_path(&self, dim: Dim) -> std::path::PathBuf {
         horizon_client::save::dimension_dir(&self.world_root, dim.id())
             .join("data/minecraft/raids.dat")
     }
@@ -342,7 +343,7 @@ impl Game<'_> {
         let Some(dim) = self.raiding.loaded else {
             return;
         };
-        if !self.raiding.raids.dirty || self.remote.is_some() {
+        if !self.raiding.raids.dirty || self.remote.is_some() || !self.region_write_allowed() {
             return;
         }
         // With regions on, the file holds every game's raids (game/runtime/region_level_data.rs).
@@ -351,7 +352,9 @@ impl Game<'_> {
             if self.write_shared_raids(&path) {
                 self.raiding.raids.dirty = false;
             }
-            self.save_raid_omen_position();
+            if self.region_write_allowed() {
+                self.save_raid_omen_position();
+            }
             return;
         }
         let tag = horizon_core::nbt::Tag::compound([
@@ -361,10 +364,14 @@ impl Game<'_> {
                 horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
             ),
         ]);
-        if horizon_client::save::write_dat(&self.raids_path(dim), tag).is_ok() {
+        if self.region_write_allowed()
+            && horizon_client::save::write_dat(&self.raids_path(dim), tag).is_ok()
+        {
             self.raiding.raids.dirty = false;
         }
-        self.save_raid_omen_position();
+        if self.region_write_allowed() {
+            self.save_raid_omen_position();
+        }
     }
     /// `ServerPlayer.raidOmenPosition` from the player data.
     fn load_raid_omen_position(&mut self) {
@@ -405,31 +412,34 @@ impl Game<'_> {
             }
         }
     }
-    fn gameplay_attributes(&mut self) -> std::sync::Arc<GameplayAttributes> {
-        if self.raiding.attributes.is_none() {
-            self.raiding.attributes = Some(std::sync::Arc::new(GameplayAttributes::load(
-                &self.options.resources,
-            )));
-        }
-        self.raiding.attributes.clone().unwrap_or_default()
+    fn gameplay_attributes(&self) -> &GameplayAttributes {
+        self.raiding
+            .attributes
+            .get_or_init(|| Box::new(GameplayAttributes::load(&self.options.resources)))
     }
-    /// A boolean gameplay attribute at a position (dimension, biome, then
-    /// the timelines at the overworld clock).
-    fn gameplay_attribute(&mut self, key: &str, at: [i32; 3]) -> bool {
-        let attributes = self.gameplay_attributes();
+
+    /// `EnvironmentAttributeSystem.getValue`: the dimension, biome and
+    /// ordered tracks, each on its own world clock.
+    fn gameplay_attribute(&self, key: &str, at: [i32; 3]) -> bool {
         let biome = self
             .world
             .chunks
             .get(&(at[0] >> 4, at[2] >> 4))
-            .map(|c| {
-                self.res
-                    .biomes()
-                    .get(c.biome(at[0], at[1], at[2]))
-                    .name
-                    .clone()
-            })
-            .unwrap_or_default();
-        attributes.value(key, &self.dimension_type().id, &biome, self.world.day_time)
+            .map(|column| world_biomes!(self).get(column.biome(at[0], at[1], at[2])));
+        let Some(env) = self.bound_environment(self.dim) else {
+            return self.gameplay_attributes().value(
+                key,
+                &self.dimension_type().id,
+                biome.map_or("", |b| &b.name),
+                self.world.day_time,
+            );
+        };
+        let biome = biome.map(|b| &b.attributes);
+        let clock = |name: &str| self.named_clock_time(name);
+        !matches!(
+            env.value_at(key, &clock, self.weather_levels(1.0), biome, biome),
+            Some(horizon_world::environment_attributes::Value::Bool(false))
+        )
     }
 
     /// `BadOmenMobEffect` and `RaidOmenMobEffect.applyEffectTick` for the
@@ -779,17 +789,22 @@ impl Game<'_> {
     /// for everyone within 64 blocks or in the raid. One seed for every packet
     /// (`SoundSource.NEUTRAL`, volume 64, pitch 1).
     fn raid_horn(&mut self, id: i32, pos: [i32; 3], seed: i64) {
-        let in_raid = self.raiding.raids.get(id).is_some_and(|r| r.bar.player);
+        // `raidEvent.getPlayers()`: every member of the bar is sent the horn,
+        // however far they stand from the wave; everyone else by distance.
+        let members: Vec<u128> = self
+            .raiding
+            .raids
+            .get(id)
+            .map_or_else(Vec::new, |r| r.bar.players.clone());
+        let participating = |uuid: u128| members.contains(&uuid);
         let (rx, rz) = (f64::from(pos[0]) + 0.5, f64::from(pos[2]) + 0.5);
-        // The raid tracks one participant (`bar.player`): the first player in
-        // the level. Everyone else is heard by distance alone.
-        let local_first = self.player.is_some();
+        let local_uuid = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
         if let Some(p) = self.player.as_ref()
             && let Some(at) = raid::horn_at(
                 [p.position.x, p.position.y, p.position.z],
                 rx,
                 rz,
-                in_raid && local_first,
+                participating(local_uuid),
             )
         {
             // This window only. A positioned `play` would be broadcast to
@@ -807,23 +822,21 @@ impl Game<'_> {
             return;
         };
         let dim = host.hub.config.dimension.clone();
-        let spotted: Vec<(u32, [f64; 3], bool)> = host
+        let spotted: Vec<(u32, u128, [f64; 3], bool)> = host
             .hub
             .guests
             .iter()
-            .map(|g| (g.conn, g.position, g.placed && g.dimension == dim))
+            .map(|g| (g.conn, g.uuid, g.position, g.placed && g.dimension == dim))
             .collect();
         let neutral = horizon_client::settings::SOUND_SOURCES
             .iter()
             .position(|s| *s == "neutral")
             .unwrap_or(0) as i32;
-        let mut first_guest = !local_first;
-        for (conn, position, here) in spotted {
+        for (conn, uuid, position, here) in spotted {
             if !here {
                 continue;
             }
-            let participating = std::mem::replace(&mut first_guest, false) && in_raid;
-            let Some(at) = raid::horn_at(position, rx, rz, participating) else {
+            let Some(at) = raid::horn_at(position, rx, rz, participating(uuid)) else {
                 continue;
             };
             let packet =
@@ -1011,7 +1024,10 @@ impl Game<'_> {
             let target_player = m.ai.target == Some(horizon_client::mobs::Who::Player);
             let (health, range) = (m.health, m.attrs.follow_range);
             let raids = &mut self.raiding.raids;
-            let wears_banner = m.extra.head_id() == Some(raider::BANNER);
+            // `ObtainRaidLeaderBannerGoal.cannotPickUpBanner`: the head
+            // matches the ominous banner instance (a plain white banner a
+            // raider was given does not block the pursuit).
+            let wears_banner = raider::wears_ominous_banner(m);
             let s = m.extra.raider.get_or_insert_with(Box::default);
             s.rider = has_rider;
             s.in_village = in_village;
@@ -1418,26 +1434,8 @@ impl Game<'_> {
         if self.dim != Dim::Overworld {
             return;
         }
-        let attributes = self.gameplay_attributes();
         let biome_ok = |game: &Game, at: [i32; 3]| {
-            let biome = game
-                .world
-                .chunks
-                .get(&(at[0] >> 4, at[2] >> 4))
-                .map(|c| {
-                    game.res
-                        .biomes()
-                        .get(c.biome(at[0], at[1], at[2]))
-                        .name
-                        .clone()
-                })
-                .unwrap_or_default();
-            attributes.value(
-                horizon_client::patrol::CAN_PILLAGER_PATROL_SPAWN,
-                game.dim.id(),
-                &biome,
-                game.world.day_time,
-            )
+            game.gameplay_attribute(horizon_client::patrol::CAN_PILLAGER_PATROL_SPAWN, at)
         };
         let enemies = self
             .ui

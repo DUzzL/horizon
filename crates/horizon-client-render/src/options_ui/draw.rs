@@ -51,6 +51,7 @@ impl OptionsUi {
         if let Some(FrameDraw::Shell(page)) = self.frame_draw.take() {
             let hosted: &mut dyn shell::Hosted = match page {
                 Page::Extras => &mut self.extras,
+                Page::Added(_) => &mut self.added,
                 page if Self::graphics_page(page).is_some() => &mut self.graphics,
                 Page::ControllerRadial => &mut self.radial,
                 Page::ControllerRadialPick => &mut self.radial_pick,
@@ -454,7 +455,22 @@ impl OptionsUi {
                             true,
                         );
                     } else {
-                        batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
+                        // Clip to the widget width so a long label (e.g. a translated
+                        // keybind name) cannot run into the buttons after it.
+                        let m = crate::screen_draw::Measure(&atlas.font);
+                        let max = wd.w as i32;
+                        let shown = if max <= 0 || m.width(text) <= max {
+                            if max <= 0 {
+                                Text::empty()
+                            } else {
+                                text.clone()
+                            }
+                        } else if max < m.width_str("...") {
+                            Text::empty()
+                        } else {
+                            crate::screen_draw::clip(&m, text, max)
+                        };
+                        batch.text_styled(atlas, &shown, wd.x, wd.y, *color, true);
                     }
                 }
                 WKind::Header { text } => {

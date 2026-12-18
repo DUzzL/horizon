@@ -325,7 +325,7 @@ local socket; under control, losing window focus does not pause the game or
 release held keys, so a script can play while you use other windows.
 
 ```sh
-cargo build --release -p horizon-game -p horizon-client-lib --bins
+cargo build --release -p horizon-game -p horizon-ctl --bins
 C=target/release/horizon-ctl
 $C launch --world Survival --seed 5 --wait   # start the game, open or create the world, wait for it
 $C state                                     # player, world, screen, crosshair target
@@ -384,8 +384,8 @@ client language; use `ui` to discover IDs for other widgets
   `dimension`, `world` (opened, closed). Take `last` from `events` before an
   action whose event you then `wait-for --since` it, so a fast one isn't missed.
 - **Screens:** `open-inventory`, `click-slot SLOT [right] [shift]` (0-8 hotbar,
-  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 500-503
-  armor, 504 offhand, 600+ stations), `close`, `click-button LABEL` (any
+  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 560-563
+  armor, 564 offhand, 600+ stations), `close`, `click-button LABEL` (any
   button of any screen or title menu, by its label),
   `click-at X Y`, `type TEXT` (on the create-world screen `--field name|seed
   --replace`), `chat`, `command`, `respawn`, `pause`, `resume`.

@@ -103,6 +103,11 @@ pub fn trimmed(m: &Mob, slot: usize) -> bool {
 /// Replace the enchantments of a slot; an empty list removes them. The slot's
 /// item is new, so its trim goes too (`set_trim` puts one back).
 pub fn set(m: &mut Mob, slot: usize, levels: Levels) {
+    // Clearing a slot of a mob with no gear side table at all (every
+    // `set_item` of a fresh spawn) leaves it without one, as it was.
+    if m.extra.gear.is_none() && levels.is_empty() {
+        return;
+    }
     let g = m.extra.gear.get_or_insert_with(Box::default);
     g.slots[slot] = levels;
     g.trims[slot] = None;
@@ -112,6 +117,9 @@ pub fn set(m: &mut Mob, slot: usize, levels: Levels) {
 }
 /// Set (None removes) the trim of a slot's item.
 pub fn set_trim(m: &mut Mob, slot: usize, trim: Option<Trim>) {
+    if m.extra.gear.is_none() && trim.is_none() {
+        return;
+    }
     let g = m.extra.gear.get_or_insert_with(Box::default);
     g.trims[slot] = trim;
     if g.is_empty() {
@@ -191,6 +199,7 @@ pub fn attack_damage(m: &Mob, items: Option<&crate::items::Items>) -> f32 {
         "minecraft:attack_damage",
         base,
         super::equip::Slot::MainHand,
+        None,
     ) as f32
 }
 /// The extra damage of the mob's held weapon against a target species.
@@ -216,15 +225,20 @@ pub struct ArrowBonus {
     pub pierce: u32,
 }
 pub fn arrow_bonus(m: &Mob) -> ArrowBonus {
-    let power = level(m, MAIN, "minecraft:power");
+    arrow_bonus_in(m, MAIN)
+}
+/// What the weapon in `slot` adds to its arrows: a crossbow fired from the
+/// off hand brings its own Piercing, not the main hand's.
+pub fn arrow_bonus_in(m: &Mob, slot: usize) -> ArrowBonus {
+    let power = level(m, slot, "minecraft:power");
     ArrowBonus {
         damage: if power > 0 {
             1.0 + 0.5 * (power as f32 - 1.0)
         } else {
             0.0
         },
-        punch: level(m, MAIN, "minecraft:punch"),
-        pierce: level(m, MAIN, "minecraft:piercing"),
+        punch: level(m, slot, "minecraft:punch"),
+        pierce: level(m, slot, "minecraft:piercing"),
     }
 }
 /// Enchantment protection points of the worn armour against a damage kind

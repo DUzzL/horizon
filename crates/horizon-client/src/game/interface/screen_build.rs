@@ -303,6 +303,8 @@ impl ScreenBuild {
 pub(super) struct ScreenState {
     pub(super) observed: Option<ObservedScreen>,
     pub(super) build: ScreenBuildState,
+    /// Where client mods moved the open container screen's slots (`set_screen_slot`).
+    pub(super) slot_moves: super::screen_slot_moves::ScreenSlotMoves,
     /// Control ids removed by `screen_init_post` listeners for the current
     /// in-game screen initialization; cleared on every re-init.
     pub(super) removed_children: std::collections::HashSet<String>,
@@ -330,10 +332,21 @@ struct RoomMemo {
     room: f32,
 }
 
+/// The clickable buttons painted over one screen, in draw order.
+pub(super) struct DrawnScreenWidgets {
+    pub(super) id: &'static str,
+    pub(super) menu: Option<String>,
+    pub(super) menu_generation: Option<u64>,
+    pub(super) rect: [f32; 4],
+    pub(super) widgets: Vec<mod_api::Answered<mod_api::ScreenWidget>>,
+}
+
 /// The open screen's build and what it was made from.
 #[derive(Default)]
 pub(super) struct ScreenBuildState {
     current: Option<ScreenBuild>,
+    pub(super) drawn_widgets: std::cell::RefCell<Option<DrawnScreenWidgets>>,
+    pub(super) widget_render_canceled: std::cell::Cell<bool>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
     /// The frame's `screen_room` answer, while this frame asked for one.
@@ -346,6 +359,11 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
+        self.clear_drawn_widgets();
+    }
+
+    pub(super) fn clear_drawn_widgets(&self) {
+        self.drawn_widgets.borrow_mut().take();
     }
 
     /// The current build's GUI-scaled size, or `(0.0, 0.0)` when unbuilt.
@@ -436,10 +454,11 @@ impl ScreenBuildState {
         layout: Option<ScreenLayout>,
     ) {
         if !shown {
-            self.current = None;
+            self.reopened();
             return;
         }
         if self.needs_build(screen, shown, identity, gui) {
+            self.clear_drawn_widgets();
             self.current = Some(ScreenBuild::new(screen, identity, gui, layout));
             #[cfg(test)]
             {
@@ -507,6 +526,9 @@ impl Game<'_> {
     /// and drops it when it closes. A frame that changes neither builds
     /// nothing, so `observe_screen` calls it every frame.
     pub(super) fn build_screen(&mut self) {
+        // The mods' slot moves take effect here, before the layout is compared, so
+        // a frame draws and hit-tests one layout; a closed screen's moves go.
+        self.commit_screen_slots();
         let shown =
             self.screen != Screen::Playing || self.title.is_some() || self.screen_over_playing();
         // Gui.setScreen: KeyMapping.releaseAll, as the screen or overlay opens.

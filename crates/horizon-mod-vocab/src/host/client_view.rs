@@ -111,6 +111,19 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn tick_rate(&self) -> Option<ClientTickRate>;
     /// Side: client.
+    /// The saved data of filled map `id` as this client holds it: its centre, scale,
+    /// dimension, flags and 128 by 128 packed pixels ([`MapState::colors`]). None outside
+    /// a client world, for an id no map has and for a map this client has not received.
+    #[access(ClientSetup)]
+    fn map_data(&self, id: i32) -> Option<MapState>;
+    /// Side: client.
+    /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
+    /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
+    /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
+    /// `BlockStates::map_color_rgba` decodes a packed pixel to shaded RGBA bytes.
+    #[access(ClientSetup)]
+    fn map_palette(&self) -> Vec<u32>;
+    /// Side: client.
     /// The first block along the view within `distance` (at most 1024), past the loaded chunks over the distant terrain.
     #[access(ClientSetup)]
     fn raycast(&self, distance: f32) -> Option<Hit>;
@@ -277,6 +290,14 @@ pub trait ClientViewClientHost {
     #[access(WorldOnly)]
     fn set_camera_entity(&mut self, entity: EntityRef) -> bool;
     /// Side: client.
+    /// Whether vanilla's crosshair attack indicator sees a living, alive entity in the current
+    /// main-hand attack reach. `true` is the target state; `false` means the crosshair is
+    /// not over an attackable living target, there is no client world, or no local player.
+    /// This is the same target check the HUD uses for the full attack indicator.
+    #[access(ClientSetup)]
+    #[game_method(native_crosshair_living)]
+    fn crosshair_living(&self) -> bool;
+    /// Side: client.
     /// The ordinary block-or-entity pick (Minecraft.hitResult), using the
     /// game's targeting ray, reach and occlusion. None without a client world
     /// or on a miss. Entity hits carry this client level's epoch. Unlike
@@ -303,4 +324,18 @@ pub trait ClientViewClientHost {
     /// outside a world.
     #[access(ClientSetup)]
     fn mining_destroy_delay(&self) -> u32;
+    /// Side: client.
+    /// The jumpable vehicle the local player currently controls
+    /// (`LocalPlayer.jumpableVehicle`): a saddled horse, donkey, mule,
+    /// skeleton/zombie horse, nautilus, or a saddled camel that is neither
+    /// sitting nor in a pose transition (`Camel.canJump`), and only in the
+    /// controlling seat. None when not riding a jumpable vehicle or outside a
+    /// client world.
+    #[access(ClientSetup)]
+    fn jumpable_vehicle(&self) -> Option<EntityRef>;
+    /// Side: client.
+    /// Whether the client's locator bar currently tracks any waypoints
+    /// (`ClientWaypointManager.hasWaypoints`). False outside a client world.
+    #[access(ClientSetup)]
+    fn has_waypoints(&self) -> bool;
 }

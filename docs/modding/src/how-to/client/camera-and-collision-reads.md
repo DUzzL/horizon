@@ -8,9 +8,9 @@ The pause-change pre hook sees the old state; the post hook sees the new state.
 or `None` without a window (a server, a headless run). Vanilla's `Window.calculateScale` resolves
 it from the GUI Scale option and the window size: the option is a maximum, where 0 means automatic,
 so a large window still resolves below it, and with the Unicode font forced an odd result is raised
-by one. `ClientHost::gui_options().gui_scale` is only that option. The framebuffer size stays
-`native_physical_window_size()`; divide it by this scale, rounding up, for the GUI-scaled width and
-height (`Window.getGuiScaledWidth/Height`).
+by one. `ClientHost::gui_options().gui_scale` is only that option. `ClientHost::window_size()`
+reads the framebuffer size in physical pixels (`Window.getWidth` / `getHeight`); divide it by this
+scale, rounding up, for the GUI-scaled width and height (`Window.getGuiScaledWidth/Height`).
 
 `ClientHost::playing()` is true while the player is in the world with nothing over it: no screen, title, sign
 editor or book, so keys and zoom apply. `ClientHost::mapping(name)` reads a vanilla key mapping (`key.forward`,
@@ -167,6 +167,10 @@ when the client level is replaced or the client disconnects; a same-level respaw
 keeps its epoch. Unlike `view_hit` and `raycast`, this does not find blocks
 in distant terrain or return a block behind a targeted entity.
 
+`ClientHost::crosshair_living()` is the vanilla attack-indicator target check: it is
+`true` for an alive living target inside the current main-hand attack reach,
+and `false` otherwise or without a logged-in local client player.
+
 A client `EntityRef` supports `bounding_box(host)`, `eye_height(host)` and
 `eye_position(host)`. For the local player these use the current predicted body and pose;
 for a tracked target they use the client's displayed body. Stale handles and entities the
@@ -212,9 +216,17 @@ These read the local player as the client sees it. None of them sends packets.
   order the server added them: `Vec<ClientBossBarEntry>` with each bar's `name` and `progress`
   (0 to 1, as drawn). It is `None` outside a world.
 - `ClientHost::client_session().client_fishing_hook()` is the local player's fishing hook:
-  `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
-  tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when
-  no hook is out.
+  `ClientFishingHook { position, biting, open_water }`. `position` is the bobber's position as
+  the client tracks it; `biting` is true while a fish is biting; `open_water` is the
+  `FishingHook.calculateOpenWater` condition vanilla's loot predicate tests, computed
+  live at the bobber's block on each read, so it answers during the lure wait too.
+  Before the bobber has floated on water it only reflects the surroundings at its
+  block, so a cast still in flight over land or high above water reads false. It is
+  `None` outside a world or when no hook is out.
+- `ClientHost::client_session().client_lectern(pos)` is the lectern block entity this client
+  tracks at `pos`: `ClientLectern { pos, book, page }`, the book stack on it (or none) and its
+  zero-based current page, read without opening the lectern screen. It is `None` outside a
+  world or when no lectern is tracked there.
 - `ClientHost::local_item_use()` is the item in use: `ItemUse { hand, ticks_used, ticks_remaining }`
   (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`, `getUseItemRemainingTicks`).
   `ticks_used + ticks_remaining` is the use duration. It is `None` when no item is in use or no world
@@ -261,8 +273,8 @@ used and disappears from reads after its level is replaced.
 
 Reach remains attribute-backed: use the server player's living handle and
 `set_attribute_base(host, "minecraft:block_interaction_range", value)` or
-`"minecraft:entity_interaction_range"`. The client's cached reach follows the server's
-attribute updates. Client targeting controls do not grant extra server reach.
+`"minecraft:entity_interaction_range"`. The client reads reach directly from the
+synced attributes. Client targeting controls do not grant extra server reach.
 
 `client_attack_target` receives a mutable `targets` list before an ordinary melee click
 (spear jabs use their existing path). It starts with the crosshair entity. Replace it

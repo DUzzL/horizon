@@ -7,7 +7,10 @@ use crate::{
     collisions::SceneCollisions,
 };
 use horizon_core::{
-    geometry::{Aabb, ShapeOp, Vec3, VoxelShape, block_floor_height, traverse_blocks},
+    geometry::{
+        Aabb, ShapeOp, TraversalStep, Vec3, VoxelShape, block_floor_height, traverse_blocks,
+        traverse_blocks_skipping,
+    },
     position::BlockPos,
 };
 use horizon_world::{
@@ -118,9 +121,10 @@ impl Drop for NearbyIter<'_> {
 }
 
 /// What `push_entities` pushes: who, where, whether it rides a vehicle (`Entity.isPassenger`),
-/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), and whether it is
-/// itself a vehicle.
-pub(super) type PushTarget = (Who, Vec3, bool, bool, bool);
+/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), whether it is
+/// itself a vehicle, and whether it is sleeping (the snapshot's flag; the player's is re-read
+/// in the loop).
+pub(super) type PushTarget = (Who, Vec3, bool, bool, bool, bool);
 thread_local! {
     static PUSH_TARGETS: std::cell::RefCell<Vec<PushTarget>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -198,6 +202,9 @@ struct RaycastBlockCache<'b> {
     section_key: (i32, i32, i32),
     section: Option<&'b crate::chunk::Section>,
     section_uniform_air: bool,
+    /// The section's palette holds no state the traversal's miss predicate
+    /// rejects (see [`Self::block_clear`]): every cell in it misses.
+    section_clear: bool,
 }
 
 impl<'a> MobWorld<'a> {
@@ -236,14 +243,50 @@ impl<'b> RaycastBlockCache<'b> {
             section_key: (i32::MIN, i32::MIN, i32::MIN),
             section: None,
             section_uniform_air: false,
+            section_clear: false,
         }
+    }
+
+    /// Whether every cell of the current section misses the traversal that
+    /// loaded it with a miss predicate (uniform air, or a palette with no
+    /// state the predicate rejects).
+    #[inline]
+    fn section_skips(&self) -> bool {
+        self.section_uniform_air || self.section_clear
     }
 
     #[inline]
     fn block(&mut self, world: &'b crate::world::World, x: i32, y: i32, z: i32) -> BlockStateId {
+        self.block_inner(world, x, y, z, None)
+    }
+
+    /// [`Self::block`] for a traversal whose visitor misses exactly on
+    /// states satisfying `miss`: a section whose palette holds no other
+    /// state is reported clear ([`Self::section_skips`]) and reads as air,
+    /// so the visitor can step over the whole section.
+    #[inline]
+    fn block_clear(
+        &mut self,
+        world: &'b crate::world::World,
+        x: i32,
+        y: i32,
+        z: i32,
+        miss: &impl Fn(BlockStateId) -> bool,
+    ) -> BlockStateId {
+        self.block_inner(world, x, y, z, Some(miss))
+    }
+
+    fn block_inner(
+        &mut self,
+        world: &'b crate::world::World,
+        x: i32,
+        y: i32,
+        z: i32,
+        miss: Option<&dyn Fn(BlockStateId) -> bool>,
+    ) -> BlockStateId {
         let (cx, cy, cz) = (x >> 4, y >> 4, z >> 4);
         if (cx, cy, cz) == self.section_key {
-            if self.section_uniform_air {
+            if self.section_skips() {
                 return world.air;
             }
             if let Some(sec) = self.section {
@@ -253,6 +296,7 @@ impl<'b> RaycastBlockCache<'b> {
         }
 
         self.section_key = (cx, cy, cz);
+        self.section_clear = false;
         let slot = ((cx as usize).wrapping_mul(5) ^ (cz as usize)) & 3;
         let chunk = match self.chunks[slot] {
             Some(((ccx, ccz), c)) if ccx == cx && ccz == cz => c,
@@ -269,7 +313,15 @@ impl<'b> RaycastBlockCache<'b> {
                     let sec = c.sections[s].as_ref();
                     self.section = Some(sec);
                     self.section_uniform_air = sec.is_uniform(world.air.0);
-                    if self.section_uniform_air {
+                    // A global palette has no short list to scan; stay
+                    // conservative there (the cells still read normally).
+                    self.section_clear = match miss {
+                        Some(miss) if !sec.blocks.is_global() => {
+                            !sec.blocks.maybe_has(|v| !miss(BlockStateId(v)))
+                        }
+                        _ => false,
+                    };
+                    if self.section_skips() {
                         world.air
                     } else {
                         BlockStateId(sec.get(crate::chunk::index(x & 15, y, z & 15)))
@@ -289,6 +341,8 @@ impl<'b> RaycastBlockCache<'b> {
         }
     }
 }
+
+mod nearby;
 
 impl MobWorld<'_> {
     /// `Level.getEntity(uuid)`: the entity a UUID a mob stored names, while it
@@ -447,16 +501,26 @@ impl MobWorld<'_> {
             subject: None,
         };
         let mut cache = RaycastBlockCache::new();
-        let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = cache.block(self.world, p.x, p.y, p.z);
-            if fluids_block && self.facts.get(state).fluid != Fluid::None {
-                return Some(());
+        // A state misses this clip exactly when it neither stops fluids nor
+        // may collide (the visitor's first two gates); a section whose
+        // palette holds only such states is stepped over whole.
+        let miss = |state: BlockStateId| {
+            !self.collision.may_collide(state)
+                && !(fluids_block && self.facts.get(state).fluid != Fluid::None)
+        };
+        let result = traverse_blocks_skipping(from, to, 512, |p: BlockPos| {
+            let state = cache.block_clear(self.world, p.x, p.y, p.z, &miss);
+            if cache.section_skips() {
+                return TraversalStep::SkipSection;
             }
-            if cache.section_uniform_air || self.facts.is_air(state) {
-                return None;
+            if fluids_block && self.facts.get(state).fluid != Fluid::None {
+                return TraversalStep::Hit(());
+            }
+            if self.facts.is_air(state) {
+                return TraversalStep::Miss;
             }
             if !self.collision.may_collide(state) {
-                return None;
+                return TraversalStep::Miss;
             }
             // Scaffolding, liquids (a strider stands on lava) and powder snow
             // take the entity's context; every other state has its cached shape.
@@ -464,7 +528,9 @@ impl MobWorld<'_> {
             if !is_contextual
                 && let Ok(Some(shape)) = self.collision.cached_shapes().cached_shape(state)
             {
-                return shape.clip(from, to, p).map(|_| ());
+                return shape
+                    .clip(from, to, p)
+                    .map_or(TraversalStep::Miss, |_| TraversalStep::Hit(()));
             }
             let shape = match &context {
                 Some(context) => self
@@ -473,9 +539,13 @@ impl MobWorld<'_> {
                 None => self
                     .collision
                     .collision_shape(&mut scene, state, [p.x, p.y, p.z]),
+            };
+            match shape {
+                Ok(shape) => shape
+                    .clip(from, to, p)
+                    .map_or(TraversalStep::Miss, |_| TraversalStep::Hit(())),
+                Err(_) => TraversalStep::Miss,
             }
-            .ok()?;
-            shape.clip(from, to, p).map(|_| ())
         });
         matches!(result, Ok(None))
     }
@@ -702,13 +772,23 @@ impl MobWorld<'_> {
     /// Level.getLightLevelDependentMagicValue: the dimension's brightness curve
     /// at the raw (sky darkened) light level.
     pub fn brightness(&self, x: i32, y: i32, z: i32) -> f32 {
-        let light = self.world.light(x, y, z);
+        self.brightness_of(self.world.light(x, y, z))
+    }
+    fn brightness_of(&self, light: u8) -> f32 {
         let sky = i32::from(light >> 4) - self.sky_darken();
         let level = sky.max(i32::from(light & 15)).clamp(0, 15) as u8;
         // `LevelReader.getLightLevelDependentMagicValue`: the curved level
         // lerped with the dimension's ambient light (0 overworld, 0.1 nether,
         // 0.25 end).
         crate::screen_effects::lightmap_brightness(self.dimension_type.ambient_light, level)
+    }
+    /// [`Self::brightness`] and [`Self::can_see_sky`] at one position from a
+    /// single light read: the same pair the two calls return, for callers
+    /// (the sun-burn tick) that need both every tick.
+    pub fn brightness_and_can_see_sky(&self, x: i32, y: i32, z: i32) -> (f32, bool) {
+        let light = self.world.light(x, y, z);
+        let sees_sky = self.dimension_type.height.has_skylight && light >> 4 == 15;
+        (self.brightness_of(light), sees_sky)
     }
     pub fn sky_darken(&self) -> i32 {
         if self.daylight { 0 } else { 11 }
@@ -734,7 +814,7 @@ impl MobWorld<'_> {
                     p.bounds
                 },
                 alive: p.alive,
-                can_be_seen_as_enemy: true,
+                can_be_seen_as_enemy: !p.hidden,
                 is_player: true,
                 creative: p.creative,
                 passenger: p.passenger,
@@ -804,6 +884,19 @@ impl MobWorld<'_> {
         };
         own.or_else(|| self.foreign?.seen(id))
     }
+    fn visit_nearby_indices(&self, area: Aabb, mut visit: impl FnMut(u32) -> bool) -> bool {
+        let mut buf = take_near_buf();
+        let indexed = self
+            .others_grid
+            .is_some_and(|grid| grid.candidates(area, &mut buf));
+        let found = if indexed {
+            buf.iter().copied().any(&mut visit)
+        } else {
+            (0..self.others.len() as u32).any(&mut visit)
+        };
+        give_near_buf(buf);
+        found
+    }
     /// [`Self::nearby`] for a `pred` that only accepts the mobs of `species`: the same mobs in the
     /// same order, read from the species' slots when the loop keeps them and they are few,
     /// instead of every entry the grid finds near `from`.
@@ -867,7 +960,9 @@ impl MobWorld<'_> {
             }
             give_near_buf(slots);
         }
-        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if v.len() > 1 {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         NearbyIter {
             others: self.others,
             entries: v,
@@ -925,7 +1020,9 @@ impl MobWorld<'_> {
             }
         }
         give_near_buf(buf);
-        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if v.len() > 1 {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         NearbyIter {
             others: self.others,
             entries: v,
@@ -949,23 +1046,21 @@ pub enum VisualShape<'a> {
 }
 
 /// The visual shape of `state`, by the block class that overrides
-/// `getVisualShape`.
+/// `getVisualShape`: the class chain is most specific first, so the first
+/// overriding class in it decides, as in vanilla dispatch. Selecting by
+/// class (not registry name) keeps template-expanded blocks on their
+/// template's behaviour under their new name.
 pub fn visual_shape(facts: &BlockFacts, state: BlockStateId) -> VisualShape<'_> {
     let f = facts.get(state);
-    let name = f.name.trim_start_matches("minecraft:");
-    if name.ends_with("glass")
-        || name.ends_with("glass_pane")
-        || name.ends_with("_bars")
-        || name.ends_with("copper_grate")
-        || name == "powder_snow"
-    {
-        return VisualShape::Empty;
-    }
-    if matches!(name, "mud" | "soul_sand") {
-        return VisualShape::Block;
-    }
-    if name == "snow" || name.ends_with("_fence") {
-        return VisualShape::Outline(&f.outline);
+    for class in f.classes.iter() {
+        match &**class {
+            "TransparentBlock" | "IronBarsBlock" | "PowderSnowBlock" => {
+                return VisualShape::Empty;
+            }
+            "SoulSandBlock" | "MudBlock" => return VisualShape::Block,
+            "FenceBlock" | "SnowLayerBlock" => return VisualShape::Outline(&f.outline),
+            _ => {}
+        }
     }
     VisualShape::Collision
 }
@@ -1183,6 +1278,10 @@ fn run_test_world(
         teams: Default::default(),
         professions: crate::mobs::villager::profession_table(),
         loop_context: crate::test_resources::server_loop_context(),
+        behaviours: None,
+        block_registries: None,
+        enabled_features: None,
+        api_level: None,
         world: &world,
         registry,
         facts,
@@ -1259,6 +1358,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
@@ -1272,6 +1372,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         armor_cover: 0.0,
         invisible: false,
         spectator: false,
+        hidden: false,
         on_climbable: false,
         gold_armor: false,
         hurt_by: None,
@@ -1282,6 +1383,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         sprinting: false,
         riding: false,
         hero: false,
+        knockback_resistance: 0.0,
         effects: Vec::new(),
         uuid: [0; 4],
         allies: Default::default(),
@@ -1318,6 +1420,52 @@ mod scaffolding_sight_tests {
                 let above = Vec3::new(0.5, 66.0 + 1.62, 0.5);
                 assert!(w.line_of_sight_for(Some(64.0), below, above));
                 assert!(!w.line_of_sight_for(Some(66.0), above, below));
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// A section whose palette holds no collider (torches here, plus water
+    /// beside them) is stepped over whole by the sight clip: sight passes
+    /// it, a fluid-stopping clip still stops at the water, and a stone in
+    /// the row blocks both.
+    #[test]
+    #[ignore = "daily"]
+    fn sight_skips_sections_without_colliders() {
+        fn row(
+            world: &mut crate::world::World,
+            registry: &horizon_world::registry::BlockRegistry,
+            mid: &str,
+        ) {
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+            );
+            let torch = registry.default_state("minecraft:torch").unwrap();
+            for x in 0..16 {
+                world.set(x, 65, 0, torch).unwrap();
+            }
+            world
+                .set(4, 65, 0, registry.default_state(mid).unwrap())
+                .unwrap();
+        }
+        let from = Vec3::new(0.5, 65.5, 0.5);
+        let to = Vec3::new(15.5, 65.5, 0.5);
+        let ran = super::with_built_test_world(
+            &[],
+            |w, r| row(w, r, "minecraft:water"),
+            |w, _| {
+                assert!(w.clear_between(from, to, false), "sight passes the row");
+                assert!(!w.clear_between(from, to, true), "water stops fluids");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+        let ran = super::with_built_test_world(
+            &[],
+            |w, r| row(w, r, "minecraft:stone"),
+            |w, _| {
+                assert!(!w.clear_between(from, to, false), "stone blocks sight");
+                assert!(!w.clear_between(from, to, true), "stone blocks fluids too");
             },
         );
         assert!(ran, "vanilla data is missing");

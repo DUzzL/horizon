@@ -48,6 +48,7 @@ pub struct ThrownTrident {
     pub no_gravity: bool,
     /// `Entity.onGround`: moved by `setPos`, it keeps the one it was loaded with.
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.remainingFireTicks`; on clients, the synchronized on-fire flag.
     pub fire_ticks: i32,
     pub random: EntityRandom,
@@ -73,6 +74,9 @@ pub struct ThrownTrident {
     pub owner: u32,
     /// The guest that threw it (`Projectile.getOwner`); `None` for the host.
     pub guest: Option<u32>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 impl ThrownTrident {
     /// A trident loaded from its NBT (`AbstractArrow.readAdditionalSaveData`).
@@ -121,6 +125,9 @@ impl ThrownTrident {
         self.guest = None;
         self.no_gravity = n.no_gravity;
         self.on_ground = n.on_ground;
+        if !self.on_ground {
+            self.support = Default::default();
+        }
         self.fire_ticks = n.fire_ticks;
         self.fall_distance = n.fall_distance;
         self.sound_event = n.sound_event;
@@ -200,6 +207,7 @@ impl ThrownTrident {
             owner_uuid: None,
             no_gravity: false,
             on_ground: false,
+            support: Default::default(),
             fire_ticks: 0,
             fall_distance: 0.0,
             sound_event: horizon_client::entity_nbt::TRIDENT_HIT_GROUND.to_owned(),
@@ -212,7 +220,31 @@ impl ThrownTrident {
             first_tick: true,
             canceled_impact_inside: false,
             last_state: None,
+            size_answer: None,
         }
+    }
+    /// Vanilla `[width, height, eye_height]` (`EntityType.TRIDENT`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.5_f32, 0.5_f32, 0.13_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    pub fn bounds(&self) -> Aabb {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
+        let p = self.position;
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + f64::from(h), p.z + half),
+        )
     }
     /// The check that opens `AbstractArrow.tick`, with `inside` its answer: a
     /// position inside the block's collision shape stops the trident.

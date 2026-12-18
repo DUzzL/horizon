@@ -20,6 +20,7 @@ fn orb(id: u32, value: i32, count: u32) -> ExperienceOrb {
         value,
         age: 0,
         on_ground: true,
+        support: Default::default(),
         count,
         fire_ticks: 0,
         ticks: 0,
@@ -27,6 +28,8 @@ fn orb(id: u32, value: i32, count: u32) -> ExperienceOrb {
         air: 300,
         no_gravity: true,
         following: None,
+        first_tick: false,
+        size_answer: None,
     }
 }
 

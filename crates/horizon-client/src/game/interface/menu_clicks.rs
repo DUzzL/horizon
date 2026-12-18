@@ -9,7 +9,7 @@ fn armor_slot_accepts(
     stack: &ItemStack,
     slot: usize,
 ) -> bool {
-    let wanted = ["head", "chest", "legs", "feet"][slot - 500];
+    let wanted = ["head", "chest", "legs", "feet"][slot - 560];
     horizon_client::item_sync::equippable_slot(stack, items).as_deref() == Some(wanted)
 }
 
@@ -188,6 +188,15 @@ impl Game<'_> {
             // On a server the clicks are the server's: predicted and sent.
             return self.remote_menu_ops(ops);
         }
+        // The owner's shift-click in a mod block entity's menu asks the mods first, as a
+        // guest's does (`lan_mod_quick_move`).
+        if let [(Some(slot), button @ 0..=1, Input::QuickMove)] = ops
+            && self.owner_mod_quick_move(*slot, *button)
+        {
+            // The mod moved the stack: the selected tool may be gone, as after any menu click.
+            self.apply_equipment();
+            return true;
+        }
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
         }
@@ -210,11 +219,28 @@ impl Game<'_> {
                 };
                 clicks.push((menu_slot, button, input));
             }
+            let mut detail_keys = Vec::new();
             for (menu_slot, button, input) in clicks {
-                if menu.click(env, menu_slot, button, input).is_err() {
-                    // Vanilla's server throws: nothing of this click is kept.
-                    return Some(false);
+                // `AbstractContainerMenu.clicked`: the "Container click"
+                // crash details are set before the click runs, because a
+                // throw becomes a `ReportedException` naming them.
+                let details = menu.crash_details(menu_slot, button, input);
+                for (key, value) in &details {
+                    horizon_client::crash::set_detail(key, value.clone());
+                    if !detail_keys.contains(key) {
+                        detail_keys.push(*key);
+                    }
                 }
+                if let Err(exception) = menu.click(env, menu_slot, button, input) {
+                    // The `ReportedException` equivalent: the crash hook
+                    // writes the report with the details above. The panic
+                    // unwinds `menu_session` before anything is copied
+                    // back, so nothing of this click is kept.
+                    panic!("{exception}");
+                }
+            }
+            for key in detail_keys {
+                horizon_client::crash::clear_detail(key);
             }
             Some(true)
         });
@@ -271,7 +297,7 @@ impl Game<'_> {
                 .enumerate()
             {
                 // The rule context contains the menu's own containers, not the player's.
-                if internal >= 100 && !(500..=504).contains(&internal) {
+                if internal >= 100 && !(560..=564).contains(&internal) {
                     menu.load_slot(i, self.slot_view(internal));
                 }
             }
@@ -326,7 +352,7 @@ impl Game<'_> {
                 .take(menu.slot_count())
                 .enumerate()
             {
-                if internal >= 100 && !(500..=504).contains(&internal) {
+                if internal >= 100 && !(560..=564).contains(&internal) {
                     menu.load_slot(i, self.slot_view(internal));
                 }
             }
@@ -443,6 +469,7 @@ impl Game<'_> {
             table: bool,
             cells: usize,
             plain: bool,
+            equipment: bool,
         }
         impl Map {
             fn main(&self) -> usize {
@@ -458,8 +485,8 @@ impl Game<'_> {
                     match g {
                         200 => Some(0),
                         100..109 if g - 100 < self.cells => Some(1 + g - 100),
-                        500..504 if !self.table => Some(5 + g - 500),
-                        504 if !self.table => Some(45),
+                        560..564 if !self.table => Some(5 + g - 560),
+                        564 if !self.table => Some(45),
                         9..36 => Some(main + g - 9),
                         0..9 => Some(main + 27 + g),
                         _ => None,
@@ -469,6 +496,8 @@ impl Game<'_> {
                         300.. if g < 300 + self.container => Some(g - 300),
                         9..36 => Some(main + g - 9),
                         0..9 => Some(main + 27 + g),
+                        560..564 if self.equipment => Some(main + 36 + g - 560),
+                        564 if self.equipment => Some(main + 40),
                         _ => None,
                     }
                 }
@@ -479,8 +508,8 @@ impl Game<'_> {
                     match i {
                         0 => None,
                         1..=9 if i - 1 < self.cells => Some(100 + i - 1),
-                        5..9 if !self.table => Some(500 + i - 5),
-                        45 if !self.table => Some(504),
+                        5..9 if !self.table => Some(560 + i - 5),
+                        45 if !self.table => Some(564),
                         _ if i >= main && i < main + 27 => Some(9 + i - main),
                         _ if i >= main + 27 && i < main + 36 => Some(i - main - 27),
                         _ => None,
@@ -489,8 +518,14 @@ impl Game<'_> {
                     Some(300 + i)
                 } else if i < self.container + 27 {
                     Some(9 + i - self.container)
-                } else {
+                } else if i < self.container + 36 {
                     Some(i - self.container - 27)
+                } else if self.equipment && i < self.container + 40 {
+                    Some(560 + i - (self.container + 36))
+                } else if self.equipment && i == self.container + 40 {
+                    Some(564)
+                } else {
+                    None
                 }
             }
         }
@@ -554,6 +589,7 @@ impl Game<'_> {
                     table: kind == Kind::Crafting,
                     cells: self.craft_size * self.craft_size,
                     plain,
+                    equipment: matches!(kind, Kind::Mod(t) if t.player_equipment),
                 };
                 plain_map = Some(map);
                 (0..menu.slot_count()).map(|i| map.to_game(i)).collect()
@@ -620,12 +656,18 @@ impl Game<'_> {
         })
         .map(|held| self.level_maps(&held));
         let next_map = if merchant_open { self.peek_map_id() } else { 0 };
+        let map_pool = if merchant_open {
+            self.map_id_pool()
+        } else {
+            None
+        };
         let tag = |t: &str| self.structure_tag(t);
         let maps = trading::GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let trade_env = horizon_client::merchant::TradeEnv {
             trades: &self.stations().trades,
@@ -652,7 +694,7 @@ impl Game<'_> {
             menu.set_slot(&env, i, stack.clone());
         }
         // The off hand is part of the inventory even when the menu has no slot for it.
-        let offhand_mapped = game_of.contains(&Some(504));
+        let offhand_mapped = game_of.contains(&Some(564));
         if !offhand_mapped {
             menu.set_player_item(40, self.offhand.clone());
         }
@@ -885,10 +927,21 @@ impl Game<'_> {
         }
     }
     pub(super) fn click_inventory(&mut self, right: bool) {
+        self.click_inventory_inner(right, true);
+    }
+    /// `click_inventory` for `inventory_press`, which already offered this
+    /// press to the recipe book: a refused repeat click on the last placed
+    /// recipe is unclaimed (`recipe_book_click` false), and dispatching to
+    /// the book again would reach the button underneath the alternatives
+    /// overlay it just consumed and place a different recipe instead.
+    pub(super) fn click_inventory_after_book(&mut self, right: bool) {
+        self.click_inventory_inner(right, false);
+    }
+    fn click_inventory_inner(&mut self, right: bool, try_book: bool) {
         if self.mod_browser_press(right) || self.mount_click(right) {
             return;
         }
-        if self.recipe_book_click(right) {
+        if try_book && self.recipe_book_click(right) {
             return;
         }
         if self.station_click(right) {
@@ -905,7 +958,7 @@ impl Game<'_> {
             return;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return;
         };
         let held_shift = self.has_shift_down();
@@ -1007,12 +1060,12 @@ impl Game<'_> {
             return;
         }
         if shift
-            && (slot < 36 || (500..504).contains(&slot) || (100..109).contains(&slot))
+            && (slot < 36 || (560..564).contains(&slot) || (100..109).contains(&slot))
             && self.inventory_quick_move(slot)
         {
             return;
         }
-        if (500..504).contains(&slot) {
+        if (560..564).contains(&slot) {
             let fits = self
                 .carried
                 .as_ref()
@@ -1020,7 +1073,7 @@ impl Game<'_> {
             if !fits {
                 return;
             }
-            std::mem::swap(&mut self.carried, &mut self.armor[slot - 500]);
+            std::mem::swap(&mut self.carried, &mut self.armor[slot - 560]);
             self.apply_equipment();
             return;
         }
@@ -1124,23 +1177,23 @@ mod stack_component_click_tests {
             },
         );
         let helmet = ItemStack::new("minecraft:iron_helmet", 1);
-        assert!(armor_slot_accepts(&items, &helmet, 500));
-        assert!(!armor_slot_accepts(&items, &helmet, 501));
+        assert!(armor_slot_accepts(&items, &helmet, 560));
+        assert!(!armor_slot_accepts(&items, &helmet, 561));
 
         let mut patched = helmet.clone();
         patched.data_mut().set_other(
             "minecraft:equippable",
             Some(Tag::compound([("slot", Tag::String("chest".into()))])),
         );
-        assert!(!armor_slot_accepts(&items, &patched, 500));
-        assert!(armor_slot_accepts(&items, &patched, 501));
+        assert!(!armor_slot_accepts(&items, &patched, 560));
+        assert!(armor_slot_accepts(&items, &patched, 561));
 
         let mut removed = helmet.clone();
         removed.data_mut().set_other(
             "!minecraft:equippable",
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
-        assert!(!armor_slot_accepts(&items, &removed, 500));
+        assert!(!armor_slot_accepts(&items, &removed, 560));
     }
 
     /// A merge takes as much as the target stack's own `max_stack_size`, so a

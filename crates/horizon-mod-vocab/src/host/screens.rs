@@ -39,8 +39,12 @@ pub trait ScreensClientHost {
     /// effects beside the inventory, then whatever `screen_exclusion_areas`
     /// adds. Each is `[x, y, width, height]` in GUI pixels; an empty or
     /// non-finite one is dropped. A mod that lays out its own panels
-    /// (a recipe viewer) keeps them clear of these. Client-side; empty with
-    /// no screen up.
+    /// (a recipe viewer) keeps them clear of these. Under a mod screen
+    /// replacing the inventory or creative screen, the stock areas (recipe
+    /// book panel, creative tab rows, effects) answer empty because the
+    /// stock screen is not drawn; only `screen_exclusion_areas` hook areas
+    /// answer, and the replacement declares its own panels through that hook.
+    /// Client-side; empty with no screen up.
     #[access(ClientSetup)]
     fn screen_exclusion(&self) -> Vec<[f32; 4]>;
     /// Side: client.
@@ -48,6 +52,33 @@ pub trait ScreensClientHost {
     /// (`AbstractContainerScreen.getHoveredSlot().getItem()`), None over no slot or an empty one.
     #[access(ClientSetup)]
     fn screen_hovered_item(&self) -> Option<ItemKey>;
+    /// Side: client.
+    /// Where the open container screen puts the slot of menu index `slot` from the next
+    /// frame (`Slot.x`, `Slot.y` in GUI pixels from the screen's `rect` top left, its
+    /// `leftPos`/`topPos`, to the item's top left corner): where `set_screen_slot` last put
+    /// it, else where the screen lays it out. None for a hidden slot, a menu index the open
+    /// menu doesn't have, or with no container screen open (the creative inventory and a
+    /// native mod's own screen for the menu count as none).
+    #[access(ClientSetup)]
+    fn screen_slot(&self, slot: usize) -> Option<[f32; 2]>;
+    /// Side: client.
+    /// Moves the slot of menu index `slot` (`MenuRef::slot_boxes`' order) of the open
+    /// container screen to `pos`, or hides it with None, as a Java screen that lays its slots
+    /// out again sets `Slot.x`/`Slot.y` or deactivates a slot. `pos` is in `screen_slot`'s
+    /// terms. From the next frame the slot (its item, its empty-slot icon and the recipe
+    /// book's ghost item) is drawn, hovered, highlighted, clicked, dragged
+    /// over and given its tooltip there; a hidden one is none of these. A position outside
+    /// the screen's image is allowed, and a click on the slot there is a click on the slot,
+    /// not outside the window. The change lasts until the screen closes or another
+    /// menu replaces it, and the next open starts from the screen's own layout. Nothing is
+    /// sent: the menu, its slot indices and the server keep every slot, so a hidden slot
+    /// keeps its item and a shift-click may still fill it, as a deactivated Java slot does.
+    /// It takes `&self`, so a screen hook may call it every frame; repeating a slot's current
+    /// place changes nothing and costs no layout work. Each refusal changes nothing and is
+    /// named by `ScreenSlotRefusal`: `NoScreen`, `NoSuchSlot`, `HiddenAtOpen`, `BadPosition`
+    /// and `Unavailable`. Hiding a slot the screen hid when it opened is already so.
+    #[access(ClientSetup)]
+    fn set_screen_slot(&self, slot: usize, pos: Option<[f32; 2]>) -> Result<(), ScreenSlotRefusal>;
     /// Side: client.
     /// The full item stack in the slot under the pointer on the open container or creative screen
     /// (`AbstractContainerScreen.getHoveredSlot().getItem()`), components included (enchantments,
@@ -70,19 +101,22 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn menu_blur_radius(&self) -> f32;
     /// Side: client.
-    /// Opens a screen of mod `mod_id`'s own over the world: the screen hooks
-    /// fire over it as over any other, so the mod draws it in
-    /// `screen_render_post` and takes its clicks, scroll, keys and
-    /// typing there; the mouse is freed, and Escape closes it. Every mod's own
+    /// Opens a screen of mod `mod_id`'s own over the world or the title
+    /// screen: the screen hooks fire over it as over any other, so the mod
+    /// draws it in `screen_render_post` and takes its clicks, scroll, keys and
+    /// typing there; the mouse is freed, and Escape closes it (back to the
+    /// world, or to the title mode that opened it). Every mod's own
     /// screen has the `ScreenView.id` `mod`, so a mod's screen hooks
-    /// check `native_mod_screen()` is its own before drawing. It doesn't pause
+    /// check `mod_screen()` is its own before drawing. `mod_id` must be the
+    /// calling mod's id. It doesn't pause
     /// a single-player game (as the inventory doesn't). True when it is open:
-    /// false while another screen is (or another mod's), over the title
-    /// screen, a book, a sign editor, a dialog or a prompt, while the world
-    /// loads, and anywhere but the window's own client (the server thread, a dedicated server). A
+    /// false while another screen is (or another mod's), over a book, a sign
+    /// editor, a dialog or a prompt, while the world loads, and anywhere but
+    /// the window's own client (the server thread, a dedicated server). A
     /// gamepad's clicks, wheel and drags reach the mouse hooks as the mouse's do, B and Start ask
     /// the Escape hook first, and the on-screen keyboard types into a focused `widget_text_field`.
-    #[access(WorldOnly)]
+    /// Controller activation also reaches `screen_action_pre`.
+    #[access(ClientSetup)]
     fn mod_screen_open(&mut self, mod_id: &str) -> bool;
     /// Side: client.
     /// Opens a screen of mod `mod_id`'s own over an open server menu's
@@ -101,8 +135,9 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn mod_screen_open_over_menu(&mut self, mod_id: &str) -> bool;
     /// Side: client.
-    /// Closes mod `mod_id`'s own screen, if it is open.
-    #[access(WorldOnly)]
+    /// Closes the calling mod's own screen if it is open and `mod_id` is the
+    /// caller's id. Other mods' screens are unaffected.
+    #[access(ClientSetup)]
     fn mod_screen_close(&mut self, mod_id: &str);
     /// Side: client.
     /// Grabs (`grab`) or frees the pointer over mod `mod_id`'s own screen,
@@ -189,6 +224,14 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     fn options_page(&self) -> Option<String>;
     /// Side: client.
+    /// Opens mod `mod_id`'s own settings page (`Options > Mods > <mod> > Config`)
+    /// as the only page of Options over the world; Escape or Done closes it and
+    /// returns to the world. A mod may open only its own page. False, opening
+    /// nothing, when the mod has no registered settings or any screen other
+    /// than the world or Options is up.
+    #[access(WorldOnly)]
+    fn open_mod_settings(&mut self, mod_id: &str) -> bool;
+    /// Side: client.
     /// The open menu's title (the block's name, or the one it was given),
     /// as plain text.
     #[access(ClientSetup)]
@@ -202,7 +245,9 @@ pub trait ScreensClientHost {
     /// resource pack reload's start (the player's own selection or a server's
     /// packs) until the overlay is gone (`Minecraft.getOverlay() != null` for a
     /// `LoadingOverlay`). While the overlay covers the window, the world is not
-    /// rendered behind it. Other overlays (the preview overlay and the startup
+    /// rendered behind it; a mod that cancels the overlay in `reload_overlay`
+    /// hides it, so this then reads `false` while the reload is still in
+    /// flight. Other overlays (the preview overlay and the startup
     /// overlay) are not a resource reload, so this returns `false` while they
     /// show.
     #[access(ClientSetup)]
@@ -220,6 +265,15 @@ pub trait ScreensClientHost {
     /// on native and wasm alike.
     #[access(ClientSetup)]
     fn current_screen(&self) -> Option<ScreenIdentity>;
+    /// The identity of the stock screen a mod's own screen replaced, or the
+    /// container screen a mod's own screen covers: the screen that was up when
+    /// `screen_opening` answered `ModScreen` or `mod_screen_open_over_menu`
+    /// opened over a server menu. `None` while a mod screen opened over the
+    /// world is up, and once the mod screen closes, another screen replaces it,
+    /// the covered server menu closes, or the player disconnects. The `menu`
+    /// field tracks the live menu type where it can be derived.
+    #[access(ClientSetup)]
+    fn replaced_screen(&self) -> Option<ScreenIdentity>;
     /// Side: client.
     /// Whether a specific key or mouse button is currently held down.
     /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
@@ -266,4 +320,32 @@ pub trait ScreensClientHost {
     #[access(ClientSetup)]
     #[default_on_unavailable]
     fn set_toasts_held(&self, held: bool) -> bool;
+    /// Side: client.
+    /// Shows vanilla's link confirmation screen (`ConfirmLinkScreen`, untrusted) for `url`
+    /// over the current screen, so the player can choose to open it in the system browser,
+    /// copy it to the clipboard, or cancel and return to the screen underneath. Only `http`
+    /// and `https` URLs with a non-empty host and no whitespace or control characters are
+    /// accepted; the confirmation screen is always shown before anything opens.
+    ///
+    /// Returns `true` when the prompt is queued, and `false` without changing anything for
+    /// a non-`http`/`https` or malformed URL, while another link confirmation prompt is
+    /// already open or queued, on a server, for a splitscreen guest, or in headless mode.
+    /// Native and wasm alike.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn open_url(&self, url: &str) -> bool;
+    /// Side: client.
+    /// Opens one of the allowed folders in the desktop's file manager (`Blaze3D.openPath`),
+    /// creating the folder first if it does not exist: the calling mod's own `config/<mod id>/`
+    /// folder (`ClientFolder::Config`), its own `horizon-mod-data/<mod id>/` folder
+    /// (`ClientFolder::Data`), or the player's `screenshots/` folder
+    /// (`ClientFolder::Screenshots`).
+    ///
+    /// Returns `true` when the desktop opener accepts the folder, and `false` without opening
+    /// anything on a server, for a splitscreen guest, in headless mode, outside a mod call
+    /// (for `Config` and `Data`), or if creating or opening the folder fails. Native and wasm
+    /// alike.
+    #[access(ClientSetup)]
+    #[default_on_unavailable]
+    fn open_folder(&self, folder: ClientFolder) -> bool;
 }

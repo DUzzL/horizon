@@ -1,5 +1,6 @@
 //! Key and mouse mappings in play: toggled sneak and sprint, keys after rebinding, keys held
 //! across screens, the hotbar's wheel and bumper steps, and mouse buttons while playing.
+use super::pad::{PadId, Played};
 use super::*;
 use horizon_client::input_source::{Factory, InputHost, InputSource};
 use horizon_client::{held::HeldKeys, keymapping::ToggleKeys};
@@ -290,11 +291,11 @@ impl Game<'_> {
         // key would fire it for a press of the key its key was rebound from. A held
         // key's repeats do not toggle again. It is not swallowed: a key it shares with
         // a mapping still drives that mapping, as `key.fullbright` does.
-        if pressed
-            && !repeat
-            && let Some(name) = horizon_client::keybinds::key_name(key)
-        {
-            self.shader_pack_key_press(name);
+        if pressed && !repeat {
+            self.pressed_in_play(Played::KeyboardMouse);
+            if let Some(name) = horizon_client::keybinds::key_name(key) {
+                self.shader_pack_key_press(name);
+            }
         }
         for mapped in self.settings.keys.translate_all(key) {
             match mapped {
@@ -321,7 +322,7 @@ impl Game<'_> {
                     ) {
                         if self.shared_default_acts(button, horizon_client::keybinds::key_name(key))
                         {
-                            self.mouse_mapping(button, pressed, Source::Keyboard)?;
+                            self.apply_mouse_mapping(button, pressed, Source::Keyboard)?;
                         }
                     } else if container_key_clones(button, action) {
                         self.inventory_pick_key();
@@ -330,6 +331,17 @@ impl Game<'_> {
             }
         }
         Ok(())
+    }
+    /// A button went down, not a repeat: while playing, it says what plays (`Pads::played`).
+    pub(super) fn pressed_in_play(&mut self, with: Played<PadId>) {
+        let playing = gameplay_has_keyboard(
+            self.screen,
+            self.title.is_some(),
+            self.screen_over_playing(),
+        );
+        if playing {
+            self.pad.played = with;
+        }
     }
     /// A key event after rebinding, as the default key of its mapping (the
     /// keyboard and controllers both end here). `raw` is the physical key
@@ -346,6 +358,12 @@ impl Game<'_> {
         raw: KeyCode,
         source: Source,
     ) -> Result<()> {
+        // A physical press that reaches a mapping this way (the window mouse path for a
+        // button bound to a key) says what plays, as `mapped_key_event` records for keys.
+        // Pad and repeated/agent presses are not the keyboard's.
+        if pressed && !repeat && matches!(source, Source::Keyboard) {
+            self.pressed_in_play(Played::KeyboardMouse);
+        }
         self.dispatch_mapped_key(key, pressed, repeat, raw, source)
             .map(|_| ())
     }
@@ -432,6 +450,9 @@ impl Game<'_> {
         self.sync_toggle(1);
         self.left = self.toggles.is_down(2);
         self.right = self.toggles.is_down(3);
+        if !self.right {
+            self.legacy_block_suppressed = None;
+        }
     }
     /// `MouseHandler.onScroll`: the hotbar (or the spectator menu) takes the wheel only when no
     /// screen is open; a book, lectern, sign or prompt drawn over gameplay is one.
@@ -452,7 +473,7 @@ impl Game<'_> {
                 self.physical_buttons.contains(&MouseButton::Middle),
                 self.physical_buttons.contains(&MouseButton::Right),
             ],
-            [self.cursor.0, self.cursor.1],
+            [self.cursor.input().0, self.cursor.input().1],
             glfw_modifiers(self.modifiers),
             &mut canceled,
         );
@@ -476,11 +497,15 @@ impl Game<'_> {
                 );
             }
         } else {
-            self.selected = horizon_client::mouse::ScrollWheelHandler::next_selection(
+            let next = horizon_client::mouse::ScrollWheelHandler::next_selection(
                 f64::from(wheel),
                 self.selected as i32,
                 9,
             ) as usize;
+            if next != self.selected {
+                self.selected = next;
+                self.legacy_block_suppressed = None;
+            }
         }
     }
     /// A step of the hotbar from a controller's bumper: one wheel notch, down for the next slot,
@@ -497,6 +522,18 @@ impl Game<'_> {
     /// the mapping, so letting go of one can't end what the other still presses, as for keys
     /// (`HeldKeys`).
     pub(super) fn mouse_mapping(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        source: Source,
+    ) -> Result<()> {
+        if pressed && matches!(source, Source::Keyboard | Source::Agent) {
+            self.pressed_in_play(Played::KeyboardMouse);
+        }
+        self.apply_mouse_mapping(button, pressed, source)
+    }
+    /// `mouse_mapping`, for a key bound to it too: that one repeats while held.
+    fn apply_mouse_mapping(
         &mut self,
         button: MouseButton,
         pressed: bool,
@@ -574,7 +611,12 @@ impl Game<'_> {
             ) {
                 Some(slot @ (0 | 1)) => self.sync_toggle(slot),
                 Some(2) => self.left &= self.toggles.is_down(2),
-                Some(3) => self.right &= self.toggles.is_down(3),
+                Some(3) => {
+                    self.right &= self.toggles.is_down(3);
+                    if !self.right {
+                        self.legacy_block_suppressed = None;
+                    }
+                }
                 _ => {}
             }
         }

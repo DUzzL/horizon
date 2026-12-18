@@ -23,6 +23,10 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_eye_position",
     "entity_distance_to_sqr",
     "entity_on_ground",
+    "entity_horizontal_collision",
+    "entity_vertical_collision",
+    "entity_vertical_collision_below",
+    "entity_fall_distance",
     "entity_kind",
     "entity_known_uuid",
     "living_health",
@@ -50,6 +54,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_portal_cooldown",
     "entity_invulnerable_to_damage",
     "living_is_climbing",
+    "living_last_hurt_mob",
     "living_last_attacker",
     "living_kill_credit",
     "entity_direction",
@@ -65,6 +70,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_sound_source",
     "entity_leash_holder",
     "entity_pick",
+    "entity_pick_with_fluids",
     "living_attribute_value",
     "living_attribute_base",
     "living_attributes",
@@ -79,6 +85,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_permanently_invulnerable",
     "entity_invulnerable_time",
     "entity_damage_cooldown_time",
+    "entity_hurt_time",
     "entity_invulnerable_to_piercing_weapon",
     "entity_no_physics",
     "entity_spectator",
@@ -412,10 +419,11 @@ pub(super) fn areas_source(root: &Path) -> Result<String, String> {
         "{modules}/// Every host trait of every area: bring it into scope to implement the game's side or a test double.\npub mod prelude {{\n{prelude}}}\n{macros}"
     ))
 }
-
+pub(crate) mod access_refusals;
 /// Generate every area impl explicitly. Full-path calls plus a hard recursion lint
 /// refuse a missing inherent implementation instead of inheriting a trait default.
 pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
+    let refusals = access_refusals::access_refusals(root)?;
     let mut code = String::from(
         "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine};\nuse mod_api::*;\n",
     );
@@ -445,7 +453,19 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     return Err(format!("{name}: unknown access level {level}"));
                 }
                 let raw_text = entry.attrs.iter().any(|a| a.path().is_ident("raw_text"));
-                let (setup, args, checked_write) = boundary_arguments(&entry.sig, name, raw_text)?;
+                let forward_api_inputs = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("forward_api_inputs"));
+                let forward_api_output = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("forward_api_output"));
+                let (setup, args, checked_write) = if forward_api_inputs {
+                    (String::new(), signature_args(&entry.sig, name)?, false)
+                } else {
+                    boundary_arguments(&entry.sig, name, raw_text)?
+                };
                 let static_call = entry.attrs.iter().any(|a| a.path().is_ident("static_call"));
                 let args = if static_call {
                     args
@@ -476,14 +496,16 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                         .map_err(|error| format!("{name}: {error}"))?;
                     format!("Game::{target}({args})")
                 };
-                let crosses_output = match &entry.sig.output {
-                    syn::ReturnType::Type(_, ty) => boundary_value(ty),
-                    syn::ReturnType::Default => false,
-                };
-                let text_output = match &entry.sig.output {
-                    syn::ReturnType::Type(_, ty) => text_value(ty),
-                    syn::ReturnType::Default => false,
-                };
+                let crosses_output = !forward_api_output
+                    && match &entry.sig.output {
+                        syn::ReturnType::Type(_, ty) => boundary_value(ty),
+                        syn::ReturnType::Default => false,
+                    };
+                let text_output = !forward_api_output
+                    && match &entry.sig.output {
+                        syn::ReturnType::Type(_, ty) => text_value(ty),
+                        syn::ReturnType::Default => false,
+                    };
                 let text_result = result_error(&entry.sig.output)
                     .is_some_and(|error| outer_type(error, "TextFormError"));
                 let call = if text_output {
@@ -547,17 +569,16 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 } else {
                     call
                 };
-                let typed_access_error = result_error(&entry.sig.output).filter(|error| {
-                    outer_type(error, "LevelReadError") || outer_type(error, "LevelWriteError")
-                });
+                let typed_access_error = result_error(&entry.sig.output)
+                    .filter(|error| refusals.iter().any(|name| outer_type(error, name)));
                 let default_on_unavailable = entry
                     .attrs
                     .iter()
                     .any(|attr| attr.path().is_ident("default_on_unavailable"));
                 let access = if let Some(error) = typed_access_error {
-                    let error = error.to_token_stream();
+                    let refusal = access_refusals::expression(&error.to_token_stream().to_string());
                     format!(
-                        "if !mod_api::__private::access_allowed({name:?}, mod_api::__private::LoadAccess::{level}) {{ return Err({error}::Unavailable); }}"
+                        "if !mod_api::__private::access_allowed({name:?}, mod_api::__private::LoadAccess::{level}) {{ return Err({refusal}); }}"
                     )
                 } else if default_on_unavailable {
                     format!(
@@ -995,7 +1016,9 @@ fn goal_view(
                 }
             })
             .collect();
-        let body = if entity_data && !game_entities.is_empty() {
+        // A player's last victim can itself be the mob lent to this tick;
+        // the goal view must resolve that result even for a resident player.
+        let body = if entity_data && !game_entities.is_empty() && name != "living_last_hurt_mob" {
             let all_available = game_entities
                 .iter()
                 .map(|entity| format!("self.is_game_entity({entity})"))
@@ -1343,6 +1366,42 @@ mod tests {
         assert_eq!(args, "text");
         let (setup, _, _) = boundary_arguments(&read.sig, "read_text", false).unwrap();
         assert!(setup.contains("text.try_into_engine(&())?"));
+    }
+
+    #[test]
+    fn forward_api_attributes_pass_api_stack_without_calling_items() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon_host_forward_api_{}", std::process::id()));
+        let host_dir = dir.join(DIRECTORY);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(
+            host_dir.join("items.rs"),
+            r#"
+            #[horizon_mod_api_macros::host_area]
+            pub trait ItemsClientHost {
+                #[access(WorldOnly)]
+                #[forward_api_inputs]
+                #[forward_api_output]
+                fn give_stack(&mut self, stack: &ItemStack) -> Result<Option<ItemStack>, CreativeGiveError>;
+            }
+            "#,
+        )
+        .unwrap();
+        let code = game_forwarders(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            code.contains("Game::give_stack(self, stack)"),
+            "expected direct API forwarding, got:\n{code}"
+        );
+        assert!(
+            !code.contains("try_into_engine("),
+            "forwarded API inputs must not call try_into_engine before the game checks availability:\n{code}"
+        );
+        assert!(
+            !code.contains("call_stack_write("),
+            "forwarded API output must not wrap in call_stack_write:\n{code}"
+        );
     }
 
     #[test]

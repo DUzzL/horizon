@@ -7,15 +7,19 @@ use wgpu::TextureFormat as T;
 #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
 fn pack_sun_and_moon_properties_control_independent_pixels() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-        .expect("offscreen adapter");
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
+    };
     eprintln!("Sky visibility adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    }))
-    .expect("offscreen device");
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
     let dir = std::env::temp_dir().join(format!("hz-sky-visibility-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("shaders")).unwrap();
     std::fs::write(
@@ -40,26 +44,29 @@ fn pack_sun_and_moon_properties_control_independent_pixels() {
             unicode: false,
         },
     );
-    let vertices: Vec<_> = [(-1.0, 0.0, 0xff0000ff), (0.0, 1.0, 0xff00ff00)]
-        .into_iter()
-        .flat_map(|(left, right, color)| {
-            [
-                [left, -1.0, 0.0],
-                [right, -1.0, 0.0],
-                [right, 1.0, 0.0],
-                [left, 1.0, 0.0],
-            ]
-            .map(|pos| super::super::Vertex {
-                pos,
-                color,
-                uv: [0.0; 2],
-                layer: 0,
-                light: 0,
-                normal: [0; 4],
-                glint_uv: [0.0; 2],
-            })
+    let vertices: Vec<_> = [
+        (-1.0, 0.0, 0xff0000ff, crate::mesher::VERY_BRIGHT),
+        (0.0, 1.0, 0xff00ff00, crate::mesher::LOW),
+    ]
+    .into_iter()
+    .flat_map(|(left, right, color, tier)| {
+        [
+            [left, -1.0, 0.0],
+            [right, -1.0, 0.0],
+            [right, 1.0, 0.0],
+            [left, 1.0, 0.0],
+        ]
+        .map(|pos| super::super::Vertex {
+            pos,
+            color,
+            uv: [0.0; 2],
+            layer: 2 | u32::from(tier) << 16,
+            light: 0,
+            normal: [0; 4],
+            glint_uv: [0.0; 2],
         })
-        .collect();
+    })
+    .collect();
     let frame = frame(&hud, &vertices);
     let red = [255, 0, 0];
     let green = [0, 255, 0];
@@ -111,6 +118,7 @@ fn render_pack_sky(
         format: T::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let world = World {
         atlas: None,
@@ -196,15 +204,19 @@ fn render_pack_sky(
 #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
 fn pack_sky_property_hides_disc_horizon_sunset_and_void_pixels() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-        .expect("offscreen adapter");
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
+    };
     eprintln!("Sky group adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    }))
-    .expect("offscreen device");
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
     let dir = std::env::temp_dir().join(format!("hz-sky-group-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("shaders")).unwrap();
     // Project the actual sky geometry onto three disjoint strips. The independent
@@ -284,6 +296,7 @@ fn frame<'a>(
         bob: Mat4::IDENTITY,
         spin: Mat4::IDENTITY,
         sky: Default::default(),
+        celestial_visibility: Default::default(),
         shadow_scene_revision: Default::default(),
         shadow_cache: Default::default(),
         distance: Default::default(),
@@ -373,7 +386,13 @@ fn pack_visibility_selects_geometry_without_changing_order_or_unrelated_parts() 
             unicode: false,
         },
     );
-    let mut frame = frame(&hud, &[]);
+    let quad = |tier: u8| {
+        let mut vertex: super::super::Vertex = bytemuck::Zeroable::zeroed();
+        vertex.layer = 2 | u32::from(tier) << 16;
+        [vertex; 4]
+    };
+    let celestial = [quad(crate::mesher::VERY_BRIGHT), quad(crate::mesher::LOW)].concat();
+    let mut frame = frame(&hud, &celestial);
     frame.sky.sunrise_color[3] = 1.0;
     frame.stars = Some((Mat4::IDENTITY, 1.0));
     frame.dark_disc = true;
@@ -417,6 +436,15 @@ fn pack_visibility_selects_geometry_without_changing_order_or_unrelated_parts() 
             expected,
             "mask={mask}"
         );
+        frame.celestial_visibility.hide_sunrise = true;
+        let hidden_sunrise = super::super::pack_sky::parts(
+            [20..30, 30..40, 40..50, 50..60, 60..70],
+            &frame,
+            2,
+            visibility,
+        );
+        assert!(!hidden_sunrise.iter().any(|part| part.stage == "SUNSET"));
+        frame.celestial_visibility.hide_sunrise = false;
         frame.end_sky = true;
         frame.boss_world_fog = true;
         let fan = super::super::pack_sky::parts(
@@ -431,6 +459,21 @@ fn pack_visibility_selects_geometry_without_changing_order_or_unrelated_parts() 
         frame.end_sky = false;
         frame.boss_world_fog = false;
     }
+    frame.celestial_visibility.hide_sun = true;
+    frame.celestial_visibility.hide_moon = true;
+    frame.celestial_visibility.hide_sunrise = true;
+    frame.end_sky = true;
+    let end_parts = super::super::pack_sky::parts(
+        [20..30, 30..40, 40..50, 50..60, 60..70],
+        &frame,
+        2,
+        Default::default(),
+    );
+    for stage in ["SUNSET", "SUN", "MOON"] {
+        assert!(end_parts.iter().any(|part| part.stage == stage), "{stage}");
+    }
+    frame.celestial_visibility = Default::default();
+    frame.end_sky = false;
     frame.sky.sunrise_color[3] = 0.0;
     frame.stars = None;
     frame.dark_disc = false;
@@ -462,8 +505,17 @@ fn a_pack_switch_and_a_pack_sky_each_hide_their_own_body() {
         moon,
         ..Default::default()
     };
-    let drawn =
-        |own: (bool, bool), visibility| visible_bodies(&sun_and_moon, false, own, visibility);
+    let hud = crate::hud::HudBatch::new(
+        [8, 1],
+        crate::hud::GuiScale {
+            requested: 0,
+            unicode: false,
+        },
+    );
+    let render_frame = frame(&hud, &[]);
+    let drawn = |own: (bool, bool), visibility| {
+        visible_bodies(&sun_and_moon, false, own, visibility, &render_frame)
+    };
     // Nothing hides anything.
     assert_eq!(drawn((false, false), switches(true, true)), 0..12);
     // The switch hides one body, the pack's own sky the other.
@@ -474,13 +526,74 @@ fn a_pack_switch_and_a_pack_sky_each_hide_their_own_body() {
     assert_eq!(drawn((false, true), switches(true, true)), 0..6);
     assert_eq!(drawn((false, false), switches(false, true)), 6..12);
     assert_eq!(drawn((false, false), switches(true, false)), 0..6);
+    let mut hidden_frame = frame(&hud, &[]);
+    hidden_frame.celestial_visibility.hide_sun = true;
+    assert_eq!(
+        visible_bodies(
+            &sun_and_moon,
+            false,
+            (false, false),
+            switches(true, true),
+            &hidden_frame,
+        ),
+        6..12
+    );
+    let mut sun_missing = frame(&hud, &sun_and_moon[4..]);
+    sun_missing.celestial_visibility.hide_sun = true;
+    let only_moon = super::super::pack_sky::parts(
+        [20..30, 30..40, 40..50, 50..60, 60..70],
+        &sun_missing,
+        1,
+        horizon_shaders::SkyVisibility {
+            sky: true,
+            ..switches(true, true)
+        },
+    );
+    assert!(only_moon.iter().any(|part| part.stage == "MOON"));
+    sun_missing.celestial_visibility.hide_moon = true;
+    let hidden_moon = super::super::pack_sky::parts(
+        [20..30, 30..40, 40..50, 50..60, 60..70],
+        &sun_missing,
+        1,
+        horizon_shaders::SkyVisibility {
+            sky: true,
+            ..switches(true, true)
+        },
+    );
+    assert!(!hidden_moon.iter().any(|part| part.stage == "MOON"));
+    hidden_frame.celestial_visibility.hide_moon = true;
+    assert!(
+        visible_bodies(
+            &sun_and_moon,
+            false,
+            (false, false),
+            switches(true, true),
+            &hidden_frame,
+        )
+        .is_empty()
+    );
     // The End's flashes are neither a sun nor a moon: they keep their whole range.
     let flashes = [quad(VERY_BRIGHT), quad(VERY_BRIGHT)].concat();
     assert_eq!(
-        visible_bodies(&flashes, true, (true, true), switches(false, false)),
+        visible_bodies(
+            &flashes,
+            true,
+            (true, true),
+            switches(false, false),
+            &render_frame,
+        ),
         0..12
     );
-    assert!(visible_bodies(&[], false, (false, false), switches(true, true)).is_empty());
+    assert!(
+        visible_bodies(
+            &[],
+            false,
+            (false, false),
+            switches(true, true),
+            &render_frame,
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -488,12 +601,14 @@ fn a_pack_switch_and_a_pack_sky_each_hide_their_own_body() {
 fn pack_sky_property_gates_native_fallback_submissions() {
     let _gpu = crate::gfx::test_gpu::lock();
     use wgpu::util::DeviceExt;
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-        .expect("offscreen adapter");
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
+    };
     eprintln!("Native sky gate adapter: {:?}", adapter.get_info());
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("offscreen device");
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+    else {
+        return;
+    };
     // Original marker pipelines exercise the production helper used by the native
     // disc, sunrise vertex fan and void. This does not construct a full Renderer.
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -559,6 +674,7 @@ fn pack_sky_property_gates_native_fallback_submissions() {
         format: T::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&Default::default());
     let read = device.create_buffer(&wgpu::BufferDescriptor {

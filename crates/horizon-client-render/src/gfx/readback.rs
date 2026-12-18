@@ -54,6 +54,7 @@ fn texture(device: &wgpu::Device, image: Image, format: wgpu::TextureFormat) -> 
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -140,6 +141,7 @@ impl Readback {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.finished = Some(texture.clone());
             texture
@@ -206,6 +208,7 @@ impl Readback {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target = copy.create_view(&Default::default());
         self.blit(device, encoder, frame, &target, format);
@@ -237,9 +240,7 @@ mod tests {
     const F: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     fn texture(device: &wgpu::Device, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -256,6 +257,7 @@ mod tests {
             format: F,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -404,12 +406,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_float_frame_reaches_an_8_bit_swapchain() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let color = wgpu::Color {

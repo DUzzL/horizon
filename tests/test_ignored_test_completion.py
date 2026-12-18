@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from tools.ci import ignored_tests
+from tests.environment import patched_environment
 
 
 def target(count, results, summary):
@@ -177,7 +178,7 @@ class IgnoredTests(unittest.TestCase):
 
     def test_a_test_needing_a_harness_input_is_refused_by_name_without_it(self):
         inputs = {("example", "needs_input"): "HORIZON_EXAMPLE_INPUT"}
-        with patch.dict(os.environ), patch.object(ignored_tests, "known_failures", return_value={}), \
+        with patched_environment(), patch.object(ignored_tests, "known_failures", return_value={}), \
                 patch.object(ignored_tests, "harness_inputs", return_value=inputs), \
                 patch.object(ignored_tests, "run", return_value={"other": True}) as execute, \
                 contextlib.redirect_stdout(io.StringIO()) as log:
@@ -189,7 +190,7 @@ class IgnoredTests(unittest.TestCase):
 
     def test_a_test_needing_a_harness_input_runs_and_must_pass_with_it(self):
         inputs = {("example", "needs_input"): "HORIZON_EXAMPLE_INPUT"}
-        with patch.dict(os.environ, {"HORIZON_EXAMPLE_INPUT": "/input"}), \
+        with patched_environment({"HORIZON_EXAMPLE_INPUT": "/input"}), \
                 patch.object(ignored_tests, "known_failures", return_value={}), \
                 patch.object(ignored_tests, "harness_inputs", return_value=inputs), \
                 patch.object(ignored_tests, "run", return_value={"needs_input": False}) as execute, \
@@ -277,12 +278,13 @@ class IgnoredTests(unittest.TestCase):
         results = {("horizon-relay", "test:tunnel"): {"a": True, "b": True}, ("horizon-core", "lib"): {},
                    ("horizon-world", "test:integration"): {"e": False}}
         code, execute, _, report = self.daily_main(
-            ["daily-rows"], rows, lambda package, skip, only: results[package, only[0]])
+            ["daily-rows#1of2", "daily-rows#2of2"], rows, lambda package, skip, only: results[package, only[0]])
         self.assertEqual(code, 1)
-        self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list], [
-            ("horizon-core", ("lib", ["c"])),
-            ("horizon-relay", ("test:tunnel", ["a", "b"])),
-            ("horizon-world", ("test:integration", ["e"])),
+        # The two legs between them run every group exactly once (crc32 by package:target).
+        self.assertEqual(sorted((call.args[0], call.kwargs["only"][0]) for call in execute.call_args_list), [
+            ("horizon-core", "lib"),
+            ("horizon-relay", "test:tunnel"),
+            ("horizon-world", "test:integration"),
         ])
         self.assertEqual(sorted((problem["package"], problem["test"], problem["kind"]) for problem in report["problems"]),
                          [("horizon-core", "c", "no-longer-runs"), ("horizon-world", "e", "failed")])
@@ -303,10 +305,16 @@ class IgnoredTests(unittest.TestCase):
     def test_each_daily_rows_leg_runs_only_its_workspaces_groups(self):
         rows = [ignored_tests.Row("horizon-relay", "a", "test:tunnel", "daily", "daily-horizon-relay.txt", "slow"),
                 ignored_tests.Row("horizon-launcher", "b", "lib", "daily", "daily-horizon-launcher.txt", "child-process")]
-        for leg, expected in (("daily-rows", [("horizon-relay", ("test:tunnel", ["a"]))]),
-                              ("daily-rows-launcher", [("horizon-launcher", ("lib", ["b"]))])):
+        relay = []
+        for leg in ("daily-rows#1of2", "daily-rows#2of2"):
             _, execute, _, _ = self.daily_main([leg], rows, lambda package, skip, only: {only[1][0]: True})
-            self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list], expected)
+            relay += [(call.args[0], call.kwargs["only"]) for call in execute.call_args_list]
+        # The split legs between them run the relay group exactly once.
+        self.assertEqual(relay, [("horizon-relay", ("test:tunnel", ["a"]))])
+        _, execute, _, _ = self.daily_main(["daily-rows-launcher"], rows,
+                                           lambda package, skip, only: {only[1][0]: True})
+        self.assertEqual([(call.args[0], call.kwargs["only"]) for call in execute.call_args_list],
+                         [("horizon-launcher", ("lib", ["b"]))])
 
     def test_a_package_that_needs_something_built_gets_it_before_its_daily_tests(self):
         output = target(1, "test holder::tests::slow ... ok\n", summary(passed=1))
@@ -440,7 +448,7 @@ class Legs(unittest.TestCase):
     def test_worldgen_shard_optimizes_listing_and_execution_without_changing_parent(self):
         output = target(1, "test suite::a ... ok\n", summary(passed=1))
         for package, optimization in [("horizon-client-lib", "3"), ("example", "0")]:
-            with self.subTest(package=package), patch.dict(os.environ, CARGO_PROFILE_TEST_OPT_LEVEL="0"):
+            with self.subTest(package=package), patched_environment(CARGO_PROFILE_TEST_OPT_LEVEL="0"):
                 calls = []
 
                 def execute(command, **kwargs):

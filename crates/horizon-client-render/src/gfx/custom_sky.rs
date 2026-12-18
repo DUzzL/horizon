@@ -352,6 +352,7 @@ impl CustomSky {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     rgba,
@@ -569,12 +570,9 @@ mod tests {
     #[test]
     fn written_custom_sky_modes_keep_their_factors_and_light() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let source = super::super::wgsl_prefix::HDR_LIGHT.to_owned()
             + include_str!("custom_sky.wgsl")
             + r#"
@@ -608,6 +606,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &[204, 102, 51, 128],
@@ -627,6 +626,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         // A frame of linear light (`FRAME_LINEAR`, `[frame] blend = "linear"`): the layer stored

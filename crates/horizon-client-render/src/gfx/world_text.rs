@@ -33,7 +33,7 @@ pub(super) fn pipeline(
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_entity_unmarked"),
+            entry_point: Some("fs_world_text"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &super::linear_blend::frame_constants(format, linear),
                 ..Default::default()
@@ -57,10 +57,9 @@ mod tests {
     #[ignore = "daily"]
     fn world_text_blends_culls_and_obeys_world_depth() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
         // Use the production pipeline/vertex layout with a pass-through shader
         // to isolate its actual depth, winding and blend behavior from lighting.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -73,7 +72,7 @@ mod tests {
     @vertex fn vs_entity(@location(0) pos:vec3<f32>, @location(3) color:vec4<f32>)->Out {
      return Out(vec4(pos,1.0),color);
     }
-    @fragment fn fs_entity_unmarked(v:Out)->@location(0) vec4<f32> { return v.color; }
+    @fragment fn fs_world_text(v:Out)->@location(0) vec4<f32> { return v.color; }
     "#
                 .into(),
             ),
@@ -98,6 +97,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = texture(

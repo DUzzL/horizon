@@ -43,6 +43,8 @@ struct Seen {
     /// How many times it was shown the death screen, and was sent a respawn.
     deaths: u32,
     respawns: u32,
+    /// How many times the server sent `LEVEL_CHUNKS_LOAD_START` (game event 13), closing the loading screen.
+    load_starts: u32,
     /// The private messages it was sent (`/msg`), as `ClientboundDisguisedChatPacket` text.
     whispers: Vec<String>,
     /// The scores it was sent: holder, objective, value, in order.
@@ -184,6 +186,7 @@ impl Bot {
                         s.lock().unwrap().teams.push((p.name, p.method, p.players))
                     }
                     C::ChangeDifficulty(p) => s.lock().unwrap().difficulty = Some(p.difficulty),
+                    C::GameEvent(g) if g.event == 13 => s.lock().unwrap().load_starts += 1,
                     C::PlayerCombatKill(_) => s.lock().unwrap().deaths += 1,
                     C::PlayerPosition(p) => {
                         s.lock().unwrap().position = Some(p.position);
@@ -380,7 +383,7 @@ fn find(game: &mut Game<'_>, name: &str) -> Option<Held> {
 }
 
 fn takes_moves(g: &horizon_client::lan::guest::Guest) -> bool {
-    g.client_loaded() && !g.landing && g.awaiting_teleport.is_none()
+    g.client_loaded() && !g.landing && !g.tp_held && g.awaiting_teleport.is_none()
 }
 
 /// How many resident regions the Overworld has.
@@ -1905,6 +1908,113 @@ fn an_autosave_brings_no_region_home_and_each_region_writes_its_own_chunks_and_e
     });
 }
 
+/// B4: `save-all flush` (`save_game_with(true)`) waits boundedly until every resident region has
+/// finished writing and flushing that save round, so backups taken immediately upon return see
+/// every region's chunks and entities on disk; a hung region does not stall past the watchdog
+/// bound.
+#[test]
+#[ignore = "daily"]
+fn save_all_flush_waits_for_resident_regions_to_finish_round() {
+    on_server_stack(|| {
+        let mut resources = None;
+        let (mut game, port) = serve_by_regions(&mut resources, "region-save-all-flush", 2);
+        let alpha = join_bot(&mut game, port, "Alpha");
+        let bravo = join_bot(&mut game, port, "Bravo");
+        until(&mut game, "the bots in the world", 120, |g| {
+            find(g, "Alpha").is_some()
+                && find(g, "Bravo").is_some()
+                && alpha.position().is_some()
+                && bravo.position().is_some()
+        });
+        let y = find(&mut game, "Alpha").unwrap().position[1];
+        let yi = y.floor() as i32;
+        game.teleport_to(
+            Target::Guest(guest_conn(&game, "Bravo")),
+            [640.5, y, 0.5],
+            None,
+            true,
+            false,
+        );
+        until(&mut game, "two regions of the Overworld", 240, |g| {
+            regions_of(g, Dim::Overworld) == 2
+                && region_of_player(g, "Alpha").is_some()
+                && region_of_player(g, "Bravo").is_some()
+                && region_of_player(g, "Alpha") != region_of_player(g, "Bravo")
+        });
+        let (bx, bz) = (642, 2);
+        let (cx, cz) = (bx >> 4, bz >> 4);
+        until(&mut game, "Bravo's chunk loaded", 120, |g| {
+            in_region(g, "Bravo", |w| w.world.chunks.contains_key(&(cx, cz))) == Some(true)
+        });
+        let made = in_region(&mut game, "Bravo", |w| {
+            [
+                format!("setblock {bx} {yi} {bz} minecraft:gold_block"),
+                format!(
+                    "summon minecraft:armor_stand {bx} {} {bz} {{CustomName:\"flush_keep\",NoGravity:1b}}",
+                    yi + 1
+                ),
+            ]
+            .map(|line| w.native_run_command_with_output(&line))
+        })
+        .expect("Bravo's region");
+        assert!(made.iter().all(|r| r.success), "setup in Bravo: {made:?}");
+
+        // `save-all flush` returns only AFTER every resident region finishes writing and flushing
+        // round 1 — no extra polling ticks or `save.flush()` required.
+        game.save_game().expect("save-all flush");
+        for name in ["Alpha", "Bravo"] {
+            let saved = in_region(&mut game, name, |w| {
+                (w.regions.saves.saved, w.regions.saves.due)
+            })
+            .unwrap();
+            assert!(
+                saved.0 >= 1 && saved.1.is_none(),
+                "{name}'s region must already have completed round 1 on return from save-all flush: {saved:?}"
+            );
+        }
+        let reopened = horizon_client::save::SaveDir::new(
+            game.save.root.clone(),
+            horizon_client::save::LevelShape::OVERWORLD,
+        );
+        let stands: Vec<String> = reopened
+            .load_entities(cx, cz)
+            .iter()
+            .map(|t| readable(&format!("{t:?}")))
+            .filter(|t| t.contains("minecraft:armor_stand"))
+            .collect();
+        assert!(
+            stands.iter().any(|t| t.contains("flush_keep")),
+            "Bravo's armor stand must already be on disk when save-all flush returns: {stands:?}"
+        );
+        let chunk = reopened
+            .raw_chunk(cx, cz)
+            .expect("Bravo's chunk must already be on disk when save-all flush returns");
+        assert!(
+            readable(&format!("{chunk:?}")).contains("minecraft:gold_block"),
+            "Bravo's gold block must already be on disk when save-all flush returns"
+        );
+
+        // Bounded wait: a hung region does not block `save-all flush` past `hang_limit()`.
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bravo_cell = cell_of(&mut game, "Bravo");
+        bravo_cell.lock().fault =
+            Some(super::region_cell::Fault::Block(std::sync::Arc::clone(&release)));
+        let began = std::time::Instant::now();
+        super::region_cell::HANG_LIMIT.with(|limit| {
+            limit.set(Some(std::time::Duration::from_millis(150)));
+        });
+        let res = game.save_game();
+        super::region_cell::HANG_LIMIT.with(|limit| limit.set(None));
+        release.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(res.is_ok(), "save-all flush succeeds even if a region times out");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "save-all flush wait must be bounded: took {:?}",
+            began.elapsed()
+        );
+    });
+}
+
 /// Two players walk together until their regions merge, and apart until the region splits again, with a block and
 /// a named armor stand on the moving player's ground; then the server stops and the world opens again. Nothing is
 /// lost or doubled: the block is in its chunk, there is one stand, and both players come back where they stood.
@@ -3126,6 +3236,9 @@ mod block_entities;
 #[path = "region_teleport_tests/region_pearls.rs"]
 mod region_pearls;
 
+#[path = "region_teleport_tests/portals.rs"]
+mod portals;
+
 #[path = "incoming_tests/region_players_tests.rs"]
 mod region_players_tests;
 
@@ -4237,5 +4350,90 @@ fn a_native_mod_reaches_players_in_every_region_and_its_tasks_run_where_their_pl
                 assert_eq!(seen.deaths, 0, "{} died", b.name);
             }
         });
+    });
+}
+
+/// Dying in a non-Overworld resident region with no bed and respawning into a newly created Overworld region
+/// at world spawn must leave movement unlocked so walking away updates the server-side position and digging
+/// blocks does not trip reach checks.
+#[test]
+#[ignore = "daily"]
+fn respawning_from_another_region_into_a_new_overworld_region_updates_position_and_allows_digging()
+{
+    on_server_stack(|| {
+        let mut resources = None;
+        let (mut game, bots) = alpha_in_a_region(&mut resources, "region-respawn-freeze", true);
+        let alpha = &bots[0];
+        let bravo = &bots[1];
+        // Move Alpha into the End far from spawn (with no bed) and keep Bravo in a distant Overworld region
+        // so Overworld stays split and world spawn (0, 0) has no owning region yet.
+        alpha.command("setworldspawn 0 64 0");
+        ticks(&mut game, "world spawn set", 10);
+        alpha.command("execute in minecraft:the_end run tp @s 3254.5 118.0 -2090.5");
+        until(&mut game, "Alpha in the End", 240, |g| {
+            find(g, "Alpha").is_some_and(|h| h.dimension == Dim::End.id() && h.moves)
+        });
+        let deaths = alpha.seen.lock().unwrap().deaths;
+        let respawns = alpha.seen.lock().unwrap().respawns;
+        alpha.command("kill @s");
+        until(&mut game, "Alpha died in the End", 120, |_| {
+            alpha.seen.lock().unwrap().deaths > deaths
+        });
+        alpha.respawn();
+        until(
+            &mut game,
+            "Alpha respawned in a new Overworld region ready to move",
+            240,
+            |g| {
+                alpha.seen.lock().unwrap().respawns > respawns
+                    && find(g, "Alpha").is_some_and(|h| {
+                        h.dimension == Dim::Overworld.id() && h.region.is_some() && h.moves
+                    })
+            },
+        );
+        // Enable flight so step_to can walk 20 blocks smoothly across any terrain without colliding.
+        alpha.command("gamemode creative @s");
+        ticks(&mut game, "creative mode applied", 10);
+        let start = find(&mut game, "Alpha").unwrap().position;
+        let target_x = start[0] - 20.0;
+        let target_y = start[1] + 5.0;
+        let target_z = start[2] - 15.0;
+        for step in 1..=40 {
+            let t = f64::from(step) / 40.0;
+            alpha.step_to(
+                start[0] + (target_x - start[0]) * t,
+                start[1] + (target_y - start[1]) * t,
+                start[2] + (target_z - start[2]) * t,
+            );
+            ticks(&mut game, "walk step", 1);
+        }
+        until(&mut game, "Alpha's server position moved away from spawn", 60, |g| {
+            find(g, "Alpha").is_some_and(|h| (h.position[0] - target_x).abs() < 2.0)
+        });
+        let after = find(&mut game, "Alpha").unwrap().position;
+        assert!(
+            (after[0] - start[0]).hypot(after[2] - start[2]) > 15.0,
+            "server position stayed frozen at {start:?} (after: {after:?})"
+        );
+        // Dig a block next to the new position: must not trip reach anticheat or kick.
+        let dig_pos = [
+            after[0].floor() as i32,
+            (after[1] - 1.0).floor() as i32,
+            after[2].floor() as i32,
+        ];
+        alpha.send(S::PlayerAction(play::PlayerAction {
+            action: 0,
+            pos: dig_pos,
+            direction: 1,
+            sequence: 1,
+        }));
+        ticks(&mut game, "dig processed", 10);
+        for b in [alpha, bravo] {
+            assert!(
+                b.seen.lock().unwrap().left.is_none(),
+                "{} was kicked after respawn + walk + dig",
+                b.name
+            );
+        }
     });
 }

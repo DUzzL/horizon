@@ -112,8 +112,6 @@ struct Flags {
     /// `options.entityDistanceScaling` (an `f32`'s bits), which
     /// `IntegratedServer.getScaledTrackingDistance` reads on every call.
     entity_distance: AtomicU32,
-    /// The PvP page's legacy combat rules, which the server's hits follow from the next tick.
-    legacy_rules: AtomicBool,
     /// `MinecraftServer.isCurrentlySaving`: the server is autosaving.
     saving: AtomicBool,
     /// Splitscreen players joined through memory (offline uuids): let in although the world is
@@ -313,10 +311,6 @@ impl Integrated {
         self.flags
             .entity_distance
             .store(entity.to_bits(), Ordering::Relaxed);
-    }
-    /// The window's legacy combat rules option, for the server's hits.
-    pub fn set_legacy_rules(&self, on: bool) {
-        self.flags.legacy_rules.store(on, Ordering::Relaxed);
     }
     #[cfg(test)]
     pub(super) fn set_test_published(&self, port: u16) {
@@ -636,9 +630,9 @@ impl Game<'_> {
         flags
             .entity_distance
             .store(settings.entity_distance.to_bits(), Ordering::Relaxed);
-        flags
-            .legacy_rules
-            .store(self.pvp_legacy_rules(), Ordering::Relaxed);
+        // The server's rule, before it ticks: from here on this window keeps it current
+        // (game.rs, each frame).
+        self.apply_pvp_legacy_rules();
         let (ready_tx, ready) = channel();
         let (tasks, server_tasks) = channel();
         let server_flags = flags.clone();
@@ -746,6 +740,9 @@ impl Game<'_> {
         handle.world_name = world_name;
         self.server_packs_world_pack(&folder);
         self.connect_local(pipe, &player)?;
+        // `Minecraft.doWorldLoad`'s join end: the friends presence status
+        // posts at the next tick instead of the long fallback interval.
+        horizon_client::social::try_update_presence();
         if let Some(r) = self.remote.as_mut() {
             // `new LevelLoadTracker(newWorld ? 500L : 0L)`.
             r.level_load = horizon_client::level_loading::LevelLoadTracker::new(if new_world {
@@ -1181,6 +1178,12 @@ impl Game<'_> {
             .lan
             .connect_local()?;
         let _ = ready.send(Ok((pipe, self.level.name.clone())));
+        // `MinecraftServer.setInitialSpawn` on an uninitialized level (its
+        // spawn not yet saved): `PREPARE_GLOBAL_SPAWN` opens the search
+        // `settle_spawn` runs, and its start is logged as vanilla's is.
+        if self.level.spawn.is_none() {
+            view.start(Stage::PrepareGlobalSpawn, 0);
+        }
         startup::time("server.settle_spawn", || self.settle_spawn())
     }
 
@@ -1430,7 +1433,6 @@ impl Game<'_> {
         // IntegratedServer.getScaledTrackingDistance reads the option each time.
         self.settings.entity_distance =
             f32::from_bits(flags.entity_distance.load(Ordering::Relaxed));
-        self.set_pvp_legacy_rules(flags.legacy_rules.load(Ordering::Relaxed));
         let Some(host) = self.lan.as_mut() else {
             return;
         };

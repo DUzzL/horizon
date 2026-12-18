@@ -85,6 +85,11 @@ pub struct Settings {
     /// (`prune_old_versions`). Only a player who turned it off has `false` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_old_versions: Option<bool>,
+    /// Whether Versions and Instance Settings list older, unsupported Minecraft versions.
+    /// Off by default so only the current Minecraft version (plus any already-installed or
+    /// pinned older version) is shown unless the player opts in.
+    #[serde(default)]
+    pub show_outdated_versions: bool,
     /// How many of the newest release versions pruning keeps. Unset means [`KEEP_NEWEST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_versions: Option<usize>,
@@ -92,6 +97,10 @@ pub struct Settings {
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// macOS: whether the launcher keeps its command line tool on the PATH (`cli_path`). Unset
+    /// means yes; taking it away stores `false`, so it isn't linked again on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<bool>,
     /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
     /// default. Appended after the launcher's own arguments, so they can add to or override them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -560,8 +569,10 @@ impl Settings {
             drop_bad::<std::path::PathBuf>(fields, "server_dir");
             drop_bad::<Option<bool>>(fields, "install_new_versions");
             drop_bad::<Option<bool>>(fields, "prune_old_versions");
+            drop_bad::<bool>(fields, "show_outdated_versions");
             drop_bad::<Option<usize>>(fields, "keep_versions");
             drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<Option<bool>>(fields, "cli_path");
             drop_bad::<String>(fields, "game_args");
             drop_bad::<Option<String>>(fields, "proxy");
             drop_bad::<bool>(fields, "ping_notice_seen");
@@ -613,6 +624,10 @@ impl Settings {
     /// Whether the launcher keeps its entry in the applications menu (Linux).
     pub fn desktop_entry(&self) -> bool {
         self.desktop_entry.unwrap_or(true)
+    }
+    /// Whether the launcher keeps its command line tool on the PATH (macOS).
+    pub fn cli_path(&self) -> bool {
+        self.cli_path.unwrap_or(true)
     }
     /// The window's language: the one picked, else the system's.
     pub fn language(&self) -> crate::i18n::Language {
@@ -864,5 +879,17 @@ mod tests {
             "{}",
             path.display()
         );
+    }
+
+    #[test]
+    fn show_outdated_versions_defaults_off_and_drops_malformed_values() {
+        assert!(!Settings::default().show_outdated_versions);
+        assert!(!Settings::parse("{}").show_outdated_versions);
+        assert!(Settings::parse(r#"{"show_outdated_versions": true}"#).show_outdated_versions);
+        assert!(!Settings::parse(r#"{"show_outdated_versions": false}"#).show_outdated_versions);
+        let parsed =
+            Settings::parse(r#"{"show_outdated_versions": "yes", "install_new_versions": false}"#);
+        assert!(!parsed.show_outdated_versions);
+        assert!(!parsed.auto_install());
     }
 }

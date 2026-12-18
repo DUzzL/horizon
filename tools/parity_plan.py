@@ -7,7 +7,8 @@ runners without parity state of their own to select what a change reaches.
   python3 tools/parity_plan.py --export-dependencies DIR                   # a fresh runner's dependency lists
 
 The selection is parity.py's own: the arguments after `--` go to `parity.py --list`, so nothing is built or run.
-What parity.py leaves out of it (named only, skipped on this platform) is listed with its reason, as not run.
+What parity.py leaves out of it (named only, deep tier, skipped on this platform) is listed with its reason,
+as not run.
 Each harness joins the group of the probe it builds (game, client, world, other; from its record here or the shared
 dependency list in PARITY_SHARED), and a shard holds one group, so a runner pays only that group's cold build.
 Runners then run `parity.py <names>`. This file is never imported by parity.py or a harness: a change to it reruns
@@ -38,6 +39,7 @@ GAME_PACKAGES = {"horizon-game", "horizon-client", "horizon-client-lib"}
 MATRIX_LIMIT = 256
 # The lines parity.py --list prints for what it leaves out (a test pins them to parity.py's own wording).
 NAMED_ONLY_LINE = re.compile(r"not selected \(runs when named, and nightly\): ([^\s:]+): (.*)")
+DEEP_LINE = re.compile(r"not selected \(deep tier: ([^)]*)\): ([^\s:]+)")
 SKIPPED_LINE = re.compile(r"(skipped on .+?): ([^\s:]+): (.*)")
 
 
@@ -56,6 +58,8 @@ def selection(arguments):
             names.append(line)
         elif match := NAMED_ONLY_LINE.fullmatch(line):
             left_out[match[1]] = f"named only: {match[2]}"
+        elif match := DEEP_LINE.fullmatch(line):
+            left_out[match[2]] = f"deep tier: {match[1]}"
         elif match := SKIPPED_LINE.fullmatch(line):
             left_out[match[2]] = f"{match[1]}: {match[3]}"
     return names, left_out
@@ -207,8 +211,8 @@ def plan(names, groups, count, seconds=None):
 def hosted_left_out(names, config, known_failing=False):
     """{name: reason} for the selected harnesses hosted runners don't run: those the "hosted" entry of
     tools/parity_hosts.json excludes (data their runners lack), left out as playhorizon's excludes are there, the
-    local-only and named-only ones, and the known failing ones unless known_failing (main's full runs take them, so a
-    pass says which can come off the list)."""
+    local-only and named-only ones, and the differences registry's known-failing ones unless known_failing (main's
+    full runs take them, so a pass says which can come off the registry)."""
     reasons = {**{name: f"named only: {why}" for name, why in parity.named_only(config).items()},
                **({} if known_failing else
                   {name: f"known failing: {why}" for name, why in parity.known_failing(config).items()}),
@@ -274,7 +278,7 @@ def main(argv=None):
     parser.add_argument("--hosted", action="store_true",
                         help="leave out what hosted runners don't run (hosted_left_out), and list it")
     parser.add_argument("--known-failing", action="store_true",
-                        help="with --hosted: keep tools/parity_hosts.json's known_failing harnesses in")
+                        help="with --hosted: keep the differences registry's known-failing harnesses in")
     args = parser.parse_args(ours)
     records = parity.load_state()["harnesses"]
     if args.export_dependencies:

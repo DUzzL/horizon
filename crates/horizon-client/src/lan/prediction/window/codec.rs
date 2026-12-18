@@ -393,6 +393,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         shift_key_down,
         local_crouching,
         pose,
+        held_pose: _,
         dimensions,
         size_answer: _,
         scale,
@@ -410,6 +411,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         teleported,
         teleported_delta,
         events: _,
+        shoulder_removal_pending: _,
         attributes,
         impulse,
         spawn_extra_particles_on_fall,
@@ -1112,6 +1114,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         slid,
         gross_from,
         gross_quiet,
+        air_hover_ticks,
         lag_credit,
         lag_drift,
         launch,
@@ -1141,6 +1144,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
     w.f64(*slid);
     w.opt(*gross_from, W::vec3);
     w.u8(*gross_quiet);
+    w.u8(*air_hover_ticks);
     w.u32(*lag_credit);
     w.bool(*lag_drift);
     w.opt(*launch, |w, l| {
@@ -1183,6 +1187,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
     let slid = r.f64()?;
     let gross_from = r.opt(R::vec3)?;
     let gross_quiet = r.u8()?;
+    let air_hover_ticks = r.u8()?;
     let lag_credit = r.u32()?;
     let lag_drift = r.bool()?;
     let launch = r.opt(|r| {
@@ -1222,6 +1227,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         slid,
         gross_from,
         gross_quiet,
+        air_hover_ticks,
         lag_credit,
         lag_drift,
         launch,

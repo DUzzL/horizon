@@ -124,15 +124,10 @@ impl Game<'_> {
             if self.veto_mining_prediction(hit.pos, hit.face, true, proposed) {
                 return false;
             }
-            // startDestroyBlock aborts only a break that is running; a target left by a stop that
-            // ended one is just replaced by the START below.
-            let aborted = self.remote.as_mut().and_then(|r| {
-                if !std::mem::take(&mut r.is_destroying) {
-                    return None;
-                }
-                r.destroying.take()
-            });
-            if let Some((old, _, _)) = aborted {
+            // startDestroyBlock sends ABORT but only replaces the old target
+            // when the new break takes time. After an instant break a release
+            // still calls stopDestroyBlock on the running target.
+            if running && let Some((old, _, _)) = self.remote.as_ref().and_then(|r| r.destroying) {
                 let old_state = self.world.block(old[0], old[1], old[2]);
                 self.tutorial_destroy(old_state, -1.0);
                 self.send(S::PlayerAction(play::PlayerAction {
@@ -151,11 +146,17 @@ impl Game<'_> {
             }));
             self.tutorial_destroy(state, 0.0);
             // startDestroyBlock: BlockState.attack on the client, so a redstone
-            // ore's dust (RedStoneOreBlock.attack) comes before the break.
+            // ore's dust (RedStoneOreBlock.attack) comes before the break,
+            // and interact lights the ore locally as predicted.
             self.redstone_ore_particles(hit.pos);
+            self.predict_redstone_ore_lit(hit.pos, state, seq);
             if progress >= 1.0 {
                 // startDestroyBlock: instant survival breaks have no destroy delay.
                 if !debug_stick {
+                    // The break removes the state attack just lit: its sound,
+                    // particles and block-change event start from lit, not from
+                    // the unlit state captured above.
+                    let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
                     self.predict_break(hit.pos, state, seq);
                 }
                 return true;
@@ -326,7 +327,7 @@ impl Game<'_> {
             let clicked = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let old = registry.state(clicked);
             let waxes = old
-                .and_then(|old| self.res.transformers().waxed(registry, old))
+                .and_then(|old| self.transformers().waxed(registry, old))
                 .is_some();
             if waxes {
                 self.level_event_at(3003, hit.pos, 0);
@@ -347,7 +348,7 @@ impl Game<'_> {
                 }
             }
             waxes
-        } else if let Some((_, sound, _, _, particle, _)) = self.block_transform(stack, hit) {
+        } else if let Some((_, sound, _, _, particle, ..)) = self.block_transform(stack, hit) {
             self.transform_particle(&particle, hit.pos);
             self.play_client_local_sound(
                 LevelSound::new(&sound, at, 1.0, 1.0).in_source(mod_api::SoundSource::Blocks),
@@ -411,14 +412,28 @@ impl Game<'_> {
     /// under the use's sequence until the server acknowledges it (a use the
     /// server refused goes back). Only the blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
-    /// whatever else the use changes waits for the server.
+    /// whatever else the use changes waits for the server. The one more
+    /// vanilla client branch: `BeehiveBlock.useItemOn`'s glass-bottle harvest
+    /// (not server-gated, unlike the shears branch, which predicts nothing)
+    /// resets the honey level and plays its fill here, so a beehive or bee
+    /// nest change the dry level produced is this client's to apply. This
+    /// stays out of `hand_operated`: on the host that set also decides a
+    /// guest's sounds are actor-excluded, and a guest's shears harvest is
+    /// the server's sound to everyone, actor included.
     pub(super) fn predict_use_body(
         &mut self,
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
         let facts = self.res.facts();
-        let predicted = |state: BlockStateId| hand_operated(&facts.get(state).name);
+        let predicted = |state: BlockStateId| {
+            let name = &facts.get(state).name;
+            hand_operated(name)
+                || matches!(
+                    name.trim_start_matches("minecraft:"),
+                    "beehive" | "bee_nest"
+                )
+        };
         if changes.is_empty()
             || !changes
                 .iter()

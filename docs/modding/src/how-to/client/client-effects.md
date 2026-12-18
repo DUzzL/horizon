@@ -117,6 +117,36 @@ A new call replaces the current muffle; `ticks` of 0 ends it immediately. The ef
 
 Play the accompanying sound through `ClientHost::play_local_sound` with a `SoundPlay`.
 
+## Per-sound filters and shared reverbs
+
+`SoundPlay::effects` (`SoundEffects`, defaulting to `SoundEffects::NONE`) lets a client mod shape an individual sound's gain, direct filtering, and sends to three shared reverb buses. Set it through `SoundPlay::with_effects` (for `play_local_sound`) or by editing `sound.effects` in `Hooks::play_sound`.
+
+Every range is inclusive at both ends, and cutoffs are in hertz independent of the output's sample rate:
+
+| Field | Range | Off / open |
+| --- | --- | --- |
+| `gain` | `0.0..=1.0` | `1.0` (unchanged) |
+| `direct` | `0.0..=1.0` | `1.0` (full direct sound) |
+| `lowpass` | `20.0..=20_000.0` Hz | `20_000.0` (open) |
+| `highpass` | `0.0..=20_000.0` Hz | `0.0` (off) |
+| `room`, `hall`, `cavern` | `0.0..=1.0` | `0.0` (no send) |
+| `reverb_lowpass` | `20.0..=20_000.0` Hz | `20_000.0` (open) |
+
+- `SoundEffects::valid` refuses NaN, infinities, and out-of-range values without clamping. Invalid effects refuse a `play_local_sound` or `play_sound` start, or stop the channel on a live refresh.
+- Inside the mixer, direct-sound filter cutoffs are capped at `0.49` × the output sample rate.
+- The first output buffer uses the starting effects, even if an edit arrives before playback. Live edits (`starting == false` in `play_sound`) glide across one output buffer. Ticking sounds refresh periodically. Changing a category's volume also refreshes matching non-ticking sounds, so the hook can change their effects or stop them with an invalid edit.
+- `sound_play` can change volume and pitch or cancel playback. To edit effects, use `sound.effects` in `Hooks::play_sound`.
+- Reverb can ring out after an individual sound stops. Changing levels or reloading resources clears that player's tails without cutting off other splitscreen players.
+- When `effects == SoundEffects::NONE`, the sound runs through the unchanged plain mixing path.
+
+The three shared reverb buses are fixed eight-line feedback delay networks whose tails are muffled with the world while `muffle_sounds` is active:
+
+| Bus | 60 dB decay | Damping |
+| --- | --- | --- |
+| `room` | 0.6 s | 7000 Hz |
+| `hall` | 1.8 s | 4500 Hz |
+| `cavern` | 4.0 s | 3000 Hz |
+
 ## Playing your own samples
 
 `ClientHost::play_local_pcm(&sound, samples, rate, channels, start, after)` plays audio the mod decoded or made
@@ -183,7 +213,18 @@ that ticks the world. NeoForge has no counterpart; Java mods change `ClientLevel
 
 ## Replacing the weather effects
 
-`tick_weather_effects` fires once per client tick before vanilla's per-tick weather effects (`ClientLevel.tickWeatherEffects`): rain splash particles around the camera, smoke where rain hits lava, magma blocks and lit campfires, and the ambient rain sound. It supplies the active `dimension`, `game_time`, `camera` position and `rain` level, and runs even when `rain` is `0.0` or Horizon's Weather option is off so a mod can drive its own weather. Return `Flow::Cancel` to skip vanilla's splash scan, particles and ambient rain sound for that tick (leaving the rain sound timer unchanged), and spawn replacement particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. Frame rain and snow columns are drawn separately and are not affected.
+`tick_weather_effects` fires once per client tick before vanilla's per-tick weather effects (`ClientLevel.tickWeatherEffects`): rain splash particles around the camera, smoke where rain hits lava, magma blocks and lit campfires, and the ambient rain sound. It supplies the active `dimension`, `game_time`, `camera` position and `rain` level, and runs even when `rain` is `0.0` or Horizon's Weather option is off so a mod can drive its own weather. Return `Flow::Cancel` to skip vanilla's splash scan, particles and ambient rain sound for that tick (leaving the rain sound timer unchanged), and spawn replacement particles with `ClientHost::add_particle` or sounds with `ClientHost::play_local_sound`. The rain and snow columns drawn each frame are not affected; cancel `render_weather` for those.
+
+`render_weather` fires once a frame before vanilla's rain and snow columns are built (`WeatherEffectRenderer.render`) in a level that can have weather. It supplies the active `dimension`, `camera` position, frame `partial` tick and `rain` level, and also runs when dry or with Horizon's Weather option off. Return `Flow::Cancel` to skip the columns for that frame and draw your own precipitation, for example with `submit_custom_geometry`.
+
+## Replacing footstep sounds
+
+`entity_footstep` fires before the client plays a footstep for an entity (today the local player's own
+steps). The event names the `entity` and its `kind`, the block `pos` and `state` it steps on, the `sound`,
+`volume` and `pitch` the game is about to play (the block sound type's step with `sound_type` answers and
+vanilla's step volume factor applied), and the `muffled`, `sneaking` and `swimming` flags. Set `cancelled` to
+drop the vanilla step and play your own with `ClientHost::play_local_sound`, or leave it alone and play an
+extra layer. The amethyst chime and the swim and splash sounds are not affected. NeoForge has no counterpart.
 
 ## Pausing and stopping sounds by source
 

@@ -404,6 +404,8 @@ impl Decoration {
         &self,
         data: &Arc<GeneratorData>,
         seed: i64,
+        feature_seed_salt: i64,
+        dimension: Option<&str>,
         generation: WorldGenerationContext,
         worker: &mut WorkerState,
         region: &mut [ProtoChunk; 9],
@@ -487,7 +489,13 @@ impl Decoration {
         // preconditions were validated before swapping stand-ins into `region`.
         let terrain = TerrainRegion::new(chunks, generation)
             .and_then(|region| region.with_block_bindings(&self.bindings))
-            .map(|region| region.with_world_seed(seed))
+            .map(|region| {
+                let region = region.with_world_seed(seed);
+                match dimension {
+                    Some(dimension) => region.with_dimension(dimension),
+                    None => region,
+                }
+            })
             .map_err(|e| resource(e.to_string()))?;
         let structures_only = worker.structures_only;
         let references = region[4].structure_starts.clone();
@@ -534,10 +542,10 @@ impl Decoration {
             [center.x * 16 + 15, min_y + height - 1, center.z * 16 + 15],
         );
         let mut structure_errors = 0;
-        let result = self.plan.decorate(
+        let result = self.plan.decorate_salted(
             &mut world,
             center,
-            seed,
+            super::decoration::DecorationSeeds::salted(seed, feature_seed_salt),
             STEPS.len(),
             |world, random, decoration_seed, step| {
                 let Some(structures) = structures else {
@@ -884,7 +892,13 @@ impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     /// The parts' `canSurvive` answer for `state` at `pos`, asked before the block's own rule
     /// exactly as the live game's level asks it: a mod's answer replaces the rule, so a feature
     /// and a hand placement agree (#17943).
-    fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
+    fn before_can_survive(
+        &self,
+        _ticks: &crate::level::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
         *survives = crate::native_worldgen_hooks::can_survive(state, [pos.x, pos.y, pos.z]);
     }
     /// The parts of the soil `ground`'s answer for the plant `state` above it, asked before the
@@ -1495,6 +1509,9 @@ impl PlacementContext for World<'_> {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
     }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.region.dimension()
+    }
     fn update_shape_at_face(
         &mut self,
         position: [i32; 3],
@@ -1726,6 +1743,9 @@ impl PlacementContext for World<'_> {
             )
             .copied()
             .map_err(Into::into)
+    }
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        self.biome_names.get(biome.0 as usize).map(AsRef::as_ref)
     }
     fn biome_allows_feature(
         &mut self,

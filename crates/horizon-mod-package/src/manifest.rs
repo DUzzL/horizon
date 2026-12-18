@@ -2,6 +2,7 @@
 //!
 //! Raw injection schema adapted from horizon-mixins (Copyright (c) 2026 levzzz),
 //! MIT licensed; see `HORIZON_MIXINS_LICENSE` and `THIRD_PARTY_NOTICES.md`.
+mod deps;
 mod jar;
 pub mod loops;
 pub mod mixin;
@@ -42,8 +43,8 @@ pub const MAX_WASM_MEMORY_MIB: u32 = 4096;
 pub const MAX_MANIFEST: u64 = 32 << 20;
 
 /// The most source files (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src/**`, the root notices) a
-/// package selects: as many as its content files, so a port laid out one file per class fits.
-pub const MAX_SOURCE_FILES: usize = crate::content::MAX_FILES;
+/// package selects. Kept independent from content-file limits.
+pub const MAX_SOURCE_FILES: usize = 65_536;
 /// The most bytes those source files take, unpacked.
 pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
 
@@ -121,7 +122,17 @@ pub struct Manifest {
     /// (docs/modpacks.md, Licences). Recorded only: nothing checks it yet.
     #[serde(default)]
     pub ported_from: Option<PortedFrom>,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+    #[serde(default)]
+    pub legacy_enabled_from: Vec<LegacyEnabledFrom>,
 }
+
+mod legacy;
+pub use legacy::LegacyEnabledFrom;
+use legacy::{default_true, validate_builtin_fields};
 
 /// `ported_from = { id, version, license, url }`: the original mod as its own metadata names it.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -140,11 +151,6 @@ pub struct PortedFrom {
 pub const INJECT_REMOVED: &str = "[[inject]] was removed (#19576): listen through a typed hook in mod_api, \
      or change the function with [[native.mixin]]; remove the [[inject]] tables";
 
-/// The most `[properties]` keys a manifest may declare.
-pub const MAX_PROPERTIES: usize = 64;
-/// The most `[properties]` bytes: keys and strings by length, 8 per number, 1 per boolean.
-pub const MAX_PROPERTY_BYTES: usize = 8 << 10;
-
 /// One `[properties]` value: a table or array is refused.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -155,8 +161,7 @@ pub enum Property {
     String(String),
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Dependency {
     Version(semver::VersionReq),
     Detailed(DependencyDetails),
@@ -177,7 +182,7 @@ pub struct DependencyDetails {
     /// The installation on which this dependency declaration applies.
     #[serde(default = "both_sides")]
     pub side: Side,
-    /// A mod-provided explanation, at most 512 bytes.
+    /// A mod-provided explanation.
     #[serde(default)]
     pub reason: Option<String>,
     /// An HTTPS link with more information.
@@ -188,29 +193,9 @@ pub struct DependencyDetails {
     pub order: mod_vocab::DependencyOrder,
 }
 
-impl Dependency {
-    /// The dependency's typed declaration, with bare-version defaults filled in.
-    pub fn details(&self) -> DependencyDetails {
-        match self {
-            Self::Version(version) => DependencyDetails {
-                version: version.clone(),
-                optional: false,
-                features: Vec::new(),
-                default_features: None,
-                side: Side::Both,
-                reason: None,
-                url: None,
-                order: mod_vocab::DependencyOrder::After,
-            },
-            Self::Detailed(details) => details.clone(),
-        }
-    }
-}
-
 /// An `[incompatible]` or `[discouraged]` entry: the versions of the other mod it matches
 /// (`"<2"`), or a table that also gives the player a reason and a link.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Rule {
     Version(semver::VersionReq),
     Detailed(RuleDetails),
@@ -222,7 +207,7 @@ pub struct RuleDetails {
     /// Every version when left out.
     #[serde(default = "any_version")]
     pub version: semver::VersionReq,
-    /// Why, shown when the rule fails: at most 512 bytes.
+    /// Why, shown when the rule fails.
     #[serde(default)]
     pub reason: Option<String>,
     /// Where to read more, shown with the reason: an `https://` link.
@@ -239,21 +224,6 @@ fn both_sides() -> Side {
 
 fn any_version() -> semver::VersionReq {
     semver::VersionReq::STAR
-}
-
-impl Rule {
-    /// The versions, reason, link and side, the bare form's as defaults.
-    pub fn details(&self) -> RuleDetails {
-        match self {
-            Self::Version(version) => RuleDetails {
-                version: version.clone(),
-                reason: None,
-                url: None,
-                side: Side::Both,
-            },
-            Self::Detailed(details) => details.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -284,10 +254,23 @@ pub struct Native {
     /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub level_reset: bool,
-    /// Whether the mod may start HTTP GETs with `http_get`; default off. It is only half of the permission: the
-    /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
+    /// Whether the mod may save and close a vanilla or startup level with `RuntimeLevels::unload_world`; default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub level_unload: bool,
+    /// Whether the mod may start HTTP GETs with `http_get`; default off. On a server it is only half of the
+    /// permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and
+    /// by default none does. On a client it reaches public hosts only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
+    /// Whether the mod may open WebSockets with `websocket_open` on a client; default off. Only public hosts are
+    /// reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
+    /// Lets the mod use microphone capture (`microphone_permission`, `open_microphone_capture`);
+    /// default off. Declaring it grants nothing by itself: the runtime permission state still
+    /// decides, and capture refuses until a platform backend lands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microphone: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -395,7 +378,44 @@ impl Internal {
     }
 }
 
+/// Reads a manifest stream up to [`MAX_MANIFEST`] bytes, checking byte length before UTF-8.
+fn read_manifest_text(reader: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    if bytes.len() as u64 > MAX_MANIFEST {
+        return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("{MANIFEST}: {e}"))
+}
+
 impl Manifest {
+    /// Reads and parses `horizon-mod.toml` from `path` under the [`MAX_MANIFEST`] boundary.
+    pub fn read_file(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let text = read_manifest_text(file)?;
+        Self::parse(&text)
+    }
+
+    /// Why this mod is tied to one exact build (a non-fingerprintable `[native.*]` table such as
+    /// `bridge`, `module`, or `state`); `None` for an API-only mod or one whose declared game code
+    /// (`[[native.mixin]]`, `[[native.loop]]`, `[[internals]]`) is judged by its fingerprints.
+    pub fn exact_build_reason(&self) -> Option<String> {
+        let native = self.native.as_ref()?;
+        let table = if !native.bridge.is_empty() {
+            "bridge"
+        } else if !native.module.is_empty() {
+            "module"
+        } else if !native.state.is_empty() {
+            "state"
+        } else {
+            return None;
+        };
+        Some(format!("it has a [native.{table}] table"))
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         Self::parse_with(text, Rules::Current)
     }
@@ -492,11 +512,11 @@ impl Manifest {
         }
         let rule_notes = rules.map(|(id, rule)| {
             let details = rule.details();
-            (id, details.reason, details.url)
+            (id, details.url)
         });
         let dependency_notes = m.dependencies.iter().map(|(id, dependency)| {
             let details = dependency.details();
-            (id, details.reason, details.url)
+            (id, details.url)
         });
         if m.native.is_none()
             && let Some((id, _)) = m.dependencies.iter().find(|(_, dependency)| {
@@ -508,10 +528,7 @@ impl Manifest {
                 "{MANIFEST}: Cargo features for {id} need a [native] mod"
             ));
         }
-        for (id, reason, url) in rule_notes.chain(dependency_notes) {
-            if reason.as_ref().is_some_and(|reason| reason.len() > 512) {
-                return Err(format!("{MANIFEST}: rule for {id}: reason over 512 bytes"));
-            }
+        for (id, url) in rule_notes.chain(dependency_notes) {
             if url.as_ref().is_some_and(|url| !url.starts_with("https://")) {
                 return Err(format!("{MANIFEST}: rule for {id}: url is not https://"));
             }
@@ -523,6 +540,7 @@ impl Manifest {
                 "{MANIFEST}: wasm_memory_mib {mib} is not 1 to {MAX_WASM_MEMORY_MIB} (wasm32's 4 GiB)"
             ));
         }
+        validate_builtin_fields(&m)?;
         if m.native.is_some() && m.wasm.is_some() {
             if let Some(refusal) = wasm_loop() {
                 return Err(refusal);
@@ -640,25 +658,6 @@ impl Manifest {
             return Err(format!(
                 "unsupported content API {}; this Horizon reads {API}",
                 m.api
-            ));
-        }
-        let property_bytes: usize = m
-            .properties
-            .iter()
-            .map(|(key, value)| {
-                key.len()
-                    + match value {
-                        Property::Boolean(_) => 1,
-                        Property::Integer(_) | Property::Float(_) => 8,
-                        Property::String(text) => text.len(),
-                    }
-            })
-            .sum();
-        if m.properties.len() > MAX_PROPERTIES || property_bytes > MAX_PROPERTY_BYTES {
-            return Err(format!(
-                "{MANIFEST}: [properties] holds at most {MAX_PROPERTIES} keys and {MAX_PROPERTY_BYTES} \
-                 bytes; this one has {} keys and {property_bytes} bytes",
-                m.properties.len()
             ));
         }
         if m.capabilities != [Capability::Registries] {
@@ -955,16 +954,9 @@ impl Package {
             for (name, _) in crate::content::folder_files(path)? {
                 check_folder_file(path, &name)?;
             }
-            let mut text = String::new();
-            std::fs::File::open(path.join(MANIFEST))
-                .map_err(|e| format!("{MANIFEST}: {e}"))?
-                .take(MAX_MANIFEST + 1)
-                .read_to_string(&mut text)
-                .map_err(|e| format!("{MANIFEST}: {e}"))?;
-            if text.len() as u64 > MAX_MANIFEST {
-                return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
-            }
-            text
+            read_manifest_text(
+                std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?,
+            )?
         } else {
             if !metadata.is_file() {
                 return Err(format!(
@@ -1096,15 +1088,10 @@ impl Package {
                 icon = Some(crate::icon::Icon::parse(bytes)?);
             }
         }
-        let mut toml = String::new();
-        zip.by_name(MANIFEST)
-            .map_err(|e| format!("{MANIFEST}: {e}"))?
-            .take(MAX_MANIFEST + 1)
-            .read_to_string(&mut toml)
-            .map_err(|e| format!("{MANIFEST}: {e}"))?;
-        if toml.len() as u64 > MAX_MANIFEST {
-            return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
-        }
+        let toml = read_manifest_text(
+            zip.by_name(MANIFEST)
+                .map_err(|e| format!("{MANIFEST}: {e}"))?,
+        )?;
         let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
@@ -1119,12 +1106,32 @@ impl Package {
             wasm.check(&bytes).map_err(|e| e.to_string())?;
         }
         package.layouts = layouts.unwrap_or_default();
+        // Content files are counted and validated for every package, including
+        // content-only archives; only the native source checks below stay
+        // conditional on source/wasm being present.
+        let mut resource_count = 0usize;
+        let mut resource_bytes = 0u64;
+        for (name, size, directory) in &entries {
+            if !directory && (name.starts_with("assets/") || name.starts_with("data/")) {
+                crate::content::check_path(name)?;
+                crate::content::check_namespace(name, &package.manifest)?;
+                if *size > crate::content::MAX_FILE {
+                    return Err(format!("{name} exceeds the content file size limit"));
+                }
+                resource_count += 1;
+                resource_bytes = resource_bytes
+                    .checked_add(*size)
+                    .ok_or("content too large")?;
+            }
+        }
+        let max_content_files = crate::content::max_files();
+        if resource_count > max_content_files || resource_bytes > crate::content::MAX_TOTAL {
+            return Err("content exceeds its entry or size limit".into());
+        }
         if package.has_source() || package.manifest.wasm.is_some() {
             let mut names = std::collections::HashSet::new();
             let mut source_count = 0usize;
             let mut source_bytes = 0u64;
-            let mut resource_count = 0usize;
-            let mut resource_bytes = 0u64;
             for (name, size, directory) in entries {
                 let path = if directory {
                     name.trim_end_matches('/')
@@ -1151,26 +1158,11 @@ impl Package {
                         source_bytes = source_bytes
                             .checked_add(size)
                             .ok_or("native package too large")?;
-                    } else if name.starts_with("assets/") || name.starts_with("data/") {
-                        crate::content::check_path(&name)?;
-                        crate::content::check_namespace(&name, &package.manifest)?;
-                        if size > crate::content::MAX_FILE {
-                            return Err(format!("{name} exceeds the content file size limit"));
-                        }
-                        resource_count += 1;
-                        resource_bytes = resource_bytes
-                            .checked_add(size)
-                            .ok_or("content too large")?;
                     }
                 }
             }
             if source_count > MAX_SOURCE_FILES || source_bytes > MAX_SOURCE_BYTES {
                 return Err("native package exceeds its entry or size limit".into());
-            }
-            if resource_count > crate::content::MAX_FILES
-                || resource_bytes > crate::content::MAX_TOTAL
-            {
-                return Err("content exceeds its entry or size limit".into());
             }
         }
         Ok(package)

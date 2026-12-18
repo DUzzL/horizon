@@ -179,6 +179,14 @@ pub struct Project {
     /// it. None: unsigned (the SHA-256 still pins the reviewed file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The primary project this package is grouped under as a companion
+    /// ([`Index::companions_of`]): the packages of one experience (a data
+    /// pack, a native mod, resources, a shader) keep their own ids, versions
+    /// and installs, and the primary's card lists them. None: a primary
+    /// project. An older reader ignores the field and lists each package
+    /// on its own, so it comes without a new schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
     /// Newest first.
     pub versions: Vec<Version>,
     /// Its files' downloads from their releases, all versions together:
@@ -211,9 +219,14 @@ pub struct Version {
     pub capabilities: Capabilities,
     /// The Minecraft version it is for.
     pub game: String,
-    /// A modpack's mods, as its manifest lists them.
+    /// A modpack's mods, as its manifest lists them (exact version and SHA-256 pins).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<Requirement>,
+    /// A mod or native mod's required manifest dependencies (unpinned, carrying the manifest's
+    /// semver requirement). Stored separately from `requires` so older launchers that ignore
+    /// unknown fields do not reject mods whose dependencies are backfilled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_binaries: Vec<NativeBinary>,
     pub file: File,
@@ -242,6 +255,16 @@ impl Version {
             .iter()
             .find(|b| b.build == build && b.target == target)
             .ok_or(NativeBinaryAbsent)
+    }
+
+    /// Required dependencies for this version: `dependencies` for mods/native mods when present,
+    /// otherwise `requires` (pinned modpack mods or legacy entries).
+    pub fn requirements(&self) -> &[Requirement] {
+        if !self.dependencies.is_empty() {
+            &self.dependencies
+        } else {
+            &self.requires
+        }
     }
 }
 
@@ -310,6 +333,10 @@ impl From<Capabilities> for Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
     pub id: String,
+    /// The exact version named, with its file's hash. A mod or native mod's own
+    /// requirement instead carries the manifest's version requirement here
+    /// (empty for any version) and leaves `sha256` empty: it asks for a version
+    /// satisfying it, not one particular file.
     pub version: String,
     pub sha256: String,
 }
@@ -381,7 +408,9 @@ impl Index {
     /// Every rule a reader relies on: unique valid ids, at least one
     /// version each, plain file names with the kind's extension, `https`
     /// URLs, hex hashes, keys and signatures that decode, and each
-    /// modpack's mods present in the index with the same hash.
+    /// modpack's mods present in the index with the same hash, and each
+    /// companion package grouped under a primary project its owners also
+    /// own ([`Project::companion_of`]).
     pub fn check(&self) -> Result<(), String> {
         self.check_with(false)
     }
@@ -403,6 +432,11 @@ impl Index {
                 self.check_requires(p, v)?;
             }
         }
+        for p in &self.projects {
+            if let Some(e) = companion_problem(self, p) {
+                return Err(format!("{}: {e}", p.id));
+            }
+        }
         for r in &self.revoked {
             check_revoked(r)?;
         }
@@ -412,7 +446,10 @@ impl Index {
     /// What a reader keeps of an index that fails [`Index::check`]: each project, version and
     /// takedown that fails its own rule is left out with its reason ([`Index::left_out`]), and
     /// the rest loads. A modpack version whose mod was left out goes too, and so does a project
-    /// left with no version. An id listed twice leaves out every project with that id.
+    /// left with no version. An id listed twice leaves out every project with that id. A
+    /// companion link to a project that is gone, is itself a companion, or another
+    /// publisher's is dropped instead: grouping is presentation, so the package
+    /// stays installable on its own.
     fn keep_valid(&mut self, local_files: bool) {
         let mut left_out = Vec::new();
         let mut listed: std::collections::HashMap<String, usize> = Default::default();
@@ -472,6 +509,20 @@ impl Index {
             }
             !p.versions.is_empty()
         });
+        // Grouping is presentation only (see above): drop a link that no
+        // longer names a primary project of the same publisher, judged
+        // against the projects as they now stand, all at once.
+        let ungrouped: Vec<String> = self
+            .projects
+            .iter()
+            .filter(|p| companion_problem(self, p).is_some())
+            .map(|p| p.id.clone())
+            .collect();
+        for p in &mut self.projects {
+            if ungrouped.contains(&p.id) {
+                p.companion_of = None;
+            }
+        }
         self.revoked.retain(|r| match check_revoked(r) {
             Ok(()) => true,
             Err(reason) => {
@@ -486,7 +537,7 @@ impl Index {
         self.left_out = left_out;
     }
 
-    /// Each mod a modpack version names is in the index, with the same file.
+    /// Each mod a modpack or mod version names is in the index, with the same file when pinned.
     fn check_requires(&self, p: &Project, v: &Version) -> Result<(), String> {
         let at = |e: String| format!("{} {}: {e}", p.id, v.version);
         for r in &v.requires {
@@ -504,6 +555,27 @@ impl Index {
                 None => {
                     return Err(at(format!(
                         "needs {} {}, which is not in the index",
+                        r.id, r.version
+                    )));
+                }
+            }
+        }
+        for r in &v.dependencies {
+            let Some(q) = self.project(&r.id).filter(|q| !q.versions.is_empty()) else {
+                return Err(at(format!("{}: not in the index", r.id)));
+            };
+            if !r.version.is_empty() {
+                let req = semver::VersionReq::parse(&r.version).map_err(|_| {
+                    at(format!("{}: bad version requirement {:?}", r.id, r.version))
+                })?;
+                if req != semver::VersionReq::STAR
+                    && !q.versions.iter().any(|w| {
+                        crate::dependencies::parse_version(&w.version)
+                            .is_ok_and(|ver| req.matches(&ver))
+                    })
+                {
+                    return Err(at(format!(
+                        "needs {} {}, which no version in the index satisfies",
                         r.id, r.version
                     )));
                 }
@@ -537,6 +609,42 @@ impl Index {
         self.projects.iter().find(|p| p.id == id)
     }
 
+    /// The primary project `p` is grouped under: itself when it has no
+    /// companion link, or when the link names no primary project in this
+    /// index ([`Index::parse`] drops such links; a hand-built index may
+    /// still carry one).
+    pub fn primary_project<'a>(&'a self, p: &'a Project) -> &'a Project {
+        p.companion_of
+            .as_deref()
+            .and_then(|id| self.project(id))
+            .filter(|primary| primary.companion_of.is_none())
+            .unwrap_or(p)
+    }
+
+    /// The companion packages grouped under the primary project `primary_id`,
+    /// in the index's order; empty when `primary_id` is no primary project
+    /// here. Each keeps its own id, versions and installs: grouping only
+    /// changes which cards a reader shows.
+    pub fn companions_of<'a>(&'a self, primary_id: &str) -> Vec<&'a Project> {
+        match self.project(primary_id) {
+            Some(primary) if primary.companion_of.is_none() => self
+                .projects
+                .iter()
+                .filter(|p| p.companion_of.as_deref() == Some(primary_id))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The group `p` belongs to: its primary project first, then its
+    /// companion packages in the index's order.
+    pub fn group_of<'a>(&'a self, p: &'a Project) -> Vec<&'a Project> {
+        let primary = self.primary_project(p);
+        let mut group = vec![primary];
+        group.extend(self.companions_of(primary.id.as_str()));
+        group
+    }
+
     /// Why the file of `id` with this hash was taken down, if it was.
     pub fn revoked(&self, id: &str, sha256: &str) -> Option<&Revoked> {
         self.revoked.iter().find(|r| {
@@ -546,6 +654,43 @@ impl Index {
                     .is_none_or(|h| h.eq_ignore_ascii_case(sha256))
         })
     }
+}
+
+/// Whether two projects share a publisher: a GitHub login both list as an
+/// owner (logins are case-insensitive). The index carries no owner ids, so
+/// this is the control a reader can check; the registry's review checks
+/// the accounts themselves when a group changes.
+fn same_publisher(a: &Project, b: &Project) -> bool {
+    a.owners
+        .iter()
+        .any(|o| b.owners.iter().any(|p| o.eq_ignore_ascii_case(p)))
+}
+
+/// Why `p`'s companion link is no good in `index`, if it is: the primary
+/// must be another project in the index, must itself be a primary (no
+/// chains, so no cycles), and the two must share a publisher.
+fn companion_problem(index: &Index, p: &Project) -> Option<String> {
+    let primary_id = p.companion_of.as_ref()?;
+    if !valid_id(primary_id) {
+        return Some(format!("companion_of {primary_id:?} is not a project id"));
+    }
+    if primary_id == &p.id {
+        return Some("companion_of is its own id".to_string());
+    }
+    let Some(primary) = index.project(primary_id) else {
+        return Some(format!("companion_of {primary_id} is not in the index"));
+    };
+    if primary.companion_of.is_some() {
+        return Some(format!(
+            "companion_of {primary_id} is itself a companion package"
+        ));
+    }
+    if !same_publisher(p, primary) {
+        return Some(format!(
+            "companion_of {primary_id} does not share an owner with it"
+        ));
+    }
+    None
 }
 
 /// A project's own fields: a valid id, a name and a licence, `https` addresses and a key that
@@ -841,10 +986,14 @@ pub struct Facts {
     /// The Minecraft version, when the file names one (a modpack does).
     pub game: Option<String>,
     pub requires: Vec<Requirement>,
+    /// Required (non-optional) dependencies from a mod's `horizon-mod.toml`.
+    pub dependencies: Vec<Requirement>,
     /// The licence the bundle's own manifest declares; empty when it declares none (a
     /// modpack or a zip pack declares none, so there the registry entry's licence is the
     /// declared one: [`license_notice_warning`] takes whichever the caller has).
     pub license: String,
+    /// Original Java jars the mod layers, in manifest order.
+    pub jars: Vec<crate::manifest::JarRef>,
 }
 
 impl Facts {
@@ -856,6 +1005,23 @@ impl Facts {
         );
         caps.sort();
         listed.sort();
+        let deps_differ = if matches!(project.kind, Kind::Mod | Kind::NativeMod) {
+            // Legacy index entries published before `dependencies` existed leave it empty;
+            // tolerate those so already-published mods still pass `check_file`.
+            if version.dependencies.is_empty() {
+                false
+            } else {
+                let mut manifest_ids: Vec<&str> =
+                    self.dependencies.iter().map(|r| r.id.as_str()).collect();
+                let mut index_ids: Vec<&str> =
+                    version.dependencies.iter().map(|r| r.id.as_str()).collect();
+                manifest_ids.sort_unstable();
+                index_ids.sort_unstable();
+                manifest_ids != index_ids
+            }
+        } else {
+            self.requires != version.requires
+        };
         let differs = self.id.as_ref().is_some_and(|id| *id != project.id)
             || self.version.as_ref().is_some_and(|v| *v != version.version)
             || self.api != version.api
@@ -863,7 +1029,7 @@ impl Facts {
             || caps != listed
             || !version.capabilities.unknown().is_empty()
             || self.game.as_ref().is_some_and(|g| *g != version.game)
-            || self.requires != version.requires;
+            || deps_differ;
         if !differs {
             return Ok(());
         }
@@ -889,6 +1055,21 @@ impl Facts {
     }
 }
 
+/// Required (non-optional) dependencies from a mod's `horizon-mod.toml`, in sorted key order:
+/// each one's declared version requirement, unpinned (no file hash).
+pub(crate) fn manifest_requirements(manifest: &crate::manifest::Manifest) -> Vec<Requirement> {
+    manifest
+        .dependencies
+        .iter()
+        .filter(|(_, dep)| !dep.details().optional)
+        .map(|(id, dep)| Requirement {
+            id: id.clone(),
+            version: dep.details().version.to_string(),
+            sha256: String::new(),
+        })
+        .collect()
+}
+
 /// Reads and checks a file as its kind: a mod's manifest and content, a
 /// modpack's manifest and overrides, a resource pack's `pack.mcmeta` and
 /// paths, a shader pack's `horizon_shader_api::check` (the game's own). Kinds
@@ -909,6 +1090,7 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
             }
             let m = package.manifest;
             crate::Content::read(path, &m)?;
+            let dependencies = manifest_requirements(&m);
             Ok(Facts {
                 capabilities: m.capabilities,
                 id: Some(m.id),
@@ -916,6 +1098,8 @@ pub fn inspect(kind: &Kind, path: &Path) -> Result<Facts, String> {
                 api: m.api,
                 side: Some(m.side),
                 license: m.license,
+                dependencies,
+                jars: m.jar,
                 ..Facts::default()
             })
         }

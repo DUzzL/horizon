@@ -675,7 +675,9 @@ pub use staged::{MODS_STAGE, mob_turn, staged_mods};
 /// Generate the dispatch test fixture without preventing xtask from filling new placeholders.
 #[doc(hidden)]
 pub fn generate_test_hooks(root: &Path, out_dir: &Path) -> Result<(), String> {
-    build::track(root, true)?;
+    // The fixture reads what `sources` reads: the native-hook files, widened
+    // by `track` itself if a named hook ever lives outside them.
+    build::track(root, false)?;
     dispatch_fixtures::generate(root, out_dir)?;
     // These fixtures deliberately substitute dispatch-only stub values for API
     // types. Encoding is exercised by the real mod_api's Wire tests, not stubs.
@@ -769,7 +771,7 @@ mod tests {
             host_param(&level, Some(true), false),
             param("&mut dyn LevelRandomHost", "self")
         );
-        let ticks = "&mut super::mod_api_host::LevelTicks { level: self, ticks }";
+        let ticks = "&mut super::mod_api_host::LevelTicks::new(self, ticks)";
         assert_eq!(
             host_param(&level, Some(false), true),
             param("&mut dyn LevelTicksHost", ticks)
@@ -777,6 +779,14 @@ mod tests {
         assert_eq!(
             host_param(&level, Some(true), true),
             param("&mut dyn LevelWriteHost", ticks)
+        );
+        let level_view = Hook::sample(
+            "horizon_client::game::native_hooks::base::LevelView<'_>::native_can_survive",
+            Side::Server,
+        );
+        assert_eq!(
+            host_param(&level_view, Some(false), false),
+            param("&dyn LevelHost", "self")
         );
         assert_eq!(host_param(&level, None, false), None);
         let level_both = Hook {
@@ -787,6 +797,21 @@ mod tests {
             host_param(&level_both, Some(false), false),
             param("LevelSide", "super::mod_api_host::level_side(self)")
         );
+        let level_both_read = Hook {
+            host: Some(HostAccess::Read),
+            ..level_both.clone()
+        };
+        super::host_param::validate(&level_both_read, "test", true, Some(false), false).unwrap();
+        assert_eq!(
+            host_param(&level_both_read, Some(false), false),
+            param("&dyn LevelHost", "self")
+        );
+        for (mutable, ticks) in [(Some(true), false), (Some(false), true)] {
+            assert!(
+                super::host_param::validate(&level_both_read, "test", true, mutable, ticks)
+                    .is_err()
+            );
+        }
         for (mutable, ticks) in [(Some(true), false), (Some(false), true)] {
             assert!(
                 super::host_param::validate(&level_both, "test", true, mutable, ticks).is_err()

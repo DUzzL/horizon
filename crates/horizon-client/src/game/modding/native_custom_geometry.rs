@@ -60,6 +60,7 @@ impl Game<'_> {
     }
     /// One view's geometry, the last view's gone first. `title` views draw no world: the
     /// title and connect screens have no mod geometry, so none outlives leaving a world.
+    /// Returns the view's native gizmos separately to keep their original line pass.
     pub(super) fn fill_world_geometry(
         &mut self,
         title: bool,
@@ -68,15 +69,16 @@ impl Game<'_> {
         alpha: f64,
         draw: &mut WorldGeometry,
         entities: &mut Vec<Vertex>,
-    ) {
+    ) -> horizon_client::gizmos::Gizmos {
         let white = self.gui.atlas.sprites["horizon/white"];
         draw.reset(
             camera,
             view,
             [(white.u0 + white.u1) * 0.5, (white.v0 + white.v1) * 0.5],
         );
+        let builtin = self.debug_entry("entity_hitboxes");
         if title {
-            return;
+            return self.debug_gizmos(alpha as f32, camera, builtin);
         }
         draw.set_model_cut(entities.len() as u32);
         // Seconds of game time, wrapping every hour (72,000 ticks) so f32 keeps sub-tick steps.
@@ -92,11 +94,42 @@ impl Game<'_> {
         draw.begin_stage(*last);
         self.native_submit_custom_geometry(&view, draw);
         self.follow_debug_selection();
+        let control = mod_api::DebugRendererControl::new(builtin);
+        let hitboxes = ((builtin || !self.debug_renderers.is_empty())
+            && mod_api::__private::enabled_listened(mod_api::HookId::DebugRendererView))
+        .then(|| {
+            let mut hitboxes = std::mem::take(&mut self.debug_hitboxes);
+            self.native_debug_hitboxes(alpha as f32, &mut hitboxes);
+            hitboxes
+        });
+        if builtin && let Some(hitboxes) = &hitboxes {
+            self.native_debug_renderer_view(
+                mod_api::ENTITY_HITBOX_RENDERER,
+                &view,
+                draw,
+                hitboxes,
+                &control,
+            );
+        }
+        let custom = mod_api::DebugRendererControl::new(false);
         for id in &self.debug_renderers {
             self.native_debug_renderer_draw(id, &view, draw);
+            if let Some(hitboxes) = &hitboxes {
+                self.native_debug_renderer_view(id, &view, draw, hitboxes, &custom);
+            }
         }
         self.native_render_level_stage(*last, &view, draw);
         self.commit_model_instances(draw, DVec3::from(camera), entities);
+        let gizmos = self.debug_gizmos(
+            alpha as f32,
+            camera,
+            builtin && !control.builtin_cancelled(),
+        );
+        if let Some(mut hitboxes) = hitboxes {
+            hitboxes.clear();
+            self.debug_hitboxes = hitboxes;
+        }
+        gizmos
     }
     /// Submit unlit ARGB world lines atomically. Invalid coordinates or widths,
     /// or a batch exceeding the view's fixed capacity, leave the batch unchanged.
@@ -206,6 +239,44 @@ impl Game<'_> {
             .map_err(PipelineDrawError::Pipeline)?;
         draw.pipeline_quads(slot, quads)
     }
+    /// Queue one draw of a mod pipeline over the whole view, or refuse it: the handle is checked
+    /// against the published pipelines, then the view's room for one quad.
+    pub(super) fn native_world_draw_pipeline_screen(
+        &self,
+        draw: &mut WorldGeometry,
+        pipeline: RenderPipelineRef,
+    ) -> Result<(), PipelineDrawError> {
+        let slot = self
+            .pack
+            .render
+            .mod_pipelines
+            .slot(pipeline)
+            .map_err(PipelineDrawError::Pipeline)?;
+        draw.pipeline_screen(slot)
+    }
+    /// Queue a write into a mod pipeline's buffer, or refuse it whole: the handle is checked
+    /// against the published pipelines, the place and range against its buffers.
+    pub(super) fn native_world_draw_write_pipeline_buffer(
+        &self,
+        draw: &mut WorldGeometry,
+        pipeline: RenderPipelineRef,
+        buffer: u32,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), PipelineDrawError> {
+        let pipelines = &self.pack.render.mod_pipelines;
+        let slot = pipelines
+            .slot(pipeline)
+            .map_err(PipelineDrawError::Pipeline)?;
+        let Some(built) = pipelines.built()[slot as usize].as_ref() else {
+            return Err(PipelineDrawError::Pipeline(mod_api::RenderPipelineError::Invalid));
+        };
+        draw.write_pipeline_buffer(slot, &built.buffers, buffer, offset, bytes)?;
+        // Kept as it is queued, so a frame that never prepares it loses nothing.
+        let size = built.buffers[buffer as usize];
+        horizon_client::gfx::mod_pipelines::keep_write(&built.id, buffer, size, offset, bytes);
+        Ok(())
+    }
     /// Queued counts and fixed capacities, shared by both depth modes and all listeners.
     /// Capacity is allocated during setup, never grown during submission.
     pub(super) fn native_world_draw_usage(&self, draw: &WorldGeometry) -> WorldDrawUsage {
@@ -248,8 +319,7 @@ impl Game<'_> {
             return Err(InstanceError::Model(mod_api::ModelError::StaleModel));
         }
         let slot = self
-            .standalone_geometry
-            .instance_slot(fields.slot)
+            .resolve_instance_slot(fields.slot)
             .ok_or(InstanceError::Model(mod_api::ModelError::UnknownModel))?;
         let uploaded = self
             .renderer
@@ -257,12 +327,14 @@ impl Game<'_> {
             .and_then(|renderer| renderer.prepared_generation());
         #[cfg(test)]
         let uploaded = uploaded.or_else(horizon_client::gfx::test_prepared_generation);
-        let gpu = super::native_block_entity_draw::prepared_route(
-            self.pack_ids.is_some(),
-            !self.native_shaders.picked.is_empty(),
-            uploaded,
-            fields.generation,
-        );
+        let gpu = !slot.translucent
+            && !slot.block_state
+            && super::native_block_entity_draw::prepared_route(
+                self.pack_ids.is_some(),
+                !self.native_shaders.picked.is_empty(),
+                uploaded,
+                fields.generation,
+            );
         let mut staged = self.prepared_model_draws.borrow_mut();
         let start = staged.len();
         let mut gpu_left = if gpu {
@@ -279,14 +351,23 @@ impl Game<'_> {
             ModelBatch {
                 slot: fields.slot,
                 generation: fields.generation,
-                translucent: slot.translucent,
                 bounds: slot.bounds,
             },
             instances,
             self.view_frustum.as_ref(),
             |index, copy| {
-                if copy.overlay != 0 || gpu_left == 0 {
-                    return false;
+                if slot.block_state || slot.translucent || (copy.color >> 24) < 0xff {
+                    return self
+                        .visit_terrain_copy(copy, camera, |_| {})
+                        .then_some(false)
+                        .ok_or(InstanceError::TerrainRefused);
+                }
+                if copy.overlay != 0
+                    || copy.color != u32::MAX
+                    || copy.hidden_faces != 0
+                    || gpu_left == 0
+                {
+                    return Ok(false);
                 }
                 gpu_left -= 1;
                 let instance = if let Some(records) = cached {
@@ -313,7 +394,7 @@ impl Game<'_> {
                     slot: copy.slot,
                     instance,
                 });
-                true
+                Ok(true)
             },
         );
         if result.is_err() {
@@ -321,8 +402,68 @@ impl Game<'_> {
         }
         result
     }
-    /// Bake copies the instance route could not take onto the entity stream, where a pack
-    /// draws them as block entities (`mark_model_copies`), one run per overlay.
+    fn visit_terrain_copy(
+        &self,
+        copy: &world_geometry::ModelCopy,
+        camera: DVec3,
+        mut emit: impl FnMut(Vertex),
+    ) -> bool {
+        use horizon_client::{overlay, terrain_model};
+        let shift = (DVec3::from(copy.origin) - camera).as_vec3();
+        let pose = Mat4::from_translation(shift) * world_geometry::row_major_3x4(copy.transform);
+        let options = terrain_model::NativeModelRenderOptions {
+            tint: copy.tint & 0xFF_FFFF,
+            color: copy.color,
+            hidden_faces: copy.hidden_faces,
+            ..Default::default()
+        };
+        let layers = &self.pack.render.sprite_layers;
+        let sprite = |name: &str| {
+            layers
+                .get(name)
+                .or_else(|| layers.get(name.strip_prefix("minecraft:")?))
+                .copied()
+        };
+        let flash = match copy.overlay {
+            1 => u32::from(255 - overlay::HURT_TEXEL[3]) << 16,
+            code if code > overlay::WHITE => {
+                (1 << 24) | (u32::from(255 - overlay::white_alpha(code - overlay::WHITE)) << 16)
+            }
+            _ => 0,
+        };
+        let mut visit = |faces: &[horizon_client::models::catalog::BakedFace]| {
+            terrain_model::visit_model(
+                faces,
+                pose,
+                copy.light,
+                options,
+                &sprite,
+                |face, mut vertex| {
+                    if face.quad.tint_index >= 0 && copy.tint >> 24 < 255 {
+                        let alpha = (vertex.color >> 24) * (copy.tint >> 24) / 255;
+                        vertex.color = (vertex.color & 0x00ff_ffff) | (alpha << 24);
+                    }
+                    vertex.light |= flash;
+                    emit(vertex);
+                },
+            )
+        };
+        if let Some(state) = super::native_block_entity_draw::block_state_from_slot(copy.slot) {
+            self.standalone_geometry
+                .with_block_state_faces(state, visit)
+                .unwrap_or(false)
+        } else {
+            self.pack
+                .render
+                .model_catalog
+                .model_by_slot(copy.slot)
+                .is_some_and(|model| visit(&model.faces))
+        }
+    }
+
+    /// Bake copies the instance route could not take onto the entity stream: opaque standalone
+    /// copies through the block-entity path (`mark_model_copies`, one run per overlay), then
+    /// translucent copies and block-state models through `visit_terrain_copy`.
     pub(super) fn commit_model_instances(
         &mut self,
         draw: &mut WorldGeometry,
@@ -330,8 +471,16 @@ impl Game<'_> {
         entities: &mut Vec<Vertex>,
     ) {
         let mut run_overlay = None;
+        let mut has_terrain_copies = false;
         for index in 0..draw.copy_count() {
             let copy = draw.copy(index);
+            let Some(slot) = self.resolve_instance_slot(copy.slot) else {
+                continue;
+            };
+            if slot.block_state || slot.translucent || (copy.color >> 24) < 0xff {
+                has_terrain_copies = true;
+                continue;
+            }
             let Some(faces) = self.standalone_geometry.faces(copy.slot) else {
                 continue;
             };
@@ -340,8 +489,11 @@ impl Game<'_> {
                 run_overlay = Some(copy.overlay);
                 self.mark_model_copies(start);
             }
+            let visible = faces
+                .iter()
+                .filter(|face| !face.is_hidden(copy.hidden_faces));
             super::minecarts::emit_model_faces(
-                faces.iter().copied().map(|face| (face, copy.light)),
+                visible.clone().copied().map(|face| (face, copy.light)),
                 world_geometry::row_major_3x4(copy.transform),
                 true,
                 |index| (index >= 0).then_some(copy.tint & 0xFF_FFFF),
@@ -355,7 +507,28 @@ impl Game<'_> {
                     vertex.layer = copy.overlay;
                 }
             }
-            super::minecarts::scale_tint_alpha(&mut entities[start..], faces, copy.tint);
+            super::minecarts::scale_tint_alpha(&mut entities[start..], visible, copy.tint);
+            if copy.color != u32::MAX {
+                let abgr = (copy.color & 0xFF00_FF00)
+                    | ((copy.color >> 16) & 0xFF)
+                    | ((copy.color & 0xFF) << 16);
+                for vertex in &mut entities[start..] {
+                    vertex.color = horizon_client::hud_layout::multiply(vertex.color, abgr);
+                }
+            }
+        }
+        if has_terrain_copies {
+            for index in 0..draw.copy_count() {
+                let copy = draw.copy(index);
+                let Some(slot) = self.resolve_instance_slot(copy.slot) else {
+                    continue;
+                };
+                if !slot.block_state && !slot.translucent && (copy.color >> 24) == 0xff {
+                    continue;
+                }
+                let drawn = self.visit_terrain_copy(&copy, camera, |vertex| entities.push(vertex));
+                debug_assert!(drawn, "validated terrain copy");
+            }
         }
         draw.clear_copies();
     }
@@ -509,7 +682,8 @@ mod tests {
             let glass = game
                 .native_model(&Identifier::parse("minecraft:block/glass").unwrap())
                 .unwrap();
-            assert_eq!(game.create_group(glass, 1), Err(GroupError::Translucent));
+            let glass_group = game.create_group(glass, 1).unwrap();
+            glass_group.destroy(game).unwrap();
             let group = game.create_group(model, 8).unwrap();
             let near = ModelInstance::at([0.0; 3], 0xFF80_C040);
             let far = ModelInstance::at([40.0, 0.0, 0.0], 0xFFFF_FFFF);
@@ -1446,6 +1620,104 @@ mod tests {
                 Err(DrawError::NonFinite)
             );
             assert_eq!(draw.usage(), before);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn drawn_models_support_color_hidden_faces_translucency_and_block_state_lookup() {
+        use horizon_world::registry::BlockStateId;
+        use mod_api::{ModelError, TerrainModelOptions};
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let registry = game.pack.assets.registry;
+            let stone_id = registry.default_state("minecraft:stone").unwrap();
+            let stained_glass_id = registry
+                .default_state("minecraft:red_stained_glass")
+                .unwrap();
+
+            // Unknown block state is refused.
+            assert_eq!(
+                game.native_block_state_model(BlockStateId(u32::MAX)),
+                Err(ModelError::UnknownModel)
+            );
+            let stone = game.native_block_state_model(stone_id).unwrap();
+            let glass = game.native_block_state_model(stained_glass_id).unwrap();
+
+            // Block state model draws through draw_model_instances with hidden_faces and faded color.
+            let mut draw = WorldGeometry::default();
+            draw.reset([0.0; 3], Mat4::IDENTITY, [0.0; 2]);
+            let full = ModelInstance::at([1.0, 2.0, 3.0], 0xFFFF_FFFF);
+            let mut hidden_two = full.with_hidden_faces(0b00_0011).with_color(0x80FF_8040);
+            hidden_two.overlay.hurt = true;
+            context(game, &mut draw)
+                .draw_model_instances(stone, &[full])
+                .unwrap();
+            let mut full_verts = Vec::new();
+            game.commit_model_instances(&mut draw, DVec3::ZERO, &mut full_verts);
+            assert_eq!(full_verts.len(), 6 * 4);
+            assert!(full_verts.iter().all(|v| {
+                (v.layer & 0xffff) == horizon_client::gfx::TERRAIN_MODEL_SOLID_OVERLAY
+            }));
+
+            draw.reset([0.0; 3], Mat4::IDENTITY, [0.0; 2]);
+            context(game, &mut draw)
+                .draw_model_instances(stone, &[hidden_two])
+                .unwrap();
+            let mut faded_verts = Vec::new();
+            game.commit_model_instances(&mut draw, DVec3::ZERO, &mut faded_verts);
+            assert_eq!(faded_verts.len(), 4 * 4);
+            assert!(faded_verts.iter().all(|v| {
+                (v.layer & 0xffff) == horizon_client::gfx::TERRAIN_MODEL_TRANSLUCENT_OVERLAY
+            }));
+            assert_eq!(faded_verts[0].color >> 24, 0x80);
+            assert_eq!(
+                faded_verts[0].light >> 16,
+                255 - u32::from(horizon_client::overlay::HURT_TEXEL[3])
+            );
+
+            // Translucent block state model routes to the translucent terrain material.
+            draw.reset([0.0; 3], Mat4::IDENTITY, [0.0; 2]);
+            context(game, &mut draw)
+                .draw_model_instances(glass, &[full])
+                .unwrap();
+            let mut glass_verts = Vec::new();
+            game.commit_model_instances(&mut draw, DVec3::ZERO, &mut glass_verts);
+            assert!(!glass_verts.is_empty());
+            assert!(glass_verts.iter().all(|v| {
+                (v.layer & 0xffff) == horizon_client::gfx::TERRAIN_MODEL_TRANSLUCENT_OVERLAY
+            }));
+
+            // Block state model also draws through terrain_model.
+            let mut be_draw = super::super::native_block_entity_draw::BlockEntityDraw::posed(
+                0.0,
+                0,
+                0xF0F0,
+                [0; 3],
+                Mat4::IDENTITY,
+                (Vec3::Y, Vec3::Y),
+                Vec::new(),
+            );
+            game.native_draw_terrain_model(
+                &mut be_draw,
+                stone,
+                TerrainModelOptions::default(),
+                0x80FF_FFFF,
+            )
+            .unwrap();
+            assert_eq!(be_draw.vertices_mut().len(), 6 * 4);
+            assert!(be_draw.vertices_mut().iter().all(|v| {
+                (v.layer & 0xffff) == horizon_client::gfx::TERRAIN_MODEL_TRANSLUCENT_OVERLAY
+            }));
+
+            // Unlit applies to block-state models drawn through native_draw_model.
+            be_draw.vertices_mut().clear();
+            game.native_draw_unlit(&mut be_draw, true);
+            game.native_draw_model(&mut be_draw, stone, u32::MAX)
+                .unwrap();
+            assert_eq!(be_draw.vertices_mut().len(), 6 * 4);
+            assert!(be_draw.vertices_mut().iter().all(|v| {
+                v.light == horizon_client::mobs::render::FULL_BRIGHT && v.normal == [0; 4]
+            }));
         });
     }
 }

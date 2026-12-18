@@ -11,6 +11,8 @@ mod friction_tests;
 mod lifetime_tests;
 #[cfg(test)]
 mod paddle_sound_tests;
+#[cfg(test)]
+mod rider_fall_tests;
 mod placement;
 pub(super) use placement::OutlineFluidRay;
 
@@ -49,16 +51,29 @@ fn paddle_push(yaw: f32, acceleration: f32) -> (f64, f64) {
 fn powder_snow_stuck() -> Vec3 {
     Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
 }
-/// The cells a box reaches into (deflated by 1e-5, as `Entity.checkInsideBlocks` does),
-/// in x, y, z order.
-fn reached_cells(bounds: Aabb, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+/// The inclusive cell ranges touched by `Entity.checkInsideBlocks`.
+fn cell_ranges(bounds: Aabb) -> [std::ops::RangeInclusive<i32>; 3] {
     let e = f64::from(1.0e-5_f32);
     let bounds = bounds.deflate(Vec3::new(e, e, e));
-    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+    let lo = bounds.min_position().components();
+    let hi = bounds.max_position().components();
+    std::array::from_fn(|i| lo[i].floor() as i32..=hi[i].floor() as i32)
+}
+
+/// The two endpoint boxes overlap. Excluding the first box by coordinate
+/// keeps the second scan linear even for a listener's 32-block-wide boat.
+fn outside_cells(bounds: Aabb) -> impl Fn([i32; 3]) -> bool {
+    let [xs, ys, zs] = cell_ranges(bounds);
+    move |[x, y, z]| !xs.contains(&x) || !ys.contains(&y) || !zs.contains(&z)
+}
+
+/// Reached cells in x, y, z order.
+fn reached_cells(bounds: Aabb, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+    let [xs, ys, zs] = cell_ranges(bounds);
     let mut cells = Vec::new();
-    for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-        for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-            for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+    for x in xs {
+        for y in ys.clone() {
+            for z in zs.clone() {
                 if is([x, y, z]) {
                     cells.push([x, y, z]);
                 }
@@ -418,21 +433,11 @@ impl Game<'_> {
             && b.status != Status::OnLand
         {
             // getY(1.0): the top of its box.
-            b.water_level = b.position.y + HEIGHT;
+            let height = b.height();
+            b.water_level = b.position.y + f64::from(height);
             // getWaterLevelAbove() - getBbHeight(): a float subtraction.
-            let target = f64::from(self.water_level_above(&b) - HEIGHT as f32) + 0.101;
-            let moved = Aabb::new(
-                Vec3::new(
-                    b.bounds().min_position().x,
-                    target,
-                    b.bounds().min_position().z,
-                ),
-                Vec3::new(
-                    b.bounds().max_position().x,
-                    target + HEIGHT,
-                    b.bounds().max_position().z,
-                ),
-            );
+            let target = f64::from(self.water_level_above(&b) - height) + 0.101;
+            let moved = b.bounds_for(Vec3::new(b.position.x, target, b.position.z));
             if scene.unobstructed(moved).unwrap_or(false) {
                 b.position.y = target;
                 b.velocity.y = 0.0;
@@ -441,7 +446,7 @@ impl Game<'_> {
         } else {
             match b.status {
                 Status::InWater => {
-                    buoyancy = (b.water_level - b.position.y) / HEIGHT;
+                    buoyancy = (b.water_level - b.position.y) / f64::from(b.height());
                     inv_friction = 0.9;
                 }
                 Status::UnderFlowingWater => {
@@ -510,14 +515,16 @@ impl Game<'_> {
             movement,
         );
         let movement = gate.delta();
-        if let Ok(moved) = horizon_client::move_gate::entities_resolve(
-            &mut gate,
-            &mut scene,
-            b.bounds(),
-            movement,
-            0.0,
-            b.on_ground,
-        ) {
+        if !gate.skipped()
+            && let Ok(moved) = horizon_client::move_gate::entities_resolve(
+                &mut gate,
+                &mut scene,
+                self.client_boat_bounds(&b),
+                movement,
+                0.0,
+                b.on_ground,
+            )
+        {
             // A step the collisions cut to under sqrt(1e-7) is dropped; the rest of the
             // move's effects still run.
             if horizon_client::entities::move_applies(movement, moved) {
@@ -526,6 +533,15 @@ impl Game<'_> {
             }
             let vertical_collision = moved.y != movement.y;
             b.on_ground = movement.y < 0.0 && vertical_collision;
+            horizon_client::entities::check_body_support(
+                &mut scene.blocks,
+                b.position,
+                self.client_boat_bounds(&b),
+                b.on_ground,
+                Some(moved),
+                None,
+                &mut b.support,
+            );
             // checkFallDamage saves lastYd before the collisions below zero it.
             b.last_yd = b.velocity.y;
             b.fall_distance = self.boat_fall(&b, moved.y);
@@ -548,7 +564,7 @@ impl Game<'_> {
             self.world_movement(),
             &self.loop_context,
             b.position,
-            None,
+            b.support.supporting_block,
         );
         b.velocity = horizon_world::entity_move::scale_by_block_speed(b.velocity, factor);
         Self::tick_boat_paddles(&mut b, &mut self.audio, self.remote.is_none());
@@ -609,6 +625,7 @@ impl Game<'_> {
     }
     /// Every boat but the ridden one (which ticks with its rider).
     pub(super) fn tick_boats(&mut self) {
+        self.native_boat_sizes();
         self.vehicles_ticking(true);
         self.tick_boats_now();
         self.vehicles_ticking(false);
@@ -773,11 +790,11 @@ impl Game<'_> {
     /// `Entity.canSimulateMovement`: for a boat (`AUTHORITATIVE_SIDE`) a
     /// server leaves the boat its player drives to that player's client, and a
     /// client moves only the boat its player drives.
-    fn boat_can_simulate_movement(&self, id: u32) -> bool {
+    pub(super) fn boat_can_simulate_movement(&self, id: u32) -> bool {
         if self.remote.is_some() {
             self.controls_boat(id)
         } else {
-            !self.guest_vehicles().contains(&id)
+            !self.guest_rides(id)
         }
     }
     /// `AbstractBoat.tick`: `status = getStatus()` for a boat this window
@@ -786,6 +803,7 @@ impl Game<'_> {
     pub(super) fn refresh_boat_status(&mut self, i: usize) {
         let b = &self.boats[i];
         let mut probe = Boat::new(b.id, b.wood.clone(), b.position, b.yaw);
+        probe.size_answer = b.size_answer;
         let status = self.boat_status(&mut probe);
         self.boats.update(i, |b| b.status = status);
         // `oldStatus = status` runs on every boat, so the next tick has one.
@@ -878,10 +896,13 @@ impl Game<'_> {
             self.boat_bubble_splash(i);
         }
         let (id, p) = (self.boats[i].id, self.boats[i].position);
-        // Entity.gameEvent(SPLASH, getControllingPassenger()): the window's
-        // own player when it drives the boat.
+        // Entity.gameEvent(SPLASH, getControllingPassenger()): whoever drives
+        // the boat, the window's own player or a guest (its first player
+        // passenger); a mob or an empty boat has no controlling passenger.
         let ctx = if self.riding == Some(id) && self.player.is_some() {
             self.player_context(None)
+        } else if let Some(ctx) = self.boat_guest_driver_context(id) {
+            ctx
         } else {
             self.who_context(None, None)
         };
@@ -968,11 +989,10 @@ impl Game<'_> {
     fn boat_reached_cells(&self, b: &Boat, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
         let mut cells = reached_cells(b.bounds(), &is);
         if b.previous != b.position {
-            for p in reached_cells(Boat::bounds_at(b.previous), &is) {
-                if !cells.contains(&p) {
-                    cells.push(p);
-                }
-            }
+            let outside = outside_cells(b.bounds());
+            cells.extend(reached_cells(b.bounds_for(b.previous), |p| {
+                outside(p) && is(p)
+            }));
         }
         cells
     }
@@ -982,14 +1002,10 @@ impl Game<'_> {
     fn boat_stuck_in_blocks(&self, b: &mut Boat) {
         // `forEachBlockIntersectedBetween` visits the box before the move first and the box
         // after it last, so a block the boat moves into wins over one it leaves.
-        let mut cells = Vec::new();
+        let start = b.bounds_for(b.previous);
+        let mut cells = reached_cells(start, |_| true);
         if b.previous != b.position {
-            cells.extend(reached_cells(Boat::bounds_at(b.previous), |_| true));
-        }
-        for cell in reached_cells(b.bounds(), |_| true) {
-            if !cells.contains(&cell) {
-                cells.push(cell);
-            }
+            cells.extend(reached_cells(b.bounds(), outside_cells(start)));
         }
         for cell in cells {
             let name = &*self
@@ -1039,7 +1055,7 @@ impl Game<'_> {
     /// cleared. True when the fire broke it.
     fn boat_fire_passes(&mut self, i: usize) -> bool {
         let b = &self.boats[i];
-        let mut steps = vec![Boat::bounds_at(b.previous)];
+        let mut steps = vec![b.bounds_for(b.previous)];
         if b.previous != b.position {
             steps.push(b.bounds());
         }
@@ -1065,9 +1081,12 @@ impl Game<'_> {
                 original,
             );
             let mut in_snow = false;
+            let outside = outside_cells(steps[0]);
             let mut seen = Vec::new();
             for (step, &bounds) in steps.iter().enumerate() {
-                let cells = reached_cells(bounds, |p| !seen.contains(&p));
+                let cells = reached_cells(bounds, |p| {
+                    !seen.contains(&p) && (step == 0 || outside(p))
+                });
                 seen.extend_from_slice(&cells);
                 let fires: Vec<f32> = cells
                     .iter()
@@ -1112,7 +1131,7 @@ impl Game<'_> {
                         .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
                 {
                     for &cell in &snow {
-                        self.powder_snow_melt(BlockPos::new(cell[0], cell[1], cell[2]));
+                        self.powder_snow_melt_nonplayer(BlockPos::new(cell[0], cell[1], cell[2]));
                     }
                 }
                 if water || !snow.is_empty() {
@@ -1375,13 +1394,13 @@ impl Game<'_> {
     }
     pub(super) fn boat_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
         for (i, b) in self.boats.iter().enumerate() {
             if self.same_camera_vehicle_chain(b.id) {
                 continue;
             }
-            let bb = b.bounds();
+            let bb = self.client_boat_bounds(b);
             let (lo, hi) = (bb.min_position(), bb.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -1560,6 +1579,7 @@ impl Game<'_> {
         if damage > 0.0
             && let Some(destroyed) = hurt
         {
+            self.set_player_hurt_target(None);
             let (knockback, _) =
                 self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), scale);
             if knockback > 0.0 {
@@ -1672,7 +1692,6 @@ impl Game<'_> {
             }
             if self
                 .with_destroying_vehicle(super::commands::Target::Boat(id), |game| {
-                    game.dismount_destroyed_vehicle_players(id);
                     if let Some(i) = game.boats.iter().position(|boat| boat.id == id) {
                         game.eject_boat_mobs(i, true);
                     }
@@ -1729,10 +1748,12 @@ impl Game<'_> {
         Some(destroyed)
     }
     /// AbstractBoatRenderer.
-    pub(super) fn boat_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
-        if self.boats.is_empty() {
-            return;
-        }
+    pub(super) fn boat_geometry<'a>(
+        &'a self,
+        camera: glam::DVec3,
+        alpha: f64,
+        sprite: &'a mut String,
+    ) -> impl FnMut(&Boat, &mut Vec<Vertex>) + 'a {
         let a = alpha as f32;
         let range = super::entity_culling::default_range(
             glam::DVec3::new(WIDTH, HEIGHT, WIDTH),
@@ -1740,22 +1761,21 @@ impl Game<'_> {
         );
         let mut poses = Poses::pooled();
         let mut patch_poses = Option::<horizon_client::mobs::anim::PooledPoses>::None;
-        let mut sprite = String::with_capacity(32);
-        for b in &self.boats {
+        move |b, out| {
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(b.id) {
-                continue;
+                return;
             }
             // EntityRenderer.shouldRender.
             let (previous, position) = (at(b.previous), at(b.position));
             let Some(sight) = self.standing_entity_sight(
                 camera, previous, position, alpha, WIDTH, HEIGHT, range, 0.0,
             ) else {
-                continue;
+                return;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(b, alpha));
             if culling.hides_entity() {
-                continue;
+                return;
             }
             let entity_start = out.len();
             self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(b.id));
@@ -1765,7 +1785,7 @@ impl Game<'_> {
                 &self.boat_models.models
             };
             let Some(model) = models.get(&*b.wood) else {
-                continue;
+                return;
             };
             sprite.clear();
             sprite.push_str(if b.chest {
@@ -1781,8 +1801,11 @@ impl Game<'_> {
                 .get(sprite.as_str())
                 .map(|r| [r.u0, r.v0, r.u1, r.v1])
             else {
-                continue;
+                return;
             };
+            sprite.clear();
+            b.write_entity_type(sprite);
+            self.mark_entity(entity_start, sprite);
             let p = glam::DVec3::new(
                 b.previous.x + (b.position.x - b.previous.x) * alpha,
                 b.previous.y + (b.position.y - b.previous.y) * alpha,
@@ -1872,6 +1895,7 @@ impl Game<'_> {
                 );
             }
             self.finish_lit_entity(culling, b, out, entity_start);
+            self.lit_entity(entity_start..out.len());
         }
     }
 }
@@ -2043,6 +2067,84 @@ mod tests {
             }
             assert_eq!(fired, vec![(60, down), (120, down)]);
         }
+    }
+
+    /// `AbstractBoat.onAboveBubbleColumn`: the SPLASH game event's source is
+    /// `getControllingPassenger()` — the guest who drives the boat, the
+    /// window player when it drives, and nobody when no player is at the
+    /// reins (a mob-driven or empty boat reads the same null).
+    #[test]
+    #[ignore = "daily"]
+    fn a_bubble_column_splash_names_whoever_drives_the_boat() {
+        use horizon_client::mobs::Who;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            crate::game::native_entity_refs::tests::bind_local_player(game, 50, 0x5eed);
+            game.lan_acting = Some(3);
+            game.lan_acting_name = Some("Driver".into());
+            crate::game::native_entity_refs::tests::bind_acting_guest(game);
+            // The common server tick: nobody is acting.
+            game.lan_acting = None;
+            game.lan_acting_entity = None;
+            game.lan_acting_uuid = None;
+            game.lan_acting_name = None;
+            game.boats.push(Boat::new(7, "oak".into(), Vec3::new(1.5, 200.0, 1.5), 0.0));
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.vehicle = Some(7);
+                g.vehicle_order = 1;
+            });
+            assert_eq!(
+                game.guest_entity_by_uuid(horizon_client::lan::playerdata::uuid_ints(0x5eed)),
+                Some(50),
+                "the guest driver's UUID resolves to its entity for the hook cause"
+            );
+
+            // The actor of the first splash the roll brings up (the roll is
+            // one in a hundred a tick).
+            fn splash_actor(game: &mut Game<'_>) -> Option<Option<horizon_client::mobs::Who>> {
+                crate::game::sculk::TEST_POSTED_EVENTS
+                    .with(|e| *e.borrow_mut() = Some(Vec::new()));
+                let mut found = None;
+                for _ in 0..20_000 {
+                    game.boat_above_bubble_column(0, false);
+                    found = crate::game::sculk::TEST_POSTED_EVENTS.with(|e| {
+                        e.borrow()
+                            .as_ref()
+                            .and_then(|events| {
+                                events
+                                    .iter()
+                                    .find(|(event, _, _)| *event == "minecraft:splash")
+                                    .map(|(_, _, actor)| *actor)
+                            })
+                    });
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                crate::game::sculk::TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = None);
+                found
+            }
+
+            assert_eq!(
+                splash_actor(game),
+                Some(Some(Who::Player)),
+                "a guest driving the boat is the splash's source"
+            );
+            game.riding = Some(7);
+            assert_eq!(
+                splash_actor(game),
+                Some(Some(Who::Player)),
+                "the window player driving the boat stays its source"
+            );
+            game.riding = None;
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| g.vehicle = None);
+            assert_eq!(
+                splash_actor(game),
+                Some(None),
+                "no player at the reins: the splash has no source"
+            );
+        });
     }
 
     /// Leaving the column resets the time: nothing fires, and a boat with no

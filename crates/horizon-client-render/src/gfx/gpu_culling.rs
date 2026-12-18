@@ -827,9 +827,16 @@ impl Records {
     /// world grew give their room back (#19332).
     pub fn release(&mut self) {
         self.clear();
+        self.shrink_to_fit();
+    }
+    /// Gives back the capacity a larger view grew the tables to but the
+    /// records that left no longer use (`Renderer::release_settled_memory`,
+    /// #19332): live records keep their ids.
+    pub fn shrink_to_fit(&mut self) {
         self.records.shrink_to_fit();
         self.free.shrink_to_fit();
         self.page_sections.shrink_to_fit();
+        self.dirty.shrink_to_fit();
     }
     /// The sections with a record.
     #[cfg(any(test, debug_assertions))]
@@ -2193,6 +2200,7 @@ mod tests {
                 &naga::back::hlsl::Options::default(),
                 &naga::back::hlsl::PipelineOptions {
                     entry_point: Some((stage, entry.to_owned())),
+                    multisampled: false,
                 },
             )
             .write(&module, &info, None)
@@ -2225,13 +2233,18 @@ mod tests {
             return;
         };
         if !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return;
         }
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         if !super::super::cull::compute_hiz_supported(&adapter, &device)
             || device.limits().max_storage_buffers_per_shader_stage < 8
         {
-            eprintln!("skipped: adapter lacks compute Hi-Z or 8 compute storage buffers");
+            super::super::test_gpu::skip_or_fail("lacks compute Hi-Z or 8 compute storage buffers");
             return;
         }
         let mut cull = super::super::cull::Cull::try_new(
@@ -2302,6 +2315,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
 
@@ -3299,7 +3313,7 @@ mod tests {
 
     /// `test` on each device here that draws counts with first instances
     /// (`test_gpu::each_adapter`).
-    fn on_each_device(test: impl Fn(&wgpu::Device, &Queue)) {
+    fn on_each_device(mut test: impl FnMut(&wgpu::Device, &Queue)) {
         let mut tested = false;
         for (adapter, name) in crate::gfx::test_gpu::each_adapter() {
             if let Some((device, queue)) = device(&adapter, name) {
@@ -3308,7 +3322,7 @@ mod tests {
             }
         }
         if !tested {
-            eprintln!("no GPU with indirect count draws: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no GPU with indirect count draws");
         }
     }
 
@@ -3723,6 +3737,7 @@ mod tests {
     #[test]
     fn detail_times_both_phases_and_leaves_the_draws_alone() {
         let _gpu = crate::gfx::test_gpu::lock();
+        let mut timed = false;
         on_each_device(|device, queue| {
             let mut rng = Rng(0x1F83_D9AB_FB41_BD6B);
             let (frustum, _) = view(&mut rng);
@@ -3746,6 +3761,7 @@ mod tests {
                 eprintln!("no timestamps or early depth test: skipped");
                 return;
             };
+            timed = true;
             t.set_detail(true);
             let run = |timing: &mut Option<PassTiming>| {
                 let mut gpu = GpuCulling::new(device, Some(wgpu::TextureFormat::Rgba8Unorm))
@@ -3816,6 +3832,10 @@ mod tests {
                 "{passes:?}"
             );
         });
+        crate::gfx::test_gpu::require_any_tested(
+            timed,
+            "no GPU with timestamps and early depth test",
+        );
     }
 
     /// The statistics come back with their frame, in place and from the submit
@@ -4013,6 +4033,7 @@ struct Quad {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {

@@ -316,6 +316,19 @@ fn inherit_dependencies(
     Ok(())
 }
 
+fn relocate_member_paths(
+    table: &mut dyn toml_edit::TableLike,
+    root: &Path,
+    staged: &BTreeMap<PathBuf, PathBuf>,
+    mod_paths: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    // Resolve source paths first. A staged mod path can name a later member
+    // whose directory does not exist yet on a clean build.
+    paths(table, root, staged)?;
+    mod_dependencies(table, mod_paths);
+    Ok(())
+}
+
 // Registry and git mod dependencies must point at the same staged units as path mods.
 fn mod_dependencies(
     table: &mut dyn toml_edit::TableLike,
@@ -365,6 +378,28 @@ fn invalidate_member_outputs(root: &Path, target: &Path, members: &[Member]) -> 
         crate::PackageOutput::prepare_in(root, target, manifest)?;
     }
     Ok(())
+}
+
+fn prepare_group_build(
+    root: &Path,
+    stage: &Path,
+    lock: &Path,
+    mods: &[(&str, &str)],
+    features: &[String],
+    mut cargo: Command,
+    command: &mut Command,
+) -> Result<crate::game_pins::GamePins, String> {
+    let pins = crate::game_pins::GamePins::for_project(root)?;
+    write_changed(&stage.join("Cargo.lock"), pins.seed(lock)?.as_bytes())?;
+    cargo.arg("metadata").current_dir(stage);
+    command.args(["--workspace", "--locked"]);
+    if !features.is_empty() {
+        let features = features.join(",");
+        cargo.args(["--features", &features]);
+        command.args(["--features", &features]);
+    }
+    pins.resolve(cargo, TARGET, mods)?;
+    Ok(pins)
 }
 
 pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
@@ -595,9 +630,8 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
                 }
             }
         }
-        mod_dependencies(cargo.as_table_mut(), &mod_paths);
         cargo.remove("workspace");
-        paths(cargo.as_table_mut(), &member.root, &staged)?;
+        relocate_member_paths(cargo.as_table_mut(), &member.root, &staged, &mod_paths)?;
         if cargo.get("lib").and_then(|l| l.get("path")).is_some() {
             cargo["lib"]["path"] = toml_edit::value(member.lib.to_string_lossy().as_ref());
         }
@@ -630,11 +664,6 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
             .ok_or("no workspace root")?,
     )
     .join("Cargo.lock");
-    if lock.is_file() {
-        copy_file(&lock, &stage.join("Cargo.lock"))?;
-    } else if std::fs::symlink_metadata(stage.join("Cargo.lock")).is_ok() {
-        remove(&stage.join("Cargo.lock"))?;
-    }
     let mut workspace = toml_edit::DocumentMut::new();
     for metadata in &metadatas {
         let directory = Path::new(
@@ -673,14 +702,29 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
     );
     workspace["workspace"]["resolver"] = toml_edit::value("3");
     write_changed(&stage.join("Cargo.toml"), workspace.to_string().as_bytes())?;
+    let mods = members
+        .iter()
+        .map(|m| {
+            (
+                m.package.as_str(),
+                m.manifest["id"].as_str().expect("checked mod id"),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut command = cargo_command("build", "member", &stage, &target, &toolchain)?;
-    command.arg("--workspace").env(
+    command.env(
         "HORIZON_GROUP_WRAPPER",
         serde_json::to_string(&configs).map_err(|e| e.to_string())?,
     );
-    if !features.is_empty() {
-        command.args(["--features", &features.join(",")]);
-    }
+    let pins = prepare_group_build(
+        &root,
+        &stage,
+        &lock,
+        &mods,
+        &features,
+        pinned("cargo"),
+        &mut command,
+    )?;
     if !command.status().map_err(|e| e.to_string())?.success() {
         return Err("Cargo group build failed".into());
     }
@@ -752,7 +796,7 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
     }
     for member in &members {
         // A group member packs no uses table yet, so it counts as made for its build only.
-        crate::pack_into(&member.root, &target, None)?;
+        crate::pack_into(&member.root, &target, None, Some(&pins))?;
     }
     Ok(())
 }
@@ -1237,7 +1281,13 @@ ordinary = { path = "ordinary", default-features = false }
         let mut manifest: toml_edit::DocumentMut = source.parse().unwrap();
         let relocated = root.join("staged/library");
         let staged = BTreeMap::from([(dunce::canonicalize(&library).unwrap(), relocated.clone())]);
-        paths(manifest.as_table_mut(), &root, &staged).unwrap();
+        // The consumer is first in a clean build. Its library has not been staged yet.
+        assert!(!relocated.exists());
+        let mod_paths = BTreeMap::from([
+            ("registry_mod".into(), relocated.clone()),
+            ("git_mod".into(), relocated.clone()),
+        ]);
+        relocate_member_paths(manifest.as_table_mut(), &root, &staged, &mod_paths).unwrap();
         let dependency = &manifest["dependencies"]["renamed"];
         assert_eq!(dependency["path"].as_str(), relocated.to_str());
         assert_eq!(dependency["package"].as_str(), Some("library-package"));
@@ -1255,13 +1305,6 @@ ordinary = { path = "ordinary", default-features = false }
             &manifest["target"]["cfg(target_arch = \"wasm32\")"]["build-dependencies"]["ordinary"];
         assert_eq!(ordinary["path"].as_str(), root.join("ordinary").to_str());
         assert_eq!(ordinary["default-features"].as_bool(), Some(false));
-        mod_dependencies(
-            manifest.as_table_mut(),
-            &BTreeMap::from([
-                ("registry_mod".into(), relocated.clone()),
-                ("git_mod".into(), relocated.clone()),
-            ]),
-        );
         assert_eq!(
             manifest["dependencies"]["registry_mod"]["path"].as_str(),
             relocated.to_str()
@@ -1271,6 +1314,7 @@ ordinary = { path = "ordinary", default-features = false }
             Some("^1.2")
         );
         let git = &manifest["dependencies"]["git_mod"];
+        assert_eq!(git["path"].as_str(), relocated.to_str());
         assert!(git.get("git").is_none());
         assert!(git.get("rev").is_none());
         assert_eq!(git["package"].as_str(), Some("another-library"));
@@ -1327,5 +1371,131 @@ ordinary = { path = "ordinary", default-features = false }
         assert!(!target.join("alpha.hmod").exists());
         assert!(!target.join("beta.hmod").exists());
         assert!(target.join("unrelated.hmod").is_file());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn group_stage_seeds_game_pins_resolves_for_wasm_and_locks_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let mod_root = game.join("mod");
+        let stage = game.join("stage");
+        let write = |path: PathBuf, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let checksum = "a".repeat(64);
+        let pin = |version: &str| {
+            format!(
+                "[[package]]\nname='shared'\nversion='{version}'\nsource='{}'\nchecksum='{checksum}'\n",
+                horizon_addresses::CARGO_CRATES_IO_SOURCE
+            )
+        };
+        write(
+            game.join("Cargo.toml"),
+            "[workspace]\nmembers=['crates/horizon-mod-api']\n",
+        );
+        write(
+            game.join("crates/horizon-mod-api/Cargo.toml"),
+            "[package]\nname='horizon-mod-api'\nversion='0.1.0'\n",
+        );
+        write(game.join("crates/horizon-mod-api/src/lib.rs"), "");
+        write(
+            game.join("Cargo.lock"),
+            &format!("version=4\n{}", pin("0.1.1")),
+        );
+        write(
+            mod_root.join("Cargo.toml"),
+            "[package]\nname='my-mod'\nversion='0.1.0'\n[dependencies]\nhorizon-mod-api={path='../crates/horizon-mod-api'}\n",
+        );
+        write(mod_root.join("src/lib.rs"), "");
+        let mod_lock = mod_root.join("Cargo.lock");
+        let mod_lock_body = format!("version=4\n{}", pin("0.1.2"));
+        write(mod_lock.clone(), &mod_lock_body);
+
+        write(
+            stage.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+        );
+        for (dir, version) in [("vendor/old", "0.1.1"), ("vendor/new", "0.1.2")] {
+            write(
+                stage.join(format!("{dir}/Cargo.toml")),
+                &format!("[package]\nname='shared'\nversion='{version}'\n"),
+            );
+            write(stage.join(format!("{dir}/src/lib.rs")), "");
+            write(
+                stage.join(format!("{dir}/.cargo-checksum.json")),
+                &format!(r#"{{"package":"{checksum}","files":{{}}}}"#),
+            );
+        }
+        write(
+            stage.join("Cargo.toml"),
+            "[workspace]\nmembers=['member']\nresolver='3'\n",
+        );
+        let write_member = |req: &str| {
+            write(
+                stage.join("member/Cargo.toml"),
+                &format!(
+                    "[package]\nname='my-mod'\nversion='0.1.0'\n[dependencies]\nshared='{req}'\n[features]\nopt=[]\n"
+                ),
+            );
+            write(stage.join("member/src/lib.rs"), "");
+        };
+        let cargo_cmd = || {
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_HOME", game.join("cargo-home"))
+                .env("CARGO_ENCODED_RUSTFLAGS", "");
+            cargo
+        };
+
+        write_member("0.1");
+        let mut build_cmd = Command::new(env!("CARGO"));
+        prepare_group_build(
+            &mod_root,
+            &stage,
+            &mod_lock,
+            &[("my-mod", "my_mod")],
+            &["my-mod/opt".into()],
+            cargo_cmd(),
+            &mut build_cmd,
+        )
+        .unwrap();
+        let staged_lock = std::fs::read_to_string(stage.join("Cargo.lock")).unwrap();
+        assert!(
+            staged_lock.contains("name = \"shared\"\nversion = \"0.1.1\""),
+            "{staged_lock}"
+        );
+        assert!(
+            !staged_lock.contains("version = \"0.1.2\""),
+            "{staged_lock}"
+        );
+        assert_eq!(std::fs::read_to_string(&mod_lock).unwrap(), mod_lock_body);
+        let args: Vec<_> = build_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--workspace".to_owned()), "{args:?}");
+        assert!(args.contains(&"--locked".to_owned()), "{args:?}");
+        assert!(args.contains(&"--features".to_owned()), "{args:?}");
+        assert!(args.contains(&"my-mod/opt".to_owned()), "{args:?}");
+
+        write_member("=0.1.2");
+        let mut build_cmd = Command::new(env!("CARGO"));
+        let error = prepare_group_build(
+            &mod_root,
+            &stage,
+            &mod_lock,
+            &[("my-mod", "my_mod")],
+            &[],
+            cargo_cmd(),
+            &mut build_cmd,
+        )
+        .err()
+        .expect("conflicting pin must be refused");
+        for word in ["my_mod", "shared", "=0.1.2", "0.1.1"] {
+            assert!(error.contains(word), "{error}");
+        }
     }
 }

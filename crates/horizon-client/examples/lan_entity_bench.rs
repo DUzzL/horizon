@@ -592,6 +592,8 @@ impl Scene {
             spectator: false,
             permission: 0,
             horizon: true,
+            head_sync: false,
+            general_entity: false,
             moved: false,
             position: viewer_position,
             view_distance: VIEW_DISTANCE,
@@ -727,6 +729,9 @@ fn mutate_metadata(scene: &mut Scene, s: u64) {
                 Value::Profile(p) => {
                     p.name = Some(format!("bench-{}", s % 5));
                     p.slim = Some(s.is_multiple_of(2));
+                }
+                Value::VillagerType(v) => {
+                    *v = Some(format!("bench:villager_{}", s % 5).into());
                 }
             }
         }

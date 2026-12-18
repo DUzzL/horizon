@@ -2,17 +2,44 @@
 //! `tick_experience`), the stacks a destroyed container lets fall, and spawning and merging orbs.
 use super::*;
 
+/// `saved_refuses_damage` for `$damage` on item `$id`, cached in `$saved[$idx]`:
+/// the cache entry is filled on first use, so an untried damage costs nothing.
+macro_rules! saved_refusal {
+    ($s:ident, $id:expr, $saved:expr, $idx:expr, $damage:expr) => {{
+        match $saved[$idx] {
+            Some(v) => v,
+            None => {
+                // Through the fields alone, not a `Game` method: the closure
+                // this expands in also borrows the world mutably beside it.
+                let v = native_entity_invulnerable::saved_refuses_damage_in(
+                    &$s.persist.raw,
+                    &$s.health_resources.damage,
+                    $id,
+                    $damage,
+                    false,
+                );
+                $saved[$idx] = Some(v);
+                v
+            }
+        }
+    }};
+}
+
 /// Whether a native mod's invulnerability, the vanilla `isInvulnerableTo` and a saved
 /// `damage_resistant` refuse `$damage` (one of `ITEM_ENVIRONMENT_DAMAGE`) on item `$id`, with
-/// `$saved` what `saved_refuses_damage` answered for each, in `$world`.
+/// `$saved` the tick cache [`saved_refusal`] fills, in `$world`.
 macro_rules! item_refuses {
     ($s:ident, $id:expr, $saved:expr, $world:expr, $damage:expr) => {{
         let damage: &str = $damage;
+        // The saved refusal for this damage, asked of the item's saved data
+        // only on its first actual attempt this tick ($saved is that tick's
+        // cache): most items are never attempted, and asking up front cost
+        // a saved-data lookup per damage per item per tick.
         let vanilla = match damage {
-            "minecraft:on_fire" => $saved[0],
-            "minecraft:lava" => $saved[1],
-            "minecraft:in_fire" => $saved[2],
-            "minecraft:cactus" => $saved[3],
+            "minecraft:on_fire" => saved_refusal!($s, $id, $saved, 0, damage),
+            "minecraft:lava" => saved_refusal!($s, $id, $saved, 1, damage),
+            "minecraft:in_fire" => saved_refusal!($s, $id, $saved, 2, damage),
+            "minecraft:cactus" => saved_refusal!($s, $id, $saved, 3, damage),
             _ => false,
         };
         let source = horizon_client::health::HurtSource {
@@ -111,7 +138,42 @@ impl Game<'_> {
         }
     }
 
+    /// Whether `stack` can be hurt by fire (`minecraft:in_fire`), which every
+    /// item tick asks at least twice (the burning and the environment pass).
+    /// A stack with no component patch answers from its item's prototype
+    /// alone, so the last such item's answer is kept in `cache` and reused:
+    /// farms drop long runs of one item, and the resolver's two tree lookups
+    /// per ask dwarf the name comparison. A patched stack always asks the
+    /// resolver, and never fills the cache.
+    fn item_hurt_by_in_fire(
+        &self,
+        stack: &ItemStack,
+        cache: &mut Option<(std::sync::Arc<str>, bool)>,
+    ) -> bool {
+        let ask = |stack: &ItemStack| {
+            native_components::stack_can_be_hurt_by(
+                &self.pack.item_renderer.models,
+                &self.health_resources.damage,
+                stack,
+                "minecraft:in_fire",
+            )
+            .unwrap_or(true)
+        };
+        if stack.data().is_some() {
+            return ask(stack);
+        }
+        if let Some((item, hurt)) = cache.as_ref()
+            && (std::sync::Arc::ptr_eq(item, &stack.item) || **item == *stack.item)
+        {
+            return *hurt;
+        }
+        let hurt = ask(stack);
+        *cache = Some((stack.item.clone(), hurt));
+        hurt
+    }
+
     pub(super) fn tick_items(&mut self) -> FxHashMap<u32, Option<Vec3>> {
+        self.native_item_sizes();
         let mut round = self.item_update_round();
         let original_moves = self.tick_dropped_items(&mut round);
         horizon_threads::work::clear_work();
@@ -126,10 +188,23 @@ impl Game<'_> {
             self.item_damage_event(at, None);
         }
     }
+    /// Whether `id` was allocated by this game during the current entity pass, so it
+    /// must wait until the next tick (`EntityTickList`).
+    ///
+    /// Region games and the server draw disjoint ID blocks from a shared pool
+    /// (`self.regions.entity_id_end != 0`), so an entity transferred from another
+    /// region's higher block can already be present with `id > self.ticked_entities_through`.
+    /// Locally allocated IDs during the pass always lie in
+    /// `(self.ticked_entities_through, self.next_entity]`.
+    pub(super) fn entity_joined_this_pass(&self, id: u32) -> bool {
+        id > self.ticked_entities_through
+            && (self.regions.entity_id_end == 0 || id <= self.next_entity)
+    }
+
     /// An item that joined during this tick's entity pass: it first ticks on
     /// the next one.
     pub(super) fn joined_during_entity_pass(&self, id: u32) -> bool {
-        id > self.ticked_entities_through || self.contact_drops.contains(&id)
+        self.entity_joined_this_pass(id) || self.contact_drops.contains(&id)
     }
     /// Return, for the hopper pass after the item tick, every item that ran its tick, with its
     /// original physics displacement when it moved.
@@ -171,9 +246,10 @@ impl Game<'_> {
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
         let mut gone = Vec::new();
         let item_type = horizon_threads::work::entity_id("minecraft:item");
+        // The last unpatched stack's fire answer, for `item_hurt_by_in_fire`.
+        let mut hurt_cache: Option<(std::sync::Arc<str>, bool)> = None;
         let original_len = items.len();
         for i in 0..original_len {
-            horizon_threads::work::set_entity(item_type);
             if removed[i] {
                 // Merged into an earlier item before its own tick: it never ticked.
                 round.not_ticked(items[i].id);
@@ -184,14 +260,15 @@ impl Game<'_> {
             if merging && self.joined_during_entity_pass(items[i].id) {
                 continue;
             }
-            if !ticking(
-                items[i].position.x.floor() as i32,
-                items[i].position.z.floor() as i32,
-            ) || round.canceled(items[i].id)
-                || round.halted(items[i].id)
-            {
+            let (bx, bz) = (
+                horizon_core::jmath::floor_i32(items[i].position.x),
+                horizon_core::jmath::floor_i32(items[i].position.z),
+            );
+            if !ticking(bx, bz) || round.canceled(items[i].id) || round.halted(items[i].id) {
                 continue;
             }
+            horizon_threads::work::set_chunk(bx >> 4, bz >> 4);
+            horizon_threads::work::set_entity(item_type);
             let tick_item_id = items[i].id;
             let fake_item = provenance && items[i].age == 5999 && items[i].pickup_delay == 32767;
             macro_rules! finish_each_item {
@@ -263,20 +340,32 @@ impl Game<'_> {
                 // `moveTowardsClosestSpace` draws the speed from the item's own random.
                 let escape_speed = no_physics.then(|| item.random.next_float() * 0.2 + 0.1);
                 let mut entered = Vec::new();
-                let (alive, discarded, landed, original) = self.tick_item_with_block_contacts(
-                    item,
-                    escape_speed,
-                    &nearby,
-                    false,
-                    &mut |splash| entered.push(splash),
-                );
-                (no_physics, alive, discarded, entered, landed, original)
+                let (alive, discarded, landed, original, bubble_surfaces) =
+                    self.tick_item_with_block_contacts(
+                        item,
+                        escape_speed,
+                        &nearby,
+                        false,
+                        &mut |splash| entered.push(splash),
+                    );
+                (
+                    no_physics,
+                    alive,
+                    discarded,
+                    entered,
+                    landed,
+                    original,
+                    bubble_surfaces,
+                )
             };
-            let (no_physics, alive, discarded, entered, landed, original) =
-                match moves.take(i, item, &mut at_turn) {
-                    Some(moved) => moved,
-                    None => at_turn(item),
-                };
+            // A move worked out ahead carries the bubble surfaces its settle
+            // passed, at the same box the tick reports them from; a move made
+            // at the turn reports them by scanning again below, as before.
+            let (moved, ahead_taken) = match moves.take(i, item, &mut at_turn) {
+                Some(moved) => (moved, true),
+                None => (at_turn(item), false),
+            };
+            let (no_physics, alive, discarded, entered, landed, original, bubble_surfaces) = moved;
             // Entity.doWaterSplashEffect: the server plays the sound (broadcast
             // to clients). Its addParticle is empty. Entity.checkFallDamage
             // runs the landing block's fallOn during the move: after baseTick's
@@ -287,24 +376,43 @@ impl Game<'_> {
                 self.apply_item_splash(splash);
             }
             if let Some((fall, at, bounds, _)) = landed {
-                self.non_living_fall_on(item.id, at, bounds, fall);
+                self.non_living_fall_on(item.id, at, bounds, item.support.supporting_block, fall);
             }
             for splash in entered {
                 self.apply_item_splash(splash);
             }
             // `Entity.baseTick`'s burning, heard where the tick started.
             let item_id = item.id;
-            let saved = native_components::ITEM_ENVIRONMENT_DAMAGE
-                .map(|damage| self.saved_refuses_damage(item_id, damage, false));
+            // The saved refusals, filled only for a damage actually attempted
+            // (see `item_refuses`).
+            let mut saved: [Option<bool>; 4] = [None; 4];
             let held = provenance_spill_snapshot(provenance && !fake_item, &item.stack);
-            let burning = item.burning_tick_with_hook(
-                start_in_lava,
-                &native_components::item_damage_resolver(
+            let in_fire = self.item_hurt_by_in_fire(&item.stack, &mut hurt_cache);
+            let in_fire_item = item.stack.item.clone();
+            let in_fire_unpatched = item.stack.data().is_none();
+            // Scoped so the resolver's borrows of the pack end with the call.
+            let burning = {
+                let resolver = native_components::item_damage_resolver(
                     &self.pack.item_renderer.models,
                     &self.health_resources.damage,
-                ),
-                |damage| item_refuses!(self, item_id, saved, &mut self.world, damage),
-            );
+                );
+                item.burning_tick_with_hook(
+                    start_in_lava,
+                    &|stack: &ItemStack, damage: &str| {
+                        if damage == "minecraft:in_fire"
+                            && in_fire_unpatched
+                            && stack.data().is_none()
+                            && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item)
+                                || *in_fire_item == *stack.item)
+                        {
+                            in_fire
+                        } else {
+                            resolver(stack, damage)
+                        }
+                    },
+                    |damage| item_refuses!(self, item_id, saved, &mut self.world, damage),
+                )
+            };
             self.post_item_hits(merging, burning.events, start);
             if item.health <= 0 {
                 removed[i] = true;
@@ -327,7 +435,7 @@ impl Game<'_> {
                 continue;
             }
             if merging && !no_physics {
-                self.item_landing_event(item.id, item.previous, item.position, item.on_ground);
+                self.item_landing_event(item);
                 self.entity_powder_snow_particles(
                     item.previous,
                     item.position,
@@ -341,8 +449,12 @@ impl Game<'_> {
             // there after the items already in it (a hopper's pickup order).
             item.moved_from(item.previous);
             // Entity.handleOnAboveBubbleColumn: the server sends the particles of
-            // the surface of a bubble column the item is at the top of.
-            if merging {
+            // the surface of a bubble column the item is at the top of. A move
+            // worked out ahead already passed those surfaces in its settle, at
+            // this box; a move made at the turn scans for them here.
+            if merging && ahead_taken {
+                bubble_tops.extend(bubble_surfaces);
+            } else if merging {
                 bubble_tops.extend(horizon_client::motion::bubble_column_surfaces(
                     &self.world,
                     self.pack.assets.registry,
@@ -375,19 +487,41 @@ impl Game<'_> {
                 // contacts, which may have ignited the item this tick, so the
                 // question is asked every tick. Like Level.precipitationAt, skip
                 // the position checks when the rain level is too low.
+                // Read live, not cached at tick start: an item hook earlier in
+                // this loop (e.g. `entity_tick_pre`) may have set the weather.
                 let in_rain = self.weather_levels(1.0).0 > 0.2
                     && self.in_rain(item.position, item.bounds().max_position().y);
                 let held = provenance_spill_snapshot(provenance && !fake_item, &item.stack);
-                let environment = item.environment_tick_with_hook(
-                    &mut self.world,
-                    self.res.facts(),
-                    &native_components::item_damage_resolver(
+                // The stack may have changed since the burning pass (its
+                // landing, the block contacts), so its fire answer is asked
+                // again here, through the same cache.
+                let in_fire = self.item_hurt_by_in_fire(&item.stack, &mut hurt_cache);
+                let in_fire_item = item.stack.item.clone();
+                let in_fire_unpatched = item.stack.data().is_none();
+                let environment = {
+                    let resolver = native_components::item_damage_resolver(
                         &self.pack.item_renderer.models,
                         &self.health_resources.damage,
-                    ),
-                    in_rain,
-                    |world, damage| item_refuses!(self, item_id, saved, world, damage),
-                );
+                    );
+                    item.environment_tick_with_hook(
+                        &mut self.world,
+                        self.res.facts(),
+                        &|stack: &ItemStack, damage: &str| {
+                            if damage == "minecraft:in_fire"
+                                && in_fire_unpatched
+                                && stack.data().is_none()
+                                && (std::sync::Arc::ptr_eq(&in_fire_item, &stack.item)
+                                    || *in_fire_item == *stack.item)
+                            {
+                                in_fire
+                            } else {
+                                resolver(stack, damage)
+                            }
+                        },
+                        in_rain,
+                        |world, damage| item_refuses!(self, item_id, saved, world, damage),
+                    )
+                };
                 let at = item.position;
                 self.post_item_hits(merging, environment.damage_events, at);
                 if environment.should_play_lava_hurt_sound(item.ticks) {
@@ -485,6 +619,7 @@ impl Game<'_> {
             }
             finish_each_item!();
         }
+        horizon_threads::work::clear_work();
         self.item_cells_scratch = cells;
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
@@ -517,11 +652,15 @@ impl Game<'_> {
         gone: Vec<(horizon_core::provenance::Destroy, u32, ItemStack)>,
     ) {
         use horizon_core::provenance::{Cause, Destroy, Location};
-        let first_entity = self.next_entity;
+        let existing_dropped =
+            (!gone.is_empty() && self.provenance_on()).then(|| self.provenance_dropped_snapshot());
         self.spawn_destroyed_contents(contents);
         if gone.is_empty() {
             return;
         }
+        let Some(existing_dropped) = existing_dropped else {
+            return;
+        };
         let mut by_reason: [Vec<_>; 5] = Default::default();
         for (reason, id, stack) in gone {
             let bucket = match reason {
@@ -561,7 +700,7 @@ impl Game<'_> {
                 view.finish()
             };
             self.record_provenance_departure(
-                first_entity,
+                &existing_dropped,
                 &before,
                 &before,
                 Cause::Destroy(reason),
@@ -805,12 +944,15 @@ impl Game<'_> {
             value: value as i32,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
+            first_tick: true,
             fire_ticks: 0,
+            size_answer: None,
         });
         // ServerLevel.addFreshEntity.
         self.native_joins_flush(false, 0);
@@ -1107,9 +1249,29 @@ impl Game<'_> {
             all,
             spectator,
         ) else {
+            // `ServerPlayer.drop` ends `resetAttackStrengthTicker` whether
+            // or not the selected slot held anything to throw.
+            if !spectator {
+                self.reset_attack_strength();
+            }
             return false;
         };
+        // Dropping the whole stack the hand is using empties the use's
+        // slot: `split` shrinks the aliased stack to nothing, so vanilla's
+        // `ServerPlayer.drop` sees `useItem.isEmpty()` and stops the use
+        // itself, on that stack, before the entity spawns.
+        let stop_stack = self
+            .using
+            .is_some_and(|(slot, _)| {
+                slot == self.selected && self.inventory[self.selected].is_none()
+            })
+            .then(|| self.use_start.item.clone().unwrap_or_else(|| thrown.clone()));
+        if let Some(stack) = &stop_stack {
+            self.stop_using_item(stack);
+        }
         self.player_drop(thrown);
+        // `ServerPlayer.drop` ends `resetAttackStrengthTicker`.
+        self.reset_attack_strength();
         false
     }
 
@@ -1123,22 +1285,46 @@ impl Game<'_> {
         if self.native_dropped_by_player_event(all) {
             return false;
         }
-        let Some(thrown) = horizon_client::items::take_held_drop(
-            &mut self.inventory[self.selected],
-            all,
-            false,
-        ) else {
+        let Some(thrown) =
+            horizon_client::items::take_held_drop(&mut self.inventory[self.selected], all, false)
+        else {
             return false;
         };
-        self.player_drop(thrown).is_some()
+        // The throw can still fail after the slot is emptied (a mod vetoed `item_toss`, which
+        // `throw_from_eyes` discards, or the entity ids are used up): the stack goes back, so a
+        // `false` answer means nothing changed, as `player_drop_stack` keeps its copy for.
+        let kept = thrown.clone();
+        if self.player_drop(thrown).is_some() {
+            return true;
+        }
+        match &mut self.inventory[self.selected] {
+            Some(slot) => slot.count += kept.count,
+            slot @ None => *slot = Some(kept),
+        }
+        false
     }
 
     /// A guest's drop key. A drop the held item's Part refused sends the
-    /// inventory back, undoing the removal the client predicted.
+    /// inventory back, undoing the removal the client predicted, and so does a drop that left
+    /// the slot other than a plain drop would (a refund after a canceled toss).
     pub(in crate::game) fn guest_drop_held(&mut self, gi: usize, conn: u32, all: bool) {
-        let kept = self.as_guest(conn, |g| g.drop_held(all)) == Some(true);
+        // The slot a plain drop leaves. A mod can change it (a canceled toss that asked for its
+        // stack back refunds it), and then the guest's prediction is wrong as well.
+        let (kept, diverged) = self
+            .as_guest(conn, |g| {
+                let selected = g.selected;
+                let mut predicted = g.inventory[selected].clone();
+                horizon_client::items::take_held_drop(&mut predicted, all, g.spectator());
+                let kept = g.drop_held(all);
+                // A listener may also have moved the selection, which the guest never predicted.
+                (
+                    kept,
+                    g.selected != selected || g.inventory[selected] != predicted,
+                )
+            })
+            .unwrap_or((false, false));
         if let Some(host) = self.lan.as_mut() {
-            if kept {
+            if kept || diverged {
                 host.hub.send_inventory(gi);
             } else {
                 host.hub.guests.update(gi, |g| g.told_selected());

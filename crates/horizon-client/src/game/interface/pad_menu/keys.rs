@@ -12,6 +12,7 @@ use horizon_client::{
     screen_narrator::InputType,
     widgets::{self, Kind, Target},
 };
+use mod_api::{ScreenAction, ScreenActionSource};
 use winit::{
     event::{DeviceId, ElementState, MouseButton, WindowEvent},
     keyboard::KeyCode,
@@ -36,7 +37,7 @@ impl Game<'_> {
     /// button being bound, the credits, the on-screen keyboard.
     fn key_focus_blocked(&self) -> bool {
         if self.active_editor_overlay().is_some() {
-            return self.pad_keyboard_captures() || self.pad_typing();
+            return self.pad_keyboard_captures();
         }
         let playing_screen = |screen| self.title.is_none() && self.screen == screen;
         self.pad_keyboard_captures()
@@ -80,12 +81,43 @@ impl Game<'_> {
         {
             return false;
         }
-        let Some(nav) = key_focus::nav_of(key, self.has_shift_down()) else {
+        let nav = key_focus::nav_of(key, self.has_shift_down());
+        if nav.is_none() && key != KeyCode::Escape {
             return false;
-        };
+        }
         if !self.key_focus_screen() || self.key_focus_blocked() {
             return false;
         }
+        let action = match nav {
+            Some(key_focus::Nav::Tab { forward }) => Some(ScreenAction::FocusNext { forward }),
+            Some(key_focus::Nav::Arrow(button)) => super::navigation_action(button),
+            Some(key_focus::Nav::Select) => Some(ScreenAction::Activate),
+            None if key == KeyCode::Escape => Some(ScreenAction::Back),
+            None => None,
+        };
+        if action.is_some_and(|action| {
+            self.screen_action_canceled(action, ScreenActionSource::Keyboard, || {
+                // As below: without a keyboard or controller focus, the keys act on what a
+                // click focused, so that is the widget the action reaches.
+                self.pad
+                    .menu
+                    .focus
+                    .filter(|_| self.pad_focus_mode())
+                    .map(|target| target.rect)
+                    .or_else(|| {
+                        let origin = self.pad.menu.origin?;
+                        self.key_targets()
+                            .iter()
+                            .any(|t| t.rect.iter().zip(origin).all(|(a, b)| (a - b).abs() < 0.5))
+                            .then_some(origin)
+                    })
+            })
+        }) {
+            return true;
+        }
+        let Some(nav) = nav else {
+            return false;
+        };
         let targets = self.key_targets();
         if targets.is_empty() {
             return false;
@@ -111,11 +143,22 @@ impl Game<'_> {
             focus = Some(clicked);
             slider_edit = true;
         }
+        let editor = self.active_editor_overlay();
+        let editor_editing = match editor {
+            Some(super::EditorOverlay::Sign) => true,
+            Some(super::EditorOverlay::Book) => {
+                matches!(self.book, Some(super::BookScreen::Edit { .. }))
+            }
+            None => false,
+        };
         let ctx = key_focus::Context {
             slider_edit,
-            typing: self.edit_box_focused(),
+            typing: self.edit_box_focused()
+                || (editor_editing && focus.is_none_or(|f| f.kind == Kind::Field)),
             rows_take_enter: self.title.as_ref().is_some_and(|t| t.list_focused()),
             gui: self.gui_size(),
+            editor: editor.is_some(),
+            editor_editing,
         };
         let act = key_focus::act(nav, focus, &targets, ctx);
         if act == Act::Pass {
@@ -137,14 +180,14 @@ impl Game<'_> {
         menu.focus = focus;
         menu.slider_edit = slider_edit;
         if menu.pos.is_none() {
-            menu.pos = Some(self.cursor);
+            menu.pos = Some(self.cursor.input());
         }
         self.key_focus_sends(|game| match (act, focus) {
             (Act::Focus(i), _) => {
-                let hovered = game.cursor;
+                let hovered = game.cursor.input();
                 game.focus_on(event_loop, targets[i], !drop_with_tab);
                 // Focusing a text field may synthesize a click at its caret.
-                if drop_with_tab && game.cursor != hovered {
+                if drop_with_tab && game.cursor.input() != hovered {
                     game.pad_pointer_to(event_loop, hovered);
                 }
                 game.pad.menu.slider_edit = key_focus::slider_edit_on_focus(nav);
@@ -160,6 +203,7 @@ impl Game<'_> {
                 // AbstractButton.keyPressed: onPress, with its click sound.
                 game.pad_click_at(event_loop, focus.center(), false);
             }
+            (Act::ClearFocus, _) => game.pad.menu.clear_keyboard_focus(),
             (Act::ToggleSlider, _) => game.pad.menu.slider_edit = !slider_edit,
             (Act::Nudge(sign), Some(focus)) => game.pad_nudge(event_loop, focus, sign),
             _ => {}
@@ -326,7 +370,7 @@ impl Game<'_> {
                 }
             )
         {
-            let (cx, cy) = self.cursor;
+            let (cx, cy) = self.cursor.input();
             self.pad.menu.origin = self
                 .key_targets()
                 .into_iter()
@@ -392,6 +436,6 @@ impl Game<'_> {
         menu.keyboard = true;
         menu.focus = Some(focus);
         menu.slider_edit = slider_edit;
-        menu.pos = Some(self.cursor);
+        menu.pos = Some(self.cursor.input());
     }
 }

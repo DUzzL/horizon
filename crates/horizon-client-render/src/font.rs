@@ -35,6 +35,7 @@ struct PageFonts {
     missing: Option<pages::PageSet>,
     native_missing: Option<Rect>,
     gui_metrics: bool,
+    world_text: bool,
 }
 
 /// `FontDescription.DEFAULT`.
@@ -1631,7 +1632,11 @@ impl Font {
         }
     }
 
-    pub(crate) fn enable_pages(&self, gui_metrics: bool) -> FontPages {
+    pub(crate) fn world_text_pages(&self) -> bool {
+        self.pages.borrow().as_ref().is_some_and(|p| p.world_text)
+    }
+
+    pub(crate) fn enable_pages(&self, gui_metrics: bool, world_text: bool) -> FontPages {
         let textures = FontPages::default();
         *self.pages.borrow_mut() = Some(Box::new(PageFonts {
             textures: textures.clone(),
@@ -1639,6 +1644,7 @@ impl Font {
             missing: None,
             native_missing: None,
             gui_metrics,
+            world_text,
         }));
         textures
     }
@@ -2099,6 +2105,7 @@ impl Font {
         let max_width = max_width.max(1.0);
         let chars: Vec<(char, &Style)> = t.chars().collect();
         let n = chars.len();
+        let (bounds, bytes) = span_bounds(t);
         let (mut start, mut wrapped, mut force_new_line) = (0, false, false);
         loop {
             // LineBreakFinder over what is left.
@@ -2125,12 +2132,12 @@ impl Font {
             let new_line = chars[at].0 == '\n';
             let skip = usize::from(new_line || chars[at].0 == ' ');
             force_new_line = new_line;
-            emit(t.slice(start, at), wrapped);
+            emit(slice_range(&bounds, &bytes, n, start, at), wrapped);
             wrapped = !new_line;
             start = at + skip;
         }
         if start < n {
-            emit(t.slice(start, n), wrapped);
+            emit(slice_range(&bounds, &bytes, n, start, n), wrapped);
         } else if force_new_line {
             emit(Text::empty(), false);
         }
@@ -2151,7 +2158,11 @@ impl Font {
         let mut out = Vec::new();
         let mut force_new_line = false;
         // One LineBreakFinder per line, over the parts left.
-        while let Some((at, split_style)) = self.line_break(&parts, max_width) {
+        while let Some((at, split_style)) = Self::line_break(
+            parts.iter().map(|(cs, s)| (&s.style, cs.iter().copied())),
+            max_width,
+            |c, style| self.advance(c, style),
+        ) {
             let tail = flat[at];
             let new_line = tail == '\n';
             let skip = usize::from(new_line || tail == ' ');
@@ -2173,39 +2184,40 @@ impl Font {
     }
     /// `StringSplitter.LineBreakFinder` fed by `StringDecomposer.iterateFormatted`:
     /// where the parts break (a character index) and the style there.
-    fn line_break(&self, parts: &[(Vec<char>, Span)], max_width: f32) -> Option<(usize, Style)> {
+    pub(crate) fn line_break<'a>(
+        parts: impl Iterator<Item = (&'a Style, impl Iterator<Item = char>)>,
+        max_width: f32,
+        advance: impl Fn(char, &Style) -> f32,
+    ) -> Option<(usize, Style)> {
         let (mut width, mut had_visible, mut last_space) = (0.0f32, false, None);
         let mut offset = 0;
-        for (contents, part_style) in parts {
-            let mut style = part_style.style.clone();
-            let mut i = 0;
-            while i < contents.len() {
-                let c = contents[i];
+        for (part_style, mut contents) in parts {
+            let mut style = part_style.clone();
+            while let Some(c) = contents.next() {
+                let at = offset;
+                offset += 1;
                 if c == '§' {
                     // A `§` that ends its part ends only that part.
-                    let Some(&code) = contents.get(i + 1) else {
+                    let Some(code) = contents.next() else {
                         break;
                     };
+                    offset += 1;
                     style = legacy_format(&style, code, &Style::default());
-                    i += 2;
                     continue;
                 }
-                let at = offset + i;
                 if c == '\n' {
                     return Some((at, style));
                 }
                 if c == ' ' {
                     last_space = Some((at, style.clone()));
                 }
-                let advance = self.advance(c, &style);
-                width += advance;
+                let step = advance(c, &style);
+                width += step;
                 if had_visible && width > max_width {
                     return Some(last_space.unwrap_or((at, style)));
                 }
-                had_visible |= advance != 0.0;
-                i += 1;
+                had_visible |= step != 0.0;
             }
-            offset += contents.len();
         }
         None
     }
@@ -2243,6 +2255,7 @@ impl Font {
     /// mid-word when none does); `\n` always breaks. Styles are kept.
     pub fn split(&self, t: &Text, max_width: f32) -> Vec<Text> {
         let chars: Vec<(char, Style)> = t.chars().map(|(c, s)| (c, s.clone())).collect();
+        let (bounds, bytes) = span_bounds(t);
         let mut lines = Vec::new();
         let mut start = 0;
         while start < chars.len() {
@@ -2274,7 +2287,7 @@ impl Font {
                     break;
                 }
             }
-            lines.push(t.slice(start, end));
+            lines.push(slice_range(&bounds, &bytes, chars.len(), start, end));
             start = next;
             if start == chars.len() && chars.last().is_some_and(|c| c.0 == '\n') {
                 lines.push(Text::empty());
@@ -2339,6 +2352,55 @@ fn hex_pixels(h: &HexGlyph, width: u32) -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// Span table for `slice_range`: each span's first character index, and the
+/// byte offset of every character within its span.
+fn span_bounds(t: &Text) -> (Vec<(usize, &Span)>, Vec<usize>) {
+    let mut bounds = Vec::with_capacity(t.spans.len());
+    let mut bytes = Vec::new();
+    for span in &t.spans {
+        bounds.push((bytes.len(), span));
+        bytes.extend(span.text.char_indices().map(|(b, _)| b));
+    }
+    (bounds, bytes)
+}
+
+/// `Text::slice(from, to)` over a `span_bounds` table: only the spans the
+/// range overlaps are touched. `Text::slice` rescans every character of the
+/// text per call, which line splitting (one slice per line) turns quadratic.
+fn slice_range(
+    bounds: &[(usize, &Span)],
+    bytes: &[usize],
+    total: usize,
+    from: usize,
+    to: usize,
+) -> Text {
+    if from >= to {
+        return Text::from_spans(Vec::new());
+    }
+    let mut spans = Vec::new();
+    let first = bounds
+        .partition_point(|&(start, _)| start <= from)
+        .saturating_sub(1);
+    for (i, &(start, span)) in bounds.iter().enumerate().skip(first) {
+        if start >= to {
+            break;
+        }
+        let end = bounds.get(i + 1).map_or(total, |&(next, _)| next);
+        let (lo_c, hi_c) = (from.max(start), to.min(end));
+        if lo_c >= hi_c {
+            continue;
+        }
+        let lo = bytes[lo_c];
+        let hi = if hi_c == end {
+            span.text.len()
+        } else {
+            bytes[hi_c]
+        };
+        spans.push(span.with_text(span.text[lo..hi].to_string()));
+    }
+    Text::from_spans(spans)
 }
 
 /// `StringSplitter.FlatComponents.splitAt`: the parts before `at` as a line,

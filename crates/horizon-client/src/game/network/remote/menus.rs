@@ -22,7 +22,7 @@ impl Game<'_> {
 
     /// The server's open menu: its window id and menu type (0, "inventory"
     /// when none is open).
-    pub(super) fn remote_menu_body(&self) -> (i32, String) {
+    pub(in crate::game) fn remote_menu_body(&self) -> (i32, String) {
         match self.remote.as_ref().and_then(|r| r.menu.as_ref().cloned()) {
             Some((id, name)) => (id, name),
             None => (0, "inventory".to_owned()),
@@ -396,7 +396,6 @@ impl Game<'_> {
             // `Gui.setScreen(null)` for a dying player: a new DeathScreen,
             // its buttons waiting again (`DeathScreen.init`).
             self.close_chat_interrupted();
-            self.ui.death_time = 0;
             self.ui.death_confirm = None;
             return;
         }
@@ -431,13 +430,14 @@ impl Game<'_> {
             Screen::DebugOptions => self.debug_options = None,
             Screen::Mod => {
                 self.native_mod_screen = None;
+                self.native_replaced_screen = None;
                 self.native_mod_screen_menu = None;
                 // The screen is actually removed now: its detached menu
                 // drops with it. (Kept by a veto, the early return above
                 // leaves both up until a later close removes them.)
                 self.mod_screen_detached_menu = None;
             }
-            Screen::EmoteWheel => self.close_emote_wheel(None),
+            Screen::Overlay(id) => self.overlay_dismissed(id),
             Screen::HudEditor => {
                 self.pvp.editor = None;
                 self.settings.save(&Self::options_path());
@@ -475,6 +475,9 @@ impl Game<'_> {
         // server-close path stores its fresh capture after this, every
         // other close or replacement leaves it dropped.
         self.native_mod_screen_menu = None;
+        if self.native_replaced_screen == Some(Screen::Inventory) {
+            self.native_replaced_screen = None;
+        }
         self.mod_screen_detached_menu = None;
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(None);
@@ -961,16 +964,6 @@ mod tests {
         with_game(|game| {
             let (mut reader, _writer) = connect_menu_test(game);
             let spawn = spawn_menu_test(game);
-            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-                teleport: 1,
-                position: [0.5, 65.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-            }))
-            .unwrap();
-            assert!(game.player.is_some());
             reader
                 .set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
@@ -995,6 +988,18 @@ mod tests {
             closed_windows(&mut reader);
 
             for with_chat in [false, true] {
+                // After a respawn the replacement body needs its position
+                // too, before it can open chat or receive a death screen.
+                game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+                    teleport: 1,
+                    position: [0.5, 65.0, 0.5],
+                    delta: [0.0; 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    relatives: 0,
+                }))
+                .unwrap();
+                assert!(game.player.is_some());
                 game.handle_packet(C::OpenScreen(play::OpenScreen {
                     container: 12,
                     menu: chest,

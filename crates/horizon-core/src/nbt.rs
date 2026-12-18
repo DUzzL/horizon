@@ -128,6 +128,26 @@ impl Tag {
     }
 }
 
+/// The field `key` of a compound, without the temporary key a `BTreeMap` lookup would make.
+pub fn compound_field<'a>(compound: &'a Compound, key: &str) -> Option<&'a Tag> {
+    with_key(key, |key| compound.get(key))
+}
+
+/// The string-valued entries of a compound field, lossily decoded: a
+/// missing or non-compound field reads as no entries, and a non-string
+/// value is skipped (an invalid value for its property).
+pub fn string_properties(compound: &Compound, key: &str) -> Vec<(String, String)> {
+    let Some(Tag::Compound(map)) = compound_field(compound, key) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(k, v)| match v {
+            Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Clone opaque NBT with an explicit work list, without recursive cloning.
 /// The returned tree retains ordinary Tag ownership and drop behavior.
 pub fn clone_tag(root: &Tag) -> Tag {
@@ -528,17 +548,22 @@ impl<'a> Reader<'a, '_> {
         if matches!(id, 9 | 10) && depth >= self.limits.max_depth {
             return Err(self.error("depth limit exceeded"));
         }
-        self.charge(match id {
-            0 => 8,
-            1 => 9,
-            2 => 10,
-            3 | 5 => 12,
-            4 | 6 => 16,
-            7 | 11 | 12 => 24,
-            8 | 9 => 36,
-            10 => 48,
-            _ => 0,
-        })?;
+        // `charge` is a no-op without a heap quota (every disk reader), so
+        // skip the per-tag size match there instead of computing it only to
+        // discard it; with a quota the charge, and its error, are unchanged.
+        if self.heap.is_some() {
+            self.charge(match id {
+                0 => 8,
+                1 => 9,
+                2 => 10,
+                3 | 5 => 12,
+                4 | 6 => 16,
+                7 | 11 | 12 => 24,
+                8 | 9 => 36,
+                10 => 48,
+                _ => 0,
+            })?;
+        }
         Ok(())
     }
     fn list_header(&mut self) -> Result<(u8, usize), Error> {
@@ -588,21 +613,26 @@ impl<'a> Reader<'a, '_> {
                 Tag::String(value)
             }
 
+            // `count` has already shown the whole array fits the input and the byte
+            // limit, so one bulk take replaces a bounds-checked take per element; the
+            // heap charge stays before any element is read, as before.
             11 => {
                 let len = self.count(4)?;
                 self.charge(4 * len as u64)?;
+                let bytes = self.take(len * 4)?;
                 let mut values = Vec::with_capacity(len);
-                for _ in 0..len {
-                    values.push(i32::from_be_bytes(self.number()?));
+                for chunk in bytes.as_chunks::<4>().0 {
+                    values.push(i32::from_be_bytes(*chunk));
                 }
                 Tag::IntArray(values)
             }
             12 => {
                 let len = self.count(8)?;
                 self.charge(8 * len as u64)?;
+                let bytes = self.take(len * 8)?;
                 let mut values = Vec::with_capacity(len);
-                for _ in 0..len {
-                    values.push(i64::from_be_bytes(self.number()?));
+                for chunk in bytes.as_chunks::<8>().0 {
+                    values.push(i64::from_be_bytes(*chunk));
                 }
                 Tag::LongArray(values)
             }

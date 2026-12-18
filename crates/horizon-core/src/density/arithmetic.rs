@@ -197,7 +197,7 @@ pub(super) fn java_max(a: f32, b: f32) -> f32 {
         b
     }
 }
-fn clamp(value: f32, min: f32, max: f32) -> f32 {
+pub(crate) fn clamp(value: f32, min: f32, max: f32) -> f32 {
     if value < min {
         min
     } else {
@@ -410,6 +410,10 @@ impl DensitySampler for UnarySampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        (!matches!(self.operation, UnaryOp::Minimum(_) | UnaryOp::Maximum(_)))
+            .then(|| vec![&self.input])
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -518,6 +522,10 @@ impl DensitySampler for BinarySampler {
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.left, &self.right])
+    }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        matches!(self.operation, BinaryOp::Add | BinaryOp::Subtract)
+            .then(|| vec![&self.left, &self.right])
     }
     fn sample_value(
         &self,

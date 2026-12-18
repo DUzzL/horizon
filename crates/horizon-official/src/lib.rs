@@ -8,6 +8,8 @@
 //! [`register`] adds them. Nothing here depends on an engine crate.
 #![forbid(unsafe_code)]
 
+mod mod_audio;
+
 use horizon_platform::hooks::{self, Hooks};
 use horizon_platform::{mod_links, pages, settings};
 
@@ -29,16 +31,18 @@ const PARTS: [&dyn Hooks; 7] = [
     &horizon_perf_share::HOOKS,
 ];
 /// Their settings, in the player's settings files.
-const STORES: [&dyn settings::Store; 3] = [
+const STORES: [&dyn settings::Store; 4] = [
     &horizon_discord::SETTING,
     &horizon_name_tag::SETTING,
     &horizon_pregen::SETTING,
+    &mod_audio::SETTING,
 ];
 /// Their rows and pages in the options screens.
-const PAGES: [&dyn pages::Page; 3] = [
+const PAGES: [&dyn pages::Page; 4] = [
     &horizon_discord::SECTION,
     &horizon_name_tag::SECTION,
     &horizon_pregen::SECTION,
+    &mod_audio::SECTION,
 ];
 
 /// The product chooses the built-in Mods screen entries' outside links.
@@ -66,6 +70,12 @@ pub fn register() {
     horizon_game::set_icon_png(horizon_theme::ICON_PNG);
     horizon_game::set_launcher_download(horizon_addresses::LAUNCHER_DOWNLOAD);
     horizon_game::give_menu_look();
+    horizon_game::register_builtin_mod(horizon_game::BuiltinMod {
+        built: horizon_inventory::BUILT,
+        manifest_toml: horizon_inventory::MANIFEST_TOML,
+        entry: horizon_inventory::entry,
+        legacy_preferences: horizon_inventory::settings::legacy_preferences,
+    });
     let late = PARTS.into_iter().map(hooks::register);
     let late = late.chain(STORES.into_iter().map(settings::register));
     let late = late.chain(MOD_LINKS.iter().map(mod_links::register));

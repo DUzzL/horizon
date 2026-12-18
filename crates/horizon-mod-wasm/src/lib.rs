@@ -2,6 +2,11 @@
 //! (the same model as native mods: required and optional, semver on `horizon-mod.toml`
 //! versions, one library copy shared by its dependents). Every refusal names its reason for the
 //! Mods page.
+
+// Link the bridge into the SDK's second DLL without exposing it to wasm guests.
+#[cfg(all(windows, feature = "sdk-render"))]
+use mod_render as _;
+
 mod calls;
 pub mod compile_budget;
 #[cfg(all(test, unix))]
@@ -66,6 +71,12 @@ pub(crate) fn native_only_hook(name: &str) -> Option<&'static str> {
         // package cannot declare: a wasm mod is refused the call and never answered.
         "http_response" => Some(
             "http_response: HTTP requests are native-only (`http_get` needs a native package's `[native] http`)",
+        ),
+        "client_http_response" => Some(
+            "client_http_response: HTTP requests are native-only (`http_get` needs a native package's `[native] http`)",
+        ),
+        "websocket_event" => Some(
+            "websocket_event: WebSockets are native-only (`websocket_open` needs a native package's `[native] websocket`)",
         ),
         _ => None,
     }

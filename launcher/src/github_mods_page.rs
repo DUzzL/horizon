@@ -4,14 +4,17 @@
 //! trust it. Mods installed that way list where they came from, with "Check for updates".
 use super::line_edit::{self, Key, LineEdit};
 use super::*;
-use horizon_launcher::github_mods::{self, Origin, Packed, Resolved};
+use horizon_launcher::github_mods::{self, Origin, Packed, Plan as GithubPlan, Resolved};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 enum Event {
     /// A link (or an update check for a mod id) resolved.
     Resolved(Result<Resolved, String>, Option<String>),
     /// The mods of a source, fetched and checked, when there is a choice to make.
     Fetched(Resolved, Result<Vec<Packed>, String>),
+    /// The chosen mods fetched and checked, what else they require, and the home it is for.
+    Planned(Resolved, Vec<Packed>, GithubPlan, PathBuf),
     Installed(Result<String, String>),
 }
 
@@ -22,6 +25,9 @@ enum Stage {
     /// is for.
     Review(Resolved, Option<String>),
     Pick(Resolved, Vec<Packed>),
+    /// The chosen mods, the exact additional versions their requirements resolve to, and the
+    /// home the plan was built for (approval is refused once it changes).
+    Plan(Resolved, Vec<Packed>, GithubPlan, PathBuf),
 }
 
 pub(super) struct Github {
@@ -32,7 +38,7 @@ pub(super) struct Github {
     message: Option<Result<String, String>>,
     /// The mods installed from GitHub in `home`, and what the last update check found for each.
     home: Option<PathBuf>,
-    newer: std::collections::HashMap<String, Resolved>,
+    newer: std::collections::HashMap<String, Arc<Resolved>>,
     pub(super) confirm_remove: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -68,26 +74,54 @@ impl Github {
     }
 }
 
-/// Installs the chosen mods of `mods` and says what was installed.
-fn finish(
-    home: &Path,
-    found: &Resolved,
-    mods: &[Packed],
-    only: Option<&str>,
-    all: bool,
-) -> Result<String, String> {
-    let done = github_mods::choose(mods, only, all)?
-        .into_iter()
-        .map(|p| github_mods::install(home, found, p))
-        .collect::<Result<Vec<_>, _>>()?;
+/// What the player is told once the GitHub mods and what their plan took are installed.
+fn installed_message(found: &Resolved, done: &[Origin], plan: &GithubPlan) -> String {
     let names: Vec<String> = done
         .iter()
         .map(|o| format!("{} {}", o.id, o.version))
         .collect();
-    Ok(trf(
+    let mut message = trf(
         "Installed {mods} from GitHub ({source}). Build it on the Mods page.",
         &[("mods", &names.join(", ")), ("source", &found.label())],
-    ))
+    );
+    if !plan.install.is_empty() {
+        let deps: Vec<String> = plan
+            .install
+            .iter()
+            .map(|d| format!("{} {}", d.id, d.version))
+            .collect();
+        message.push(' ');
+        message.push_str(&trf(
+            "Also installed from the Horizon registry: {deps}",
+            &[("deps", &deps.join(", "))],
+        ));
+    }
+    if !plan.enable.is_empty() {
+        let mods: Vec<String> = plan
+            .enable
+            .iter()
+            .map(|d| format!("{} {}", d.id, d.version))
+            .collect();
+        message.push(' ');
+        message.push_str(&trf("Turned on: {mods}", &[("mods", &mods.join(", "))]));
+    }
+    message
+}
+
+/// Resolves what `chosen` requires and installs it with its plan, or hands the plan back for
+/// approval when it installs or turns on anything beyond the chosen mods. On a plan the chosen
+/// mods stay in `found`'s scratch folder until the player chooses.
+fn planned_or_installed(
+    home: &Path,
+    found: &Resolved,
+    chosen: Vec<Packed>,
+) -> Result<Event, String> {
+    let plan = github_mods::plan_for(home, &chosen)?;
+    if plan.needs_approval() {
+        return Ok(Event::Planned(found.clone(), chosen, plan, home.to_owned()));
+    }
+    let done = github_mods::install_planned(home, found, &chosen, &plan, &|_, _| {})?;
+    Ok(Event::Installed(Ok(installed_message(found, &done, &plan))))
 }
 
 impl Launcher {
@@ -108,12 +142,15 @@ impl Launcher {
                         .as_ref()
                         .is_some_and(|o| github_mods::is_update(o, &found))
                     {
-                        self.github.newer.insert(id, found);
+                        self.github.newer.insert(id, Arc::new(found));
                     } else {
                         self.github.message = Some(Ok(trf("{id} is up to date.", &[("id", &id)])));
                     }
                 }
                 Event::Fetched(found, Ok(mods)) => self.github.stage = Stage::Pick(found, mods),
+                Event::Planned(found, chosen, plan, home) => {
+                    self.github.stage = Stage::Plan(found, chosen, plan, home)
+                }
                 Event::Fetched(_, Err(e)) => {
                     self.github.stage = Stage::Idle;
                     self.github.message = Some(Err(e));
@@ -138,6 +175,11 @@ impl Launcher {
     fn github_resolve(&mut self, link: github_mods::Link, update_of: Option<String>) {
         if self.github.busy() {
             return;
+        }
+        // A new request replaces the waiting approval: release its download instead of
+        // leaving it behind with no Cancel action.
+        if let Stage::Plan(found, ..) = &self.github.stage {
+            github_mods::discard(found);
         }
         self.github.message = None;
         self.github.stage = Stage::Working(trf(
@@ -172,24 +214,77 @@ impl Launcher {
         let home = self.mods.home();
         std::thread::spawn(move || {
             let fetched = github_mods::fetch(&found);
-            let result = match fetched {
+            let event = match fetched {
                 Ok(mods) if mods.len() == 1 || only.is_some() => {
-                    let done = finish(&home, &found, &mods, only.as_deref(), false);
-                    github_mods::discard(&found);
-                    Event::Installed(done)
+                    match github_mods::choose(&mods, only.as_deref(), false) {
+                        Ok(chosen) => {
+                            let chosen: Vec<Packed> = chosen.into_iter().cloned().collect();
+                            planned_or_installed(&home, &found, chosen)
+                                .unwrap_or_else(|e| Event::Installed(Err(e)))
+                        }
+                        Err(e) => Event::Installed(Err(e)),
+                    }
                 }
-                other => Event::Fetched(found, other),
+                other => Event::Fetched(found.clone(), other),
             };
-            let _ = tx.send(result);
+            if !matches!(event, Event::Fetched(..) | Event::Planned(..)) {
+                github_mods::discard(&found);
+            }
+            let _ = tx.send(event);
         });
     }
 
     fn github_pick(&mut self, found: Resolved, mods: Vec<Packed>, id: Option<String>) {
+        self.github.stage = Stage::Working(tr("Checking required mods…").into());
         let home = self.mods.home();
-        let done = finish(&home, &found, &mods, id.as_deref(), id.is_none());
-        github_mods::discard(&found);
-        let _ = self.github.tx.send(Event::Installed(done));
+        let tx = self.github.tx.clone();
+        std::thread::spawn(move || {
+            let event = match github_mods::choose(&mods, id.as_deref(), id.is_none()) {
+                Ok(chosen) => {
+                    let chosen: Vec<Packed> = chosen.into_iter().cloned().collect();
+                    planned_or_installed(&home, &found, chosen)
+                        .unwrap_or_else(|e| Event::Installed(Err(e)))
+                }
+                Err(e) => Event::Installed(Err(e)),
+            };
+            if !matches!(event, Event::Planned(..)) {
+                github_mods::discard(&found);
+            }
+            let _ = tx.send(event);
+        });
+    }
+
+    /// Commits an approved plan: the registry mods it installs (checked again under their
+    /// pins), the installed mods it turns on and the chosen GitHub mods, all or nothing.
+    fn github_approve(
+        &mut self,
+        found: Resolved,
+        chosen: Vec<Packed>,
+        plan: GithubPlan,
+        plan_home: PathBuf,
+    ) {
+        // The plan names exact versions for the instance it was built for: approving it in
+        // another instance would install into one and describe the other.
+        if plan_home != self.mods.home() {
+            github_mods::discard(&found);
+            self.github.stage = Stage::Idle;
+            self.github.message = Some(Err(tr(
+                "The instance changed since this plan was made. Start again.",
+            )
+            .into()));
+            return;
+        }
         self.github.stage = Stage::Working(tr("Installing…").into());
+        let home = self.mods.home();
+        let tx = self.github.tx.clone();
+        std::thread::spawn(move || {
+            let done = github_mods::install_planned(&home, &found, &chosen, &plan, &|_, _| {});
+            github_mods::discard(&found);
+            let event = Event::Installed(
+                done.map(|installed| installed_message(&found, &installed, &plan)),
+            );
+            let _ = tx.send(event);
+        });
     }
 
     fn github_field(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -285,6 +380,10 @@ impl Launcher {
             Stage::Pick(found, mods) => {
                 panel = panel.child(self.github_choice(&found, &mods, cx));
                 self.github.stage = Stage::Pick(found, mods);
+            }
+            Stage::Plan(found, chosen, plan, home) => {
+                panel = panel.child(self.github_plan(&found, &chosen, &plan, &home, cx));
+                self.github.stage = Stage::Plan(found, chosen, plan, home);
             }
         }
         match &self.github.message {
@@ -394,18 +493,94 @@ impl Launcher {
             .child(buttons)
     }
 
+    /// The exact additional versions the chosen mods require, before anything is committed.
+    fn github_plan(
+        &self,
+        found: &Resolved,
+        chosen: &[Packed],
+        plan: &GithubPlan,
+        home: &Path,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let mut lines = div().flex().flex_col().gap(px(2.));
+        for dep in &plan.install {
+            lines = lines.child(format!("{} {}", dep.id, dep.version));
+        }
+        if !plan.enable.is_empty() {
+            let mods: Vec<String> = plan
+                .enable
+                .iter()
+                .map(|d| format!("{} {}", d.id, d.version))
+                .collect();
+            lines = lines.child(trf("Turned on: {mods}", &[("mods", &mods.join(", "))]));
+        }
+        let (approve_found, approve_chosen, approve_plan, approve_home) = (
+            found.clone(),
+            chosen.to_vec(),
+            plan.clone(),
+            home.to_owned(),
+        );
+        let cancel_found = found.clone();
+        plate(&t)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(16.))
+            .text_size(px(theme::UI.px))
+            .text_color(t.ink)
+            .child(caps(tr("Also required")).text_color(t.muted))
+            .child(tr(
+                "Checked before anything is committed. Everything installs together, or nothing does.",
+            ))
+            .child(lines)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "github-plan-install",
+                            "Install with its required mods",
+                            Kind::Primary,
+                            &t,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.github_approve(
+                                approve_found.clone(),
+                                approve_chosen.clone(),
+                                approve_plan.clone(),
+                                approve_home.clone(),
+                            );
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button("github-plan-cancel", "Cancel", Kind::Ghost, &t).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                github_mods::discard(&cancel_found);
+                                this.github.stage = Stage::Idle;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+    }
+
     /// GitHub-specific actions, shared by both installed-mod lists.
     pub(super) fn github_actions(&self, origin: &Origin, busy: bool, cx: &Context<Self>) -> Div {
         let t = self.theme;
         let id = origin.id.clone();
         let mut right = div().flex().flex_wrap().items_center().gap(px(8.));
+        // Shared, not copied: a row renders every frame, and the click needs the exact
+        // resolution this frame showed.
         let known = self
             .github
             .newer
             .get(&id)
-            .filter(|_| self.github.home.as_deref() == Some(self.mods.home().as_path()))
-            .cloned();
-        let main = match &known {
+            .filter(|_| self.github.home.as_deref() == Some(self.mods.home().as_path()));
+        let main = match known {
             Some(latest) => {
                 let (latest, only) = (latest.clone(), id.clone());
                 button(
@@ -416,7 +591,7 @@ impl Launcher {
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.go(Page::Mods);
-                    this.github.stage = Stage::Review(latest.clone(), Some(only.clone()));
+                    this.github.stage = Stage::Review((*latest).clone(), Some(only.clone()));
                     cx.notify();
                 }))
             }
@@ -455,6 +630,7 @@ impl Launcher {
     pub(super) fn native_mod_actions(
         &self,
         row: &native_status::Installed,
+        mods_list: Option<&str>,
         busy: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -464,8 +640,10 @@ impl Launcher {
             || div().flex().items_center().gap(px(8.)),
             |origin| self.github_actions(origin, busy, cx),
         );
-        let home = self.mods.home();
-        let on = horizon_launcher::browser::java::is_enabled(&home, &row.id);
+        let on = match mods_list {
+            Some(list) => horizon_launcher::browser::java::is_enabled_in(list, &row.id),
+            None => horizon_launcher::browser::java::is_enabled(&self.mods.home(), &row.id),
+        };
         let id = row.id.clone();
         let display_name = row.display_name().to_owned();
         // A mod the stop names is decided on the panel: turning it off here would skip the
@@ -578,6 +756,7 @@ impl Launcher {
     pub(super) fn native_mod_row(
         &self,
         row: &native_status::Installed,
+        mods_list: Option<&str>,
         busy: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -598,7 +777,10 @@ impl Launcher {
                     .child(source)
                     .into_any_element(),
             ),
-            Some(self.native_mod_actions(row, busy, cx).into_any_element()),
+            Some(
+                self.native_mod_actions(row, mods_list, busy, cx)
+                    .into_any_element(),
+            ),
             &t,
         )
     }

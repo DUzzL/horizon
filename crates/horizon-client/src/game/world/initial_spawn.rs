@@ -94,6 +94,29 @@ fn preset_spawn_chunk(
         .then(|| BlockPos::new(x, 0, z).chunk())
 }
 
+/// The Horizon-only initial spawn search center of `horizon-extras` builds:
+/// its chunk, when the saved center is inside the world border. Without the
+/// feature there is no center, so a plain build keeps the vanilla origin.
+#[cfg(feature = "horizon-extras")]
+fn extras_spawn_chunk(
+    settings: &Tag,
+    border: &horizon_client::worldborder::WorldBorder,
+) -> Option<ChunkPos> {
+    let [x, z] = horizon_client::save::initial_spawn_search_center_in(settings)?;
+    border
+        .contains(f64::from(x) + 0.5, f64::from(z) + 0.5)
+        .then(|| BlockPos::new(x, 0, z).chunk())
+}
+
+/// The plain-build counterpart of `extras_spawn_chunk`: never a center.
+#[cfg(not(feature = "horizon-extras"))]
+fn extras_spawn_chunk(
+    _settings: &Tag,
+    _border: &horizon_client::worldborder::WorldBorder,
+) -> Option<ChunkPos> {
+    None
+}
+
 impl Game<'_> {
     fn spawn_columns(&self) -> Columns<'_, '_> {
         Columns {
@@ -113,14 +136,26 @@ impl Game<'_> {
             .world_gen_settings
             .clone()
             .or_else(|| horizon_client::save::world_gen_settings(&self.world_root));
-        if let Some(flat) = settings.as_ref().and_then(|s| {
+        let flat = settings.as_ref().and_then(|s| {
             horizon_client::flatgen::FlatTerrain::from_settings(
                 s,
                 self.pack.assets.registry,
                 world_biomes!(self),
                 self.level_shapes.overworld,
             )
-        }) {
+        });
+        // The Horizon-only center (behind `horizon-extras`) moves only the
+        // origin chunk; it takes precedence over the flat and preset
+        // origins, but a flat world's spawn height is preserved. Without
+        // the feature the key is ignored, exactly as absent.
+        if let Some(chunk) = settings
+            .as_ref()
+            .and_then(|s| extras_spawn_chunk(s, &self.border))
+        {
+            let height = flat.as_ref().map_or(64, |flat| flat.spawn_height());
+            return Ok(((chunk.x, chunk.z), height));
+        }
+        if let Some(flat) = flat {
             return Ok(((0, 0), flat.spawn_height()));
         }
         if self.options.test_terrain {
@@ -224,13 +259,6 @@ impl Game<'_> {
     pub(in crate::game) fn place_bonus_chest(&mut self, origin: [i32; 3]) -> Result<()> {
         use horizon_client::containers::BlockEntity;
         let (cx, cz) = (origin[0] >> 4, origin[2] >> 4);
-        let registry = &self.pack.assets.registry;
-        let (Some(chest), Some(torch)) = (
-            registry.default_state("minecraft:chest"),
-            registry.default_state("minecraft:torch"),
-        ) else {
-            return Ok(());
-        };
         let loaded = if self.is_dedicated_server() {
             self.world.chunks.contains_key(&(cx, cz))
         } else {
@@ -239,6 +267,30 @@ impl Game<'_> {
         if !loaded {
             return Ok(());
         }
+        // `MinecraftServer.setInitialSpawn`: the bonus-chest feature out of
+        // the `CONFIGURED_FEATURE` registry, placed at the spawn — the
+        // vanilla `bonus_chest` unless a data pack replaced it, in which
+        // case the replacement is what places.
+        let at = BlockPos::new(origin[0], origin[1], origin[2]);
+        if let Some((_, entities)) = self.with_level(|b, level, ticks| {
+            b.place_feature(level, ticks, "minecraft:bonus_chest", at)
+        }) {
+            // `level.addFreshEntity` in the feature, as `/place feature` hears.
+            for entity in entities {
+                self.spawn_entity_from_nbt(Tag::Compound(entity));
+            }
+            self.process_level_events()?;
+            return Ok(());
+        }
+        // No feature to place (no worldgen bundle here, or the entry does
+        // not decode): the vanilla feature's own placement below.
+        let registry = &self.pack.assets.registry;
+        let (Some(chest), Some(torch)) = (
+            registry.default_state("minecraft:chest"),
+            registry.default_state("minecraft:torch"),
+        ) else {
+            return Ok(());
+        };
         // `level.getRandom()`. Util.toShuffledList of the chunk's x and z.
         let random = &mut self.world.random;
         let mut shuffled = |min: i32| -> [i32; 16] {
@@ -397,31 +449,38 @@ impl Game<'_> {
     /// ServerPlayer.adjustSpawnLocation for a server's new player: where
     /// PlayerSpawnFinder.findSpawn puts their feet around the world spawn
     /// (`spawn`, the feet there), so that players new to a world don't all
-    /// stand in one spot. Vanilla waits for each candidate's chunk; a server
-    /// tick can't, so a candidate in a chunk not loaded yet is passed over,
-    /// and `spawn` stays when the search never reaches a loaded column.
-    pub(super) fn server_player_spawn(&mut self, spawn: [f64; 3]) -> [f64; 3] {
-        let suggestion = spawn.map(|v| v.floor() as i32);
-        let mut finder = self.spawn_finder(suggestion);
-        while let Some(candidate) = finder.next_candidate() {
-            let (x, z) = match candidate {
-                SpawnCandidate::Column(x, z) => (x, z),
-                SpawnCandidate::Suggestion => (suggestion[0], suggestion[2]),
-            };
-            if !self.streaming.is_lit(x >> 4, z >> 4) {
-                continue;
-            }
-            let feet = match candidate {
-                SpawnCandidate::Column(x, z) => level_respawn_pos(&self.spawn_columns(), x, z)
-                    .filter(|&pos| self.player_fits(pos))
-                    .map(bottom_center),
-                SpawnCandidate::Suggestion => Some(self.fixup_spawn_height(suggestion)),
-            };
-            if let Some(feet) = feet {
-                return [feet.x, feet.y, feet.z];
+    /// stand in one spot. As in vanilla, each candidate's chunk is waited
+    /// for rather than passed over: `Err` is the chunk to load (kept in
+    /// `state`'s finder, retried by the caller), `Ok` the feet.
+    pub(super) fn server_player_spawn(
+        &mut self,
+        spawn: [f64; 3],
+        state: &mut Option<PlayerSpawnFinder>,
+    ) -> std::result::Result<[f64; 3], (i32, i32)> {
+        let suggestion = state.as_ref().map_or_else(
+            || spawn.map(|v| v.floor() as i32),
+            |finder| finder.suggestion,
+        );
+        self.search_spawn(suggestion, state)
+            .map(|feet| [feet.x, feet.y, feet.z])
+    }
+    /// The chunks of the 7x7 around `feet`'s chunk that are not there yet
+    /// (neither resident nor lit): `PrepareSpawnTask.Preparing` loads that
+    /// area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk, 3)`) and
+    /// `Ready.spawn` waits for its entities before placing the player, so
+    /// quarters of it still loading hold the placement back.
+    pub(super) fn spawn_area_missing(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
+        let (cx, cz) = ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4);
+        let mut missing = Vec::new();
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                let key = (cx + dx, cz + dz);
+                if !self.streaming.is_lit(key.0, key.1) && !self.world.chunks.contains_key(&key) {
+                    missing.push(key);
+                }
             }
         }
-        spawn
+        missing
     }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
@@ -575,6 +634,67 @@ mod preset_spawn_tests {
         });
     }
 
+    /// `setInitialSpawn` looks the bonus-chest feature up in the
+    /// `CONFIGURED_FEATURE` registry: a data pack that replaced
+    /// `minecraft:bonus_chest` sees its own feature placed at the spawn,
+    /// and no chest is filled.
+    #[test]
+    #[ignore = "daily"]
+    fn a_replaced_bonus_chest_feature_is_the_one_placed() {
+        use horizon_world::worldgen::{
+            generator::GeneratorData, live::LiveFeatures, overrides::WorldgenOverrides,
+        };
+        use std::sync::Arc;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let mut overrides = WorldgenOverrides::default();
+            overrides.set(
+                "features",
+                "minecraft:bonus_chest",
+                r#"{"type":"minecraft:simple_block","to_place":{"type":"minecraft:simple","state":{"id":"minecraft:stone"}}}"#.into(),
+            );
+            let data = GeneratorData::load_with(
+                &game.options.resources.join("worldgen"),
+                game.pack.assets.registry,
+                &overrides,
+            )
+            .unwrap();
+            game.res
+                .behaviours()
+                .set_live_features(Arc::new(LiveFeatures::new(&data).unwrap().unwrap()));
+            // As in a dedicated server's settle: the spawn chunk resident.
+            game.options.execution_role =
+                crate::game::execution_role::ExecutionRole::DedicatedServer;
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    game.world.chunks.insert(
+                        (cx, cz),
+                        Arc::new(horizon_client::chunk::Chunk::empty(cx, cz)),
+                    );
+                    game.block_ticks
+                        .add_empty_chunk(ChunkPos::new(cx, cz))
+                        .unwrap();
+                }
+            }
+            game.place_bonus_chest([8, 100, 8]).unwrap();
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            assert_eq!(
+                game.world.block(8, 100, 8),
+                stone,
+                "the replaced feature placed its block at the spawn"
+            );
+            assert!(
+                game.world.block_entities.is_empty(),
+                "no bonus chest was filled: {:?}",
+                game.world.block_entities.keys().collect::<Vec<_>>()
+            );
+        });
+    }
+
     #[test]
     fn duplicate_and_unowned_spawn_centers_are_refused() {
         for names in [
@@ -585,5 +705,166 @@ mod preset_spawn_tests {
         ] {
             assert!(install_parts(&[ModEntry::new("test", Box::new(Registers(names)))]).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod server_spawn_tests {
+    use crate::game::native_guest_turn_tests::with_guests;
+
+    /// `ServerPlayer.adjustSpawnLocation` waits for each candidate's chunk:
+    /// a new guest whose spawn columns are unloaded is not placed (passed
+    /// over) — the join waits, then places at the suggestion once the
+    /// chunks around it are in.
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_guest_waits_for_its_spawn_chunk() {
+        with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.placed = false)
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(!guest.placed, "the join waits on the spawn search");
+            assert_eq!(game.pending_spawns.len(), 1);
+            assert!(
+                !game.spawn_wait.is_empty(),
+                "the candidate chunk is kept loading"
+            );
+            // `PrepareSpawnTask` after the candidate: the whole 7x7 around
+            // the spawn chunk (62, 62) loads before the placement, so the
+            // last corner still withheld holds it back.
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    if (x, z) != (65, 65) {
+                        game.streaming.insert_remote(
+                            &mut game.world,
+                            horizon_client::chunk::Chunk::empty(x, z),
+                        );
+                    }
+                }
+            }
+            game.resume_pending_spawns();
+            assert_eq!(game.pending_spawns.len(), 1, "the spawn area still loads");
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(!guest.placed, "the placement waits for the last corner");
+            game.streaming.insert_remote(
+                &mut game.world,
+                horizon_client::chunk::Chunk::empty(65, 65),
+            );
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the finished search places the guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
+    }
+
+    /// `spawn_wait` is tagged by level: a pending Overworld spawn's wait
+    /// is kept (not drained by another level's streaming) while another
+    /// dimension is in place, and the search completes after the swap back.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pending_spawn_survives_a_dimension_swap() {
+        with_guests(|game| {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| g.placed = false)
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            assert_eq!(game.pending_spawns.len(), 1);
+            assert!(
+                game
+                    .spawn_wait
+                    .iter()
+                    .all(|(d, _)| *d == crate::game::Dim::Overworld)
+                    && !game.spawn_wait.is_empty(),
+                "the candidate chunk is kept loading for its level"
+            );
+            game.enter_level(crate::game::Dim::Nether).unwrap();
+            assert!(
+                game
+                    .spawn_wait
+                    .iter()
+                    .all(|(d, _)| *d == crate::game::Dim::Overworld),
+                "the Overworld wait is kept for its own level, not drained here"
+            );
+            assert_eq!(game.pending_spawns.len(), 1, "the search itself survives");
+            game.enter_level(crate::game::Dim::Overworld).unwrap();
+            assert!(
+                !game.spawn_wait.is_empty(),
+                "the wait is still queued for the Overworld"
+            );
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    game.streaming.insert_remote(
+                        &mut game.world,
+                        horizon_client::chunk::Chunk::empty(x, z),
+                    );
+                }
+            }
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the finished search places the guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
+    }
+
+    /// `PrepareSpawnTask.Ready.spawn`'s wait covers a returning login too:
+    /// the saved place's 7x7 loads before the player is placed, corner
+    /// last.
+    #[test]
+    #[ignore = "daily"]
+    fn a_returning_guest_waits_for_its_spawn_area() {
+        with_guests(|game| {
+            let root = game.world_root.clone();
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    g.placed = false;
+                    g.position = [1000.5, 64.0, 1000.5];
+                    g.dimension = crate::game::Dim::Overworld.id().into();
+                    horizon_client::lan::playerdata::save_now_disk(g, &root, true).unwrap();
+                })
+                .unwrap();
+            game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
+            assert_eq!(game.pending_spawns.len(), 1, "the spawn area loads first");
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(!guest.placed, "the returning login waits");
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    if (x, z) != (65, 65) {
+                        game.streaming.insert_remote(
+                            &mut game.world,
+                            horizon_client::chunk::Chunk::empty(x, z),
+                        );
+                    }
+                }
+            }
+            game.resume_pending_spawns();
+            assert_eq!(game.pending_spawns.len(), 1, "the last corner still loads");
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(!guest.placed, "the placement waits for the last corner");
+            game.streaming.insert_remote(
+                &mut game.world,
+                horizon_client::chunk::Chunk::empty(65, 65),
+            );
+            game.resume_pending_spawns();
+            assert!(game.pending_spawns.is_empty());
+            let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+            assert!(guest.placed, "the loaded area places the returning guest");
+            assert_eq!(guest.position[0], 1000.5);
+            assert_eq!(guest.position[2], 1000.5);
+        });
     }
 }

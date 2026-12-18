@@ -49,7 +49,8 @@ pub enum Refusal {
     Offline { build: String, bytes: Option<u64> },
     /// The SDK's signature or checksums don't hold: never used.
     Unsigned { build: String, why: String },
-    /// The SDK is newer than this launcher reads (`what`: its schema, package format or Rust).
+    /// The SDK is newer than this launcher reads (`what`: its schema, package format, Rust or a
+    /// kind it does not know).
     UpdateLauncher { build: String, what: String },
     /// The SDK was made with an older Rust than this launcher compiles with.
     OlderRust { build: String, rust: String },
@@ -526,6 +527,12 @@ impl Sdk {
         &self.index.build.commit
     }
 
+    /// The signed index's SHA-256: what slice stamps name, and what a build
+    /// key must not reuse across.
+    pub(super) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
     /// The build as people read it.
     pub(super) fn shown(&self) -> String {
         shown(self.commit(), self.index.build.nightly.as_deref())
@@ -553,6 +560,17 @@ fn index_in(root: &Path, base: &Base, commit: &str) -> Result<Sdk, Refusal> {
         // Written only once verified: read as the same checks would, without the signature.
         if let Ok(mut sdk) = checked(&bytes, commit, dir.clone()) {
             sdk.vouched = vouched(base, &base.kept_keys, commit, &dir, &bytes);
+            // The current list pins a different index than the one kept (a
+            // republished SDK for this commit): fetch the pinned one fresh
+            // instead of judging/building against the superseded index, whose
+            // SHA a build key would then reuse. Offline (the fetch fails) the
+            // kept index stands, as it did: the slice paths still refuse
+            // anything today's pin does not agree with.
+            if !sdk.vouched && base.pin(&tag(commit), INDEX).is_some() {
+                if let Ok(fresh) = fetched(base, commit, dir.clone()) {
+                    return Ok(fresh);
+                }
+            }
             return Ok(sdk);
         }
     }
@@ -672,7 +690,7 @@ fn agrees(sdk: &Sdk, base: &Base, name: &str) -> Result<(), Refusal> {
         build: sdk.shown(),
         why,
     };
-    let asset = sdk.index.asset(name).map_err(|r| refused(r.to_string()))?;
+    let asset = sdk.index.asset(name).map_err(|r| newer(sdk, r))?;
     match base.pin(&tag(sdk.commit()), name) {
         Some(pin) if pin.sha256 != asset.sha256 || pin.size != asset.size => Err(refused(trf(
             "{name} is not the file Horizon's releases list pins",
@@ -687,6 +705,34 @@ fn agrees(sdk: &Sdk, base: &Base, name: &str) -> Result<(), Refusal> {
 fn trusted(sdk: &Sdk, base: &Base, name: &str) -> Result<(), Refusal> {
     agrees(sdk, base, name)?;
     vouch(sdk, base)
+}
+
+/// An SDK refusal that means the SDK is newer than this launcher reads: it lists a kind or a
+/// codec this launcher does not know. The build is newer, so updating the launcher is the way on.
+fn newer(sdk: &Sdk, refusal: sdk::Refusal) -> Refusal {
+    let (build, what) = match refusal {
+        sdk::Refusal::Kind { asset, kind } => (
+            sdk.shown(),
+            trf(
+                "unknown asset kind {kind}",
+                &[("kind", &format!("{asset}: {kind}"))],
+            ),
+        ),
+        sdk::Refusal::Codec { asset, codec } => (
+            sdk.shown(),
+            trf(
+                "unknown codec {codec}",
+                &[("codec", &format!("{asset}: {codec}"))],
+            ),
+        ),
+        other => {
+            return Refusal::Refused {
+                build: sdk.shown(),
+                why: other.to_string(),
+            };
+        }
+    };
+    Refusal::UpdateLauncher { build, what }
 }
 
 /// `sdk`, before anything is downloaded on its word: a kept index today's list and roles no longer
@@ -715,6 +761,14 @@ fn checked(bytes: &[u8], commit: &str, dir: PathBuf) -> Result<Sdk, Refusal> {
                 "package format {format}",
                 &[("format", &format.to_string())],
             ),
+        },
+        sdk::Refusal::Kind { kind, .. } => Refusal::UpdateLauncher {
+            build: build.clone(),
+            what: trf("unknown asset kind {kind}", &[("kind", &kind)]),
+        },
+        sdk::Refusal::Codec { codec, .. } => Refusal::UpdateLauncher {
+            build: build.clone(),
+            what: trf("unknown codec {codec}", &[("codec", &codec)]),
         },
         other => Refusal::Refused {
             build: build.clone(),
@@ -764,7 +818,7 @@ pub(super) fn surface(sdk: &Sdk, base: &Base) -> Result<mod_surface::Surface, Re
         why,
     };
     let kept = sdk.dir.join(NAME);
-    let listed = sdk.index.asset(NAME).map_err(|r| refused(r.to_string()))?;
+    let listed = sdk.index.asset(NAME).map_err(|r| newer(sdk, r))?;
     trusted(sdk, base, NAME)?;
     let bytes = match fs::read(&kept) {
         // Kept only once verified; a size that changed since is fetched again.
@@ -904,7 +958,7 @@ fn slices_in(
         .route_assets(route.inputs(), triple, side)
         .map_err(|r| match r {
             sdk::Refusal::Missing(_) => Refusal::Host,
-            other => refused(other.to_string()),
+            other => newer(sdk, other),
         })?;
     let dir = prebuilt.join(unit(sdk.commit(), triple, side));
     let package = Package::at(&dir);
@@ -927,11 +981,7 @@ fn slices_in(
     let mut fetched = Fetched::default();
     for (name, into) in &wanted {
         if !stamp_holds(sdk, name, into) {
-            fetched.total += sdk
-                .index
-                .asset(name)
-                .map_err(|r| refused(r.to_string()))?
-                .size;
+            fetched.total += sdk.index.asset(name).map_err(|r| newer(sdk, r))?.size;
         }
     }
     progress(fetched);
@@ -1033,11 +1083,7 @@ fn fetch_into(
         build: build.clone(),
         why,
     };
-    let size = sdk
-        .index
-        .asset(name)
-        .map_err(|r| refused(r.to_string()))?
-        .size;
+    let size = sdk.index.asset(name).map_err(|r| newer(sdk, r))?.size;
     let stamp = stamp_path(into);
     let tag = tag(sdk.commit());
     let start = fetched.done;
@@ -1049,7 +1095,7 @@ fn fetch_into(
                 true => parent.join(format!("{name}.{}.download", unique())),
                 false => parent.join(format!("{name}.download")),
             };
-            let listed = sdk.index.asset(name).map_err(|r| refused(r.to_string()))?;
+            let listed = sdk.index.asset(name).map_err(|r| newer(sdk, r))?;
             let total = fetched.total;
             // One place at a time: a wrong or short copy falls over to the next.
             let mut failed = None;

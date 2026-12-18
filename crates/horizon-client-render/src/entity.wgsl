@@ -324,6 +324,15 @@ struct ClippedEntity {
     let color = entity_written_color(in, entity_color(in, front));
     return ClippedEntity(color, min(in.clip.z + globals.world_view.y / in.proj.w, 1.0));
 }
+// Plain text has no source gain. Glow ink still carries its tier if one of a
+// pack's page programs was refused and we draw the shared atlas instead.
+fn world_text_color(in: Out, color: vec4<f32>) -> vec4<f32> {
+    if in.tier != 0u { return entity_written_color(in, color); }
+    return frame_stored(color);
+}
+@fragment fn fs_world_text(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return world_text_color(in, entity_color(in, front));
+}
 @fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return frame_stored(entity_color(in, front));
 }
@@ -374,6 +383,13 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         // Enchantment glint: item.fsh's GLINT path, sampled from
         // enchanted_glint_item at the `GLINT_TEXTURING` UV.
         color = glint_over(color, textureSample(glint_tex, glint_sampler, in.glint_uv));
+    } else if in.overlay == 46u {
+        // 46: a foil item faded by its caller (`FADED_GLINT_ITEM_OVERLAY`): the glint
+        // adds its shimmer, but `glint_over`'s alpha floor (`max(color.a, GlintAlpha)`)
+        // would stop the fade part-way, so the caller's alpha is kept.
+        let faded_alpha = color.a;
+        color = glint_over(color, textureSample(glint_tex, glint_sampler, in.glint_uv));
+        color.a = faded_alpha;
     } else if in.overlay == 36u {
         // Enchanted armour (mobs::render::ARMOR_GLINT): enchanted_glint_armor at the scrolling model UV.
         color = glint_over(
@@ -508,6 +524,15 @@ fn sun_weight(in: Out, added: vec3<f32>) -> f32 {
 // it to the frame. The light bytes carry the sprite's origin and the colour bytes its size, both
 // as breaking::stage_light packs them.
 fn energy_swirl_base(in: Out) -> vec4<f32> {
+    if in.overlay == 47u {
+        if textureSample(atlas, atlas_sampler, in.uv).a < 0.1 { discard; }
+        let alpha = globals.fog_ends.w;
+        let g = alpha * tinted_glint(
+            textureSample(glint_armor_tex, glint_sampler, armor_glint_uv(in.glint_uv)),
+            globals.colored_count.z,
+        );
+        return vec4(g.rgb * g.rgb, 1.0);
+    }
     let bytes = round(in.color * 255.0);
     let size = vec2(bytes.x + bytes.y * 256.0, bytes.z + bytes.w * 256.0) / 65535.0;
     let color = textureSample(atlas, atlas_sampler, crumbling_uv(in.uv, in.wrap, size, textureDimensions(atlas)));
@@ -521,6 +546,9 @@ fn energy_swirl_fog(in: Out) -> f32 {
 }
 @fragment fn fs_energy_swirl(in: Out) -> @location(0) vec4<f32> {
     let color = energy_swirl_base(in);
+    if in.overlay == 47u {
+        return frame_stored(vec4(color.rgb * (1.0 - energy_swirl_fog(in)), 0.0));
+    }
     return frame_stored(vec4(mix(color.rgb, globals.fog_color.rgb, energy_swirl_fog(in)), color.a));
 }
 

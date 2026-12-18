@@ -12,18 +12,18 @@ pub enum LoadingOverlayPhase {
     Preview,
 }
 
-/// How to draw the two halves of the branded logo with their original positions and UVs.
+/// How to draw the overlay's logo: Horizon's mark in Horizon builds, nothing in plain ones.
 // exhaustive: the renderer handles the complete set of logo draw modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 pub enum LoadingOverlayLogo {
-    /// Draw the stock logo at its original color and opacity.
+    /// Draw the logo in its own colors and opacity.
     Original,
     /// Skip the logo, leaving the background visible.
     Hidden,
     /// Multiply the logo by an ARGB tint and draw it with normal alpha blending.
     Tint(u32),
     /// Draw the original logo twice: subtract the first color, then add the second.
-    /// Each ARGB value is scaled by the logo texel and its alpha; zero alpha skips that pass.
+    /// Each ARGB value is scaled by the logo's color and alpha; zero alpha skips that pass.
     ChannelDeltas {
         /// ARGB channel differences to subtract from the background.
         darken: u32,
@@ -59,4 +59,20 @@ impl LoadingOverlayStyle {
             logo: LoadingOverlayLogo::Original,
         }
     }
+}
+
+/// The step of an in-flight resource-pack reload a `reload_overlay` hook is asked about,
+/// in the order the staging worker runs them. Mirrors the stock overlay's status lines
+/// ("Preparing resources", "Loading assets", "Loading pack tables", "Applying resources").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum ReloadOverlayStage {
+    /// The reload is being prepared (`Preparing resources`).
+    Preparing,
+    /// Pack assets are loading (`Loading assets`).
+    LoadingAssets,
+    /// Pack tables are loading (`Loading pack tables`).
+    LoadingTables,
+    /// The staged resources are being applied (`Applying resources`).
+    Applying,
 }

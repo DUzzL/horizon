@@ -96,6 +96,76 @@ impl Game<'_> {
         remote.tracked_entity(super::entity_id_to_wire(entity.id()))
     }
 
+    /// Project the exact hitbox walk, using this client's entity epoch and packet state.
+    pub(super) fn native_debug_hitboxes(
+        &self,
+        alpha: f32,
+        hitboxes: &mut Vec<mod_api::DebugEntityHitbox>,
+    ) {
+        let remote = self.remote.as_ref().filter(|r| r.has_level());
+        let epoch = self.native_lifecycle.epoch();
+        let kind_name = |id: i32| {
+            let remote = remote?;
+            if id == remote.entity_id {
+                return Some("minecraft:player");
+            }
+            remote.tracked_entity(id).map(|(kind, _)| kind)
+        };
+        let visible_entity = |id: i32| Some((EntityRef::new(epoch?, id as u32), kind_name(id)?));
+        let handle = |id| visible_entity(id).map(|(entity, _)| entity);
+        let type_key = mod_api::__private::resolved_entity_type_key;
+        self.for_each_debug_hitbox(alpha, |id, projectile, parent, shape| {
+            let id = id as i32;
+            let mut hitbox = mod_api::DebugEntityHitbox::from_box(shape.position, shape.bounds);
+            if let Some(parent) = parent {
+                hitbox.part_of = handle(parent as i32);
+                hitbox.entity = hitbox
+                    .part_of
+                    .map(|parent| EntityRef::new(parent.epoch(), id as u32));
+            } else {
+                if let Some((entity, kind)) = visible_entity(id) {
+                    hitbox.entity = Some(entity);
+                    hitbox.kind = type_key(kind);
+                }
+                hitbox.eye_height = f64::from(shape.eye);
+                let [x, y, z] = shape.position;
+                hitbox.eye = Some([x, y + hitbox.eye_height, z]);
+                hitbox.look = Some(horizon_client::gizmos::view_vector(
+                    shape.view.0,
+                    shape.view.1,
+                ));
+                hitbox.living = shape.living;
+                hitbox.seat = remote
+                    .and_then(|r| {
+                        if id == r.entity_id {
+                            self.riding
+                        } else {
+                            r.passenger_vehicles
+                                .get(&(id as u32))
+                                .map(|seat| seat.vehicle)
+                        }
+                    })
+                    .and_then(|vehicle| {
+                        let offset = shape
+                            .vehicle_attachment
+                            .filter(|&(seated_in, _)| seated_in == vehicle)
+                            .map_or(0.0, |(_, offset)| offset);
+                        Some((handle(vehicle as i32)?, [x, y + offset, z]))
+                    });
+                hitbox.projectile = projectile;
+                if projectile
+                    && let Some((owner, kind)) = remote
+                        .and_then(|r| r.tracked_projectile_owner(id))
+                        .and_then(visible_entity)
+                {
+                    hitbox.projectile_owner = Some(owner);
+                    hitbox.projectile_owner_kind = type_key(kind);
+                }
+            }
+            hitboxes.push(hitbox);
+        });
+    }
+
     /// The tracked display's position at the current interpolation tick.
     fn native_client_display_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
         let id = super::entity_id_to_wire(entity.id());
@@ -108,9 +178,26 @@ impl Game<'_> {
     pub(super) fn native_client_display_bounds(&self, entity: EntityRef) -> Option<Aabb> {
         let [x, y, z] = self.native_client_display_position(entity)?;
         let position = Vec3::new(x, y, z);
-        // The dimensions of all three display types are zero. Width and height
-        // metadata enlarge only the renderer's culling box.
-        Some(Aabb::new(position, position))
+        // The dimensions of all three display types are zero unless `entity_size` resized them.
+        // Width and height metadata enlarge only the renderer's culling box.
+        Some(self.client_copy_box(
+            entity.id(),
+            position,
+            [0.0, 0.0, 0.0],
+            Aabb::new(position, position),
+        ))
+    }
+
+    /// The live client box of any tracked non-mob copy, honouring its `entity_size` answer.
+    pub(super) fn native_client_tracked_bounds(&self, entity: EntityRef) -> Option<Aabb> {
+        self.native_client_tracked(entity)?;
+        self.client_copy_bounds_for_id(entity.id())
+    }
+
+    /// The live client eye height of a tracked non-mob copy when its `entity_size` answer holds.
+    pub(super) fn native_client_tracked_eye_height(&self, entity: EntityRef) -> Option<f64> {
+        self.native_client_tracked(entity)?;
+        self.client_copy_eye_height_for_id(entity.id())
     }
 
     /// What a handle names now, or None for a stale or foreign one.
@@ -300,9 +387,8 @@ impl Game<'_> {
     /// `client_entities_in`. The walk
     /// is in entity-list order followed by players; each overlap requires a
     /// handle lookup, so cost grows with the box's contents. Tridents cannot
-    /// yet resolve; frames, paintings and other special entities
-    /// are not on the entity-list walk. The dragon follows ordinary entities;
-    /// its eight intersecting parts follow players (`Level.getEntities`).
+    /// yet resolve; item frames and paintings follow the listed entities, then
+    /// displays, the dragon, players, and the dragon's parts (`Level.getEntities`).
     /// During `hears_projectile_impacts`, the projectile list is taken out of
     /// the game and is not visible; it is restored for `projectile_impact`.
     pub(super) fn level_entities_in(
@@ -325,6 +411,7 @@ impl Game<'_> {
             return None;
         }
         let mut ids = self.listed_entities_in(bounds);
+        self.append_hanging_query_ids(bounds, &mut ids);
         ids.extend(self.others.iter().filter_map(|entity| {
             (entity.id != 0 && bounds.intersects(entity.display_bounds()?)).then_some(entity.id)
         }));
@@ -446,18 +533,32 @@ impl Game<'_> {
         scan!(tail, ids);
         ids
     }
-    /// `ClientLevel.getEntities` for `level_entities_in`: the entities the server
-    /// tracks to this client in entity-list order, other players among them (a
-    /// tracked player has a client copy, so its handle resolves), displays by id,
-    /// the dragon and then the window's own player unless it spectates, then the
-    /// dragon's parts.
-    /// None before login or for a level the client does not show.
+    /// `ClientLevel.getEntities` for `level_entities_in`: tracked entities,
+    /// item frames and paintings, displays by id, the dragon, local player
+    /// (unless spectating), and dragon parts. None before login or wrong level.
     fn client_entities_in(&self, level: LevelRef, bounds: Aabb) -> Option<Vec<EntityRef>> {
         let remote = self.remote.as_ref().filter(|r| r.logged_in)?;
         if level.dimension() != self.native_level_key() {
             return None;
         }
-        let mut ids = self.listed_entities_in(bounds);
+        let mut ids = if remote.entities.values().any(|t| t.size_answer.is_some()) {
+            let all = entity_lists_of!(self);
+            let mut ids = Vec::new();
+            for_each_entity!(all, entity => {
+                if entity.id() != 0 && !entity.is_removed() {
+                    let entity_bounds = self
+                        .client_copy_bounds_for_id(entity.id())
+                        .unwrap_or_else(|| entity.bounds());
+                    if bounds.intersects(entity_bounds) {
+                        ids.push(entity.id());
+                    }
+                }
+            });
+            ids
+        } else {
+            self.listed_entities_in(bounds)
+        };
+        self.append_hanging_query_ids(bounds, &mut ids);
         let first_display = ids.len();
         ids.extend(self.text_displays.keys().filter_map(|&id| {
             if id == 0 {
@@ -595,7 +696,7 @@ impl Game<'_> {
             return Ok(false);
         }
         use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
-        if !self.transactions.is_empty() && type_for(WATER_CAULDRON).is_some() {
+        if self.transaction_open_here() && type_for(WATER_CAULDRON).is_some() {
             let old = self.world.block(pos[0], pos[1], pos[2]);
             let facts = self.res.facts();
             let was = facts.get(old).name.as_ref();
@@ -610,6 +711,61 @@ impl Game<'_> {
             }
         }
         Ok(self.native_set_block(level.dimension_id(), pos, state, flags.bits()))
+    }
+    /// Run `Block.setPlacedBy` for the block already standing at `pos`, with no placer and an
+    /// optional read-only `stack`: vanilla's `setPlacedBy` work, then `BlockPart::set_placed_by`.
+    /// Does not notify `ItemPart::on_block_placed_by`.
+    pub(super) fn level_set_placed_by(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        stack: Option<&ItemStack>,
+    ) -> bool {
+        if !self.native_level_write_allowed(level, pos) || self.dim.key() != level.dimension() {
+            return false;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        self.with_level(|b, level, ticks| b.set_placed_by_state(level, ticks, at, state));
+        // `set_placed_by_state` skips the dried ghast (its place sound is the
+        // caller's in a real placement); nothing has played it here.
+        if self.res.facts().get(state).has_class("DriedGhastBlock") {
+            let sound = if self.block_state_property(state, "waterlogged") == Some("true") {
+                "minecraft:block.dried_ghast.place_in_water"
+            } else {
+                "minecraft:block.dried_ghast.place"
+            };
+            self.level_events
+                .push(horizon_world::level::LevelEvent::Sound {
+                    pos: at,
+                    sound: sound.into(),
+                    volume: 1.0,
+                    pitch: 1.0,
+                });
+        }
+        if matches!(
+            self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+            Some(horizon_client::containers::BlockEntity::CommandBlock(_))
+        ) {
+            let data = stack.is_some_and(|s| {
+                s.data().is_some_and(|d| {
+                    d.other(horizon_client::block_entity_item::BLOCK_ENTITY_DATA)
+                        .is_some()
+                })
+            });
+            self.command_block_placed((pos[0], pos[1], pos[2]), !data);
+        }
+        if let Some(stack) = stack
+            && matches!(
+                self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                Some(horizon_client::containers::BlockEntity::Jukebox(_))
+            )
+        {
+            self.jukebox_placed(pos, stack);
+        }
+        self.block_set_placed_by(level, at, None, stack);
+        let _ = self.process_level_events();
+        true
     }
     /// Remove a block in place (`Level.removeBlock`), preserving its fluid.
     pub(super) fn level_remove_block(
@@ -1091,7 +1247,7 @@ impl Game<'_> {
         }
         // One resend for each changed column, however many of its cells changed.
         for key in columns {
-            self.after_commit(crate::game::transactions::After::Biome(key));
+            self.after_commit_here(crate::game::transactions::After::Biome(key));
         }
         Ok(changed)
     }
@@ -1118,7 +1274,7 @@ impl Game<'_> {
             && self.world.loaded(pos[0], pos[2])
             && self.world.shape.contains_y(pos[1])
     }
-    /// The supplied state's block-local outline or collision boxes at a level
+    /// The supplied state's block-local outline, collision or visual boxes at a level
     /// position with an empty context. The world is never modified. Returns None
     /// on a client, for a stale handle or for a closed level. Unloaded neighbors
     /// read as air; collision errors return no boxes, like `block_collision`.
@@ -1147,7 +1303,7 @@ impl Game<'_> {
         };
         Some(self.state_shape_boxes(world, anims, state, pos, kind))
     }
-    /// Clip a ray against collider or outline shapes, without fluids, in the world
+    /// Clip a ray against collider, outline or visual shapes and optional fluids, in the world
     /// `native_level_view_world` reads, with an empty collision context. The legacy
     /// form of `level_clip_typed`: a miss answers the miss hit, and an unloaded
     /// column, a stale level or a non-finite ray answers None.
@@ -1165,10 +1321,10 @@ impl Game<'_> {
             to,
         )
     }
-
-    /// Gameplay's face support in the current or a parked server level, including
-    /// live block entities for dynamic shapes. None for stale or closed levels,
-    /// unloaded blocks, unsupported states or a shape query error.
+    /// Gameplay's face support in the current or a parked server level, or on a client
+    /// in the level it shows or a viewed level, including live block entities for dynamic
+    /// shapes. None for stale or closed levels, unloaded blocks, positions outside build
+    /// height, unsupported states or a shape query error.
     pub(super) fn level_block_face_sturdy(
         &self,
         level: LevelRef,
@@ -1177,35 +1333,16 @@ impl Game<'_> {
         support: mod_api::SupportType,
     ) -> Option<bool> {
         let state = self.level_block_state(level, pos)?;
-        let direction = block_face_direction(face);
-        let b = self.res.behaviours();
-        if !b.has_cached_support(state) {
-            use horizon_client::collisions::SceneCollisions;
-            use horizon_world::{block_support::SupportType, dynamic_support::DynamicSupport};
-            let binding = self.res.collision();
-            let dynamic = DynamicSupport::from_state(binding.registry().state(state)?).ok()??;
-            let world = self.native_level_world(level)?;
-            let mut scene = SceneCollisions {
-                world,
-                binding,
-                subject: None,
-            };
-            let support = match support {
-                mod_api::SupportType::Full => SupportType::Full,
-                mod_api::SupportType::Center => SupportType::Center,
-                mod_api::SupportType::Rigid => SupportType::Rigid,
-                _ => unreachable!("mod_api::SupportType: unhandled variant"),
-            };
-            return dynamic
-                .is_face_sturdy(&mut scene, pos, direction, support)
-                .ok();
-        }
-        Some(match support {
-            mod_api::SupportType::Full => b.is_face_sturdy(state, direction),
-            mod_api::SupportType::Center => b.is_face_sturdy_center(state, direction),
-            mod_api::SupportType::Rigid => b.is_face_sturdy_rigid(state, direction),
-            _ => unreachable!("mod_api::SupportType: unhandled variant"),
-        })
+        let world = self.native_level_view_world(level)?;
+        face_sturdy_in(
+            world,
+            self.res.behaviours(),
+            self.res.collision(),
+            state,
+            pos,
+            face,
+            support,
+        )
     }
 
     /// The entity's position (`Entity.position`): its feet, the middle of
@@ -2807,6 +2944,174 @@ pub(super) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn neighbor_changed_writes_blocks_immediately_and_bounds_recursion() {
+        use mod_api::{
+            BlockKey, BlockPart, BlockUpdateFlags, Hooks, LevelWriteHost, ModEntry, Mods,
+            NeighborChangedEvent, Registrar, RegistrationContext,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ImmediateToggle {
+            lamp_pos: [i32; 3],
+        }
+        #[mod_api::horizon_part]
+        impl BlockPart for ImmediateToggle {
+            fn neighbor_changed(
+                &self,
+                level: &mut dyn LevelWriteHost,
+                event: &mut NeighborChangedEvent,
+            ) {
+                let pos = [event.pos.x, event.pos.y, event.pos.z];
+                if level.has_neighbor_signal(pos)
+                    && let Some(state) = level
+                        .block_state(self.lamp_pos)
+                        .and_then(|state| level.state_with_property(state, "lit", "true"))
+                {
+                    level.set_block(
+                        self.lamp_pos,
+                        state,
+                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                    );
+                }
+            }
+        }
+
+        struct PingPong {
+            own: BlockKey,
+            other: BlockKey,
+            calls: Arc<AtomicUsize>,
+        }
+        #[mod_api::horizon_part]
+        impl BlockPart for PingPong {
+            fn neighbor_changed(
+                &self,
+                level: &mut dyn LevelWriteHost,
+                event: &mut NeighborChangedEvent,
+            ) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let target = if event.state.block() == self.other {
+                    self.own
+                } else {
+                    self.other
+                };
+                if let Some(next) = level.block_state_default(target) {
+                    level.set_block(
+                        [event.pos.x, event.pos.y, event.pos.z],
+                        next,
+                        BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
+                    );
+                }
+            }
+        }
+
+        struct WriterMod {
+            lamp_pos: [i32; 3],
+            calls: Arc<AtomicUsize>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for WriterMod {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                let glass = r.block_key("minecraft:glass");
+                r.block_part(
+                    glass,
+                    ImmediateToggle {
+                        lamp_pos: self.lamp_pos,
+                    },
+                );
+                let white = r.block_key("minecraft:white_wool");
+                let black = r.block_key("minecraft:black_wool");
+                r.block_part(
+                    white,
+                    PingPong {
+                        own: white,
+                        other: black,
+                        calls: self.calls.clone(),
+                    },
+                );
+                r.block_part(
+                    black,
+                    PingPong {
+                        own: black,
+                        other: white,
+                        calls: self.calls.clone(),
+                    },
+                );
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lamp_pos = [6, 64, 3];
+        let mods: Mods = vec![ModEntry::new(
+            "neighbor_write_test",
+            Box::new(WriterMod {
+                lamp_pos,
+                calls: calls.clone(),
+            }),
+        )]
+        .into();
+
+        mod_platform::testing::with_mods(mods.clone(), || {
+            mod_platform::__private::part_tests::install_parts_fixture(&mods).unwrap();
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                let registry = game.pack.assets.registry;
+                let glass = registry.default_state("minecraft:glass").unwrap();
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let redstone = registry.default_state("minecraft:redstone_block").unwrap();
+                let unlit_lamp = registry.default_state("minecraft:redstone_lamp").unwrap();
+                let lit_lamp = registry
+                    .resolve(&horizon_world::chunk::BlockState {
+                        name: "minecraft:redstone_lamp".into(),
+                        properties: [("lit", "true")]
+                            .into_iter()
+                            .map(|(k, v)| (k.into(), v.into()))
+                            .collect(),
+                    })
+                    .unwrap();
+                let wool_white = registry.default_state("minecraft:white_wool").unwrap();
+                for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+                    let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                    chunk.lit = true;
+                    game.world.chunks.insert((x, z), Arc::new(chunk));
+                }
+                let dimension = game.dim.id().to_owned();
+
+                // 1. Immediate same-tick block write: powering glass toggles the lamp at
+                //    `lamp_pos` synchronously inside `neighbor_changed`, with no scheduled tick.
+                game.world.set(6, 64, 4, glass).unwrap();
+                game.world.set(lamp_pos[0], lamp_pos[1], lamp_pos[2], unlit_lamp).unwrap();
+                assert!(game.native_set_block(&dimension, [6, 64, 5], redstone, 3));
+                assert_eq!(
+                    game.world.block(lamp_pos[0], lamp_pos[1], lamp_pos[2]),
+                    lit_lamp,
+                    "lamp must be lit immediately in the same tick inside neighbor_changed"
+                );
+
+                // 2. Bounded recursive neighbour writes: two adjacent wool blocks toggle each
+                //    other on every `neighbor_changed`, bounded cleanly by maxChainedNeighborUpdates.
+                game.world.set(10, 64, 10, wool_white).unwrap();
+                game.world.set(11, 64, 10, wool_white).unwrap();
+                game.world.set(9, 64, 10, stone).unwrap();
+                game.block_ticks.set_max_chained_neighbor_updates(12);
+                assert!(game.native_set_block(&dimension, [9, 64, 10], redstone, 3));
+                let total = calls.load(Ordering::Relaxed);
+                assert!(
+                    total > 2,
+                    "recursive neighbour writes should chain across adjacent parts (got {total})"
+                );
+                assert!(
+                    total <= 80,
+                    "recursive neighbour writes must stay bounded by maxChainedNeighborUpdates (got {total})"
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_level_handle_reads_redstone_through_should_check_weak_power() {
         use horizon_core::geometry::Direction::West;
 
@@ -2820,6 +3125,58 @@ pub(super) mod tests {
             // Strong power into the glass is its own; the part changes only what it conducts.
             assert_eq!(level.direct_signal_to(game, [5, 64, 5]), Some(15));
             assert_eq!(level.direct_signal_to(game, [4, 64, 5]), Some(0));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_placement_view_reads_redstone_and_collision_shapes() {
+        use horizon_core::geometry::Direction::{East, North, West};
+        use mod_api::LevelHost;
+
+        with_game(|game| {
+            lever_on(game, "minecraft:stone");
+            let (stone, lever, beside, far, unloaded) = (
+                [5, 64, 5],
+                [6, 64, 5],
+                [4, 64, 5],
+                [5, 64, 9],
+                [1000, 64, 1000],
+            );
+            game.with_level(|_, level, ticks| {
+                // Plain `GameLevel` answers `collision_shape`, and returns `None` for signals.
+                assert_eq!(level.try_has_neighbor_signal(beside), None);
+                assert_eq!(level.try_best_neighbor_signal(beside), None);
+                assert_eq!(level.try_direct_signal_to(stone), None);
+                assert_eq!(level.try_signal(lever, North), None);
+                assert_eq!(level.try_direct_signal(lever, East), None);
+                assert_eq!(
+                    level.collision_shape(stone),
+                    Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
+                );
+                assert_eq!(level.collision_shape(far), Some(vec![]));
+                assert_eq!(level.collision_shape(unloaded), None);
+                assert_eq!(level.collision_shape([5, -100, 5]), None);
+
+                // `LevelView` (what `state_for_placement` and `can_survive` receive) answers both.
+                let view = super::super::mod_api_host::LevelView::new(&*level, &*ticks);
+                assert_eq!(view.try_has_neighbor_signal(beside), Some(true));
+                assert_eq!(view.try_best_neighbor_signal(beside), Some(15));
+                assert_eq!(view.try_direct_signal_to(stone), Some(15));
+                assert_eq!(view.try_direct_signal_to(beside), Some(0));
+                assert_eq!(view.try_signal(lever, North), Some(15));
+                assert_eq!(view.try_direct_signal(lever, East), Some(15));
+                assert_eq!(view.try_direct_signal(lever, North), Some(0));
+                assert_eq!(view.try_signal(stone, West), Some(15));
+                assert_eq!(view.try_has_neighbor_signal(far), Some(false));
+                assert_eq!(view.try_best_neighbor_signal(far), Some(0));
+                assert_eq!(
+                    view.collision_shape(stone),
+                    Some(vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
+                );
+                assert_eq!(view.collision_shape(far), Some(vec![]));
+                assert_eq!(view.collision_shape(unloaded), None);
+            });
         });
     }
 
@@ -3362,6 +3719,7 @@ pub(super) mod tests {
                 mob.extra.set_body_stack(Some(stack.clone()));
                 let index = game.mobs.len();
                 game.mobs.push(mob);
+                game.inventory[game.selected] = Some(ItemStack::new("minecraft:shears", 1));
                 let used = if item.ends_with("carpet") {
                     game.interact_llama(index, "minecraft:shears")
                 } else {
@@ -4708,7 +5066,7 @@ pub(super) mod tests {
             game.world.set(1, 64, 0, stone).unwrap();
             let from = [0.5, 64.5, 0.5];
             let to = [2.5, 64.5, 0.5];
-            for mode in [Block::Collider, Block::Outline] {
+            for mode in [Block::Collider, Block::Outline, Block::Visual] {
                 let ClipOutcome::Hit(hit) = level
                     .clip_typed(game, from, to, mode, Fluid::None, CollisionContext::Empty)
                     .unwrap()
@@ -4721,6 +5079,67 @@ pub(super) mod tests {
                 assert_eq!(hit.location, [1.0, 64.5, 0.5]);
                 assert!(!hit.inside && !hit.world_border);
             }
+            let glass = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:glass")
+                .unwrap();
+            game.world.set(1, 65, 0, glass).unwrap();
+            let glass_from = [0.5, 65.5, 0.5];
+            let glass_to = [2.5, 65.5, 0.5];
+            let collider_glass = level
+                .clip(game, glass_from, glass_to, Block::Collider, Fluid::None)
+                .unwrap();
+            assert!(!collider_glass.miss);
+            assert_eq!(collider_glass.block, [1, 65, 0]);
+            let visual_glass = level
+                .clip(game, glass_from, glass_to, Block::Visual, Fluid::None)
+                .unwrap();
+            assert!(visual_glass.miss);
+            // Soul sand's visual shape is the full cube though its collision
+            // shape stops at 0.875: a ray at 0.95 hits only visually.
+            let soul_sand = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:soul_sand")
+                .unwrap();
+            game.world.set(1, 66, 0, soul_sand).unwrap();
+            let sand_from = [0.5, 66.95, 0.5];
+            let sand_to = [2.5, 66.95, 0.5];
+            let collider_sand = level
+                .clip(game, sand_from, sand_to, Block::Collider, Fluid::None)
+                .unwrap();
+            assert!(collider_sand.miss);
+            let visual_sand = level
+                .clip(game, sand_from, sand_to, Block::Visual, Fluid::None)
+                .unwrap();
+            assert!(!visual_sand.miss);
+            assert_eq!(visual_sand.block, [1, 66, 0]);
+            // Four snow layers: the outline (visual shape) reaches 0.5, the
+            // collision shape only 0.375, so a ray at 0.45 hits visually only.
+            let snow = {
+                let registry = &game.pack.assets.registry;
+                let mut state = registry
+                    .state(registry.default_state("minecraft:snow").unwrap())
+                    .unwrap()
+                    .clone();
+                state.properties.insert("layers".into(), "4".into());
+                registry.id(&state).unwrap()
+            };
+            game.world.set(1, 68, 0, snow).unwrap();
+            let snow_from = [0.5, 68.45, 0.5];
+            let snow_to = [2.5, 68.45, 0.5];
+            let collider_snow = level
+                .clip(game, snow_from, snow_to, Block::Collider, Fluid::None)
+                .unwrap();
+            assert!(collider_snow.miss);
+            let visual_snow = level
+                .clip(game, snow_from, snow_to, Block::Visual, Fluid::None)
+                .unwrap();
+            assert!(!visual_snow.miss);
+            assert_eq!(visual_snow.block, [1, 68, 0]);
             assert_eq!(
                 level.clip_typed(
                     game,
@@ -5063,6 +5482,19 @@ pub(super) mod tests {
         let lectern = shape(&mut game, "minecraft:lectern", BlockShapeKind::Collision);
         assert!(contains(&lectern, [0.5, 0.5, 0.5]));
         assert!(!contains(&lectern, [0.1, 0.5, 0.1]));
+        assert!(shape(&mut game, "minecraft:powder_snow", BlockShapeKind::Visual).is_empty());
+        assert_eq!(
+            shape(&mut game, "minecraft:oak_fence", BlockShapeKind::Visual),
+            fence
+        );
+        assert_eq!(
+            shape(&mut game, "minecraft:mud", BlockShapeKind::Visual),
+            vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
+        );
+        assert_eq!(
+            shape(&mut game, "minecraft:stone_slab", BlockShapeKind::Visual),
+            vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]]
+        );
     }
 
     #[test]
@@ -5284,7 +5716,7 @@ pub(super) mod tests {
             assert_eq!(game.world.block(5, 64, 0), water);
             game.world.set(5, 64, 0, waterlogged).unwrap();
             let removed = game.with_level(|_, level, ticks| {
-                let mut host = super::super::mod_api_host::LevelTicks { level, ticks };
+                let mut host = super::super::mod_api_host::LevelTicks::new(level, ticks);
                 mod_api::LevelWriteHost::remove_block(&mut host, [5, 64, 0], moved)
             });
             assert!(removed);
@@ -6306,3 +6738,45 @@ mod restitution_replay_tests;
 #[cfg(test)]
 #[path = "native_entity_refs/sculk_teleport_tests.rs"]
 mod sculk_teleport_tests;
+
+/// `BlockState.isFaceSturdy(level, pos, face, support)` of `state` at `pos` in `world`: the
+/// exported support cache, or the dynamic shape (with the block entity) where the cache cannot
+/// answer. None for an unsupported state or a shape query error.
+pub(in crate::game) fn face_sturdy_in(
+    world: &horizon_client::world::World,
+    behaviours: &horizon_world::level::Behaviours,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    state: BlockStateId,
+    pos: [i32; 3],
+    face: BlockFace,
+    support: mod_api::SupportType,
+) -> Option<bool> {
+    let direction = block_face_direction(face);
+    let b = behaviours;
+    if !b.has_cached_support(state) {
+        use horizon_client::collisions::SceneCollisions;
+        use horizon_world::{block_support::SupportType, dynamic_support::DynamicSupport};
+        let binding = collision;
+        let dynamic = DynamicSupport::from_state(binding.registry().state(state)?).ok()??;
+        let mut scene = SceneCollisions {
+            world,
+            binding,
+            subject: None,
+        };
+        let support = match support {
+            mod_api::SupportType::Full => SupportType::Full,
+            mod_api::SupportType::Center => SupportType::Center,
+            mod_api::SupportType::Rigid => SupportType::Rigid,
+            _ => unreachable!("mod_api::SupportType: unhandled variant"),
+        };
+        return dynamic
+            .is_face_sturdy(&mut scene, pos, direction, support)
+            .ok();
+    }
+    Some(match support {
+        mod_api::SupportType::Full => b.is_face_sturdy(state, direction),
+        mod_api::SupportType::Center => b.is_face_sturdy_center(state, direction),
+        mod_api::SupportType::Rigid => b.is_face_sturdy_rigid(state, direction),
+        _ => unreachable!("mod_api::SupportType: unhandled variant"),
+    })
+}

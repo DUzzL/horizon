@@ -11,6 +11,7 @@ use horizon_client::{
     Result,
     controller_notice::{Notice, NoticeId, Priority},
     controller_ui::Device,
+    flickstick::FlickStick,
     gamepad::{self, Button, Edges, GlyphOf, GlyphStyle, MenuJob, PadState, Route, Rumble},
     keymapping::SNEAK,
     pad_glyph::{Glyph, Glyphs},
@@ -94,6 +95,8 @@ pub(super) struct Pads {
     /// A key or mouse button was pressed in play since the pad was last touched: the keyboard and
     /// mouse have it, though only moving the mouse takes the pad out of use.
     pub(super) keyboard_took_over: bool,
+    /// What the last press while playing came from: the pad splitscreen, turned on, leaves to P1.
+    pub(super) played: Played<PadId>,
     pub(super) style: GlyphStyle,
     /// The controller driving this player, or else the first one its own reader sees.
     pub(super) device: Option<Device>,
@@ -101,6 +104,8 @@ pub(super) struct Pads {
     connections: Vec<Connection>,
     /// The right stick's turn still easing out under the cinematic camera.
     look: gamepad::SmoothLook,
+    /// Flick stick's last stick angle, while the option is on.
+    flick: FlickStick,
     /// The cursor the pad drives in menus.
     pub(super) menu: super::pad_menu::MenuCursor,
     /// The radial menu while its opener is held, and the page it stays on.
@@ -225,6 +230,33 @@ pub(in crate::game) enum PadEvent {
     Back(PadId),
 }
 
+/// What the last press while playing (no screen open) came from. Menu clicks and keys, held keys
+/// repeating, sticks and presses the game doesn't get (another window's) don't count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Played<Id> {
+    #[default]
+    KeyboardMouse,
+    /// Which pad; none for the virtual one.
+    Pad(Option<Id>),
+}
+
+impl<Id: Copy + Eq> Played<Id> {
+    /// The pad that plays, whichever was touched since.
+    pub(super) fn pad(self) -> Option<Id> {
+        match self {
+            Played::KeyboardMouse => None,
+            Played::Pad(id) => id,
+        }
+    }
+
+    /// `id` disconnected: back under that id, it may be another.
+    pub(super) fn gone(&mut self, id: Id) {
+        if self.pad() == Some(id) {
+            *self = Played::Pad(None);
+        }
+    }
+}
+
 /// A build without the `controllers` feature (the server build, which must not need libudev): no
 /// hardware pads, only `horizon-ctl pad`'s virtual one.
 #[cfg(not(feature = "controllers"))]
@@ -238,14 +270,19 @@ mod hardware {
             PadState::default()
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
+        pub(super) fn active(&self) -> Option<PadId> {
+            None
+        }
     }
 
     pub(in crate::game) type PadId = usize;
     #[derive(Default)]
     pub(in crate::game) struct PadRouter {}
     impl PadRouter {
-        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) {}
-        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads) {}
+        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) -> Option<PadId> {
+            None
+        }
+        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn events(&mut self) -> Vec<super::PadEvent> {
             Vec::new()
         }
@@ -266,9 +303,6 @@ mod hardware {
         ) {
         }
         pub(in crate::game) fn report_status(&self, _: &mut Pads, _: Option<PadId>) {}
-        pub(in crate::game) fn connected(&self, _: PadId) -> bool {
-            false
-        }
         pub(in crate::game) fn uuid(&self, _: PadId) -> [u8; 16] {
             [0; 16]
         }
@@ -340,6 +374,13 @@ impl Pads {
             self.menu.stop_craft();
         }
         self.feed = Some(state);
+    }
+    /// The pad the last poll's state came from: splitscreen's for this player, else its own.
+    fn source(&self) -> Option<PadId> {
+        match self.feed {
+            Some(_) => self.feed_source,
+            None => self.active(),
+        }
     }
     /// The device the controller settings name: a real one, else `horizon-ctl`'s virtual pad.
     pub(super) fn device_or_virtual(&self) -> Option<Device> {
@@ -467,6 +508,7 @@ impl Game<'_> {
         // A person's pad, for `input-log` and the repro recording; the virtual
         // pad is an agent's `pad` line and is recorded as that.
         let hardware_edges = self.pad.hardware_edges(hardware);
+        let physical_press = hardware_edges.iter().any(|(_, down)| *down);
         for (button, down) in hardware_edges {
             self.note_input(
                 super::input_trace::InputOrigin::User,
@@ -517,6 +559,13 @@ impl Game<'_> {
             }
         }
         let edges = self.pad.edges.update(&state, threshold);
+        if edges.iter().any(|(_, down)| *down) && self.pad_focused() {
+            // The pad gets the press only when a physical button went down this poll: a
+            // virtual stick merely tilted beside it must not lose the pad, and a virtual
+            // button (no physical edge) must not claim it.
+            let pad = self.pad.source().filter(|_| physical_press);
+            self.pressed_in_play(Played::Pad(pad));
+        }
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
             self.pad.in_use = true;
@@ -866,7 +915,9 @@ impl Game<'_> {
         if self.screen == Screen::Options {
             return self.options_key(KeyCode::Escape, None);
         }
-        if let Some(title) = self.title.as_mut() {
+        if self.title_input_active()
+            && let Some(title) = self.title.as_mut()
+        {
             title.escape();
             self.save_title_options();
             return Ok(());
@@ -980,17 +1031,22 @@ impl Game<'_> {
     /// The right stick turns the view, once per frame (`Entity.turn`).
     pub(super) fn pad_look(&mut self, seconds: f32) {
         let settings = &self.settings.controller;
+        let axes = self.pad.state.right;
         if !settings.enabled
             || self.pad_in_menu()
             || self.player.is_none()
             || !self.pad_focused()
             || (self.pad_radial_captures() && self.pad_radial_selects(1))
         {
+            // Keep the flick's reference point on the stick while a menu or a
+            // focus gap holds it, so returning to play is not a fresh flick.
+            if settings.flick_stick {
+                self.pad.flick.track(axes, settings.look_deadzone);
+            }
             return;
         }
         // A long frame (a hitch) must not spin the view.
         let seconds = seconds.min(horizon_client::input_source::LOOK_SECONDS_CAP);
-        let axes = self.pad.state.right;
         let scoping = self.camera_type.is_first_person() && self.scoping();
         let mut turn = None;
         if axes != [0.0; 2]
@@ -1011,11 +1067,23 @@ impl Game<'_> {
                 turn: &mut turn,
             });
         }
+        // A deadzoned stick re-arms the flick even when a mod answered this
+        // frame, since that answer bypasses `flick.turn` and its rest path.
+        if settings.flick_stick && gamepad::radial(axes, settings.look_deadzone) == [0.0; 2] {
+            self.pad.flick.rest();
+        }
         let turn = match turn {
             Some([yaw, pitch]) if yaw.is_finite() && pitch.is_finite() => {
                 (yaw.clamp(-180.0, 180.0), pitch.clamp(-180.0, 180.0))
             }
-            _ => gamepad::look_delta(axes, settings, seconds, scoping),
+            _ if settings.flick_stick => {
+                // Flick stick: the stick's angle turns the view at once, and its tilt pitches it.
+                self.pad.flick.turn(axes, settings, seconds, scoping)
+            }
+            _ => {
+                self.pad.flick.rest();
+                gamepad::look_delta(axes, settings, seconds, scoping)
+            }
         };
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
@@ -1119,6 +1187,7 @@ impl Game<'_> {
                     "notice": self.split_hud.notice.showing().map(|(title, body)| {
                         json!({ "title": title, "body": body })
                     }),
+                    "prompt": self.split_hud.asks(),
                     "menu": self.pad_menu_status(),
                     "radial": self.pad_radial_status(),
                     "guide": self.pad_guide_status(),

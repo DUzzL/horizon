@@ -302,19 +302,19 @@ impl Hooks for Probe {
         ] {
             let key = r.block_key(block);
             let probe = self.clone();
-            r.block_capability_before_game(&ITEMS, &key, move |_, at, _, _| {
-                if at.pos == SINK || at.pos == OTHER {
-                    return None;
+            r.block_capability_before_game(&ITEMS, &key, move |_, pos, side, _, _, offer| {
+                if pos == SINK || pos == OTHER {
+                    return;
                 }
-                probe
-                    .trace
-                    .lock()
-                    .unwrap()
-                    .push(format!("face:{:?}", at.side.unwrap()));
-                Some(Box::new(Storage {
-                    probe: probe.clone(),
-                    at,
-                }))
+                let probe = probe.clone();
+                offer.offer(move |_, at| {
+                    probe
+                        .trace
+                        .lock()
+                        .unwrap()
+                        .push(format!("face:{:?}", side.unwrap()));
+                    Box::new(Storage { probe, at })
+                });
             });
         }
         for block in ["minecraft:barrel", "minecraft:hopper"] {
@@ -371,6 +371,7 @@ fn fixture(name: &str, test: impl FnOnce(&mut Game<'_>, LevelRef, Probe)) {
                         outputs: vec![0, 1],
                         faces: std::array::from_fn(|_| vec![0, 1]),
                         menu: None,
+                        facing: None,
                     }),
                 )]
                 .into_iter()
@@ -906,6 +907,7 @@ fn extract_notifications_cross_signal_each_tick_and_comparator_ticks_every_secon
                         outputs: vec![0],
                         faces: std::array::from_fn(|_| vec![0]),
                         menu: None,
+                        facing: None,
                     }),
                 )]
                 .into_iter()

@@ -95,14 +95,28 @@ level_reset = true
 
 Without it, `reset_vanilla` is refused with `NotPermitted`, whatever other mods declare.
 
-Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. It is half of the
-permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and by default none
-does. See [HTTP requests](../how-to/world/http-requests.md).
+Set `level_unload` in the `[native]` section (default off) to let the mod save and close a vanilla or startup level
+with `RuntimeLevels::unload_world`, keeping its files:
+
+```toml
+[native]
+level_unload = true
+```
+
+Without it, `unload_world` is refused with `NotPermitted`, whatever other mods declare.
+
+Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. On a server it is
+half of the permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and
+by default none does. On a client it reaches public hosts only. See
+[HTTP requests](../how-to/world/http-requests.md) and [WebSockets](../how-to/world/websockets.md).
 
 ```toml
 [native]
 http = true
+websocket = true
 ```
+
+`websocket` (default off) allows `host.websocket_open` on a client; it reaches public `ws`/`wss` hosts only.
 
 A wasm mod adds `[wasm]` instead, written by `cargo horizon-mod build --wasm`
 ([Building to `mod.wasm`](../how-to/wasm-mods.md)):
@@ -134,8 +148,8 @@ base = { version = "^1", optional = false, side = "both", order = "after", reaso
 Versions refer to `horizon-mod.toml`, not Cargo metadata. `optional` defaults to false;
 `side` defaults to `"both"`; `order` is `"after"` (default), `"before"` or `"none"`.
 After means the dependency's listeners/content precede the owner's; before reverses that
-**dispatch** edge; none removes it. Reason is at most 512 bytes and URL must start with
-`https://`. Unknown fields and malformed values refuse the manifest; there is no `kind`
+**dispatch** edge; none removes it. URL must start with
+`https://`. Unknown fields, positional arrays, and malformed values refuse the manifest; there is no `kind`
 key or alternate optional spelling.
 
 Side is the **installation**, not the logical side executing a hook: an integrated server
@@ -165,9 +179,8 @@ library's defaults unless it sets `default-features = false`. One dependent can 
 defaults when another opts out. Feature selections affect the native build's identity.
 SDK and game crates keep their pinned feature sets.
 
-Top-level `[properties]` holds free-form values other mods read: strings, integers, floats and booleans only,
-at most 64 keys and 8 KiB (keys and strings by length, 8 bytes per number, 1 per boolean); a table, an array
-or a larger table refuses the package. A mod reads any loaded package's manifest through
+Top-level `[properties]` holds free-form values other mods read: strings, integers, floats and booleans only;
+a table or an array refuses the package. A mod reads any loaded package's manifest through
 `context.mods().get(id)`: `PackageInfo` gives `name`, `description`, `authors`, `license`, `homepage`,
 `issues`, `icon_path`, `runtime` (`Native`, `Wasm`, or `None` for content), `dependencies` and
 `property(key)`. Each readonly `PackageDependency` exposes `id()`, `version()`, `kind()`,
@@ -204,7 +217,7 @@ shaders = { version = "*", reason = "Flickers with the water shader", url = "htt
 ```
 
 An `[incompatible]` or `[discouraged]` entry is a semver requirement on the other mod's version, or a
-table with `version` (every version when left out), `reason` (at most 512 bytes), `url` (`https://`
+table with `version` (every version when left out), `reason`, `url` (`https://`
 only) and `side` (`"both"`, the default, `"client"` or `"server"`, the dedicated server). A rule
 about a mod that isn't loaded holds nothing. A matching incompatible mod refuses startup with the
 owner's reason and link; a matching discouraged mod loads with a warning in the log and on
@@ -346,6 +359,6 @@ the mod list. The scaffold does not create a default icon.
 | --- | --- |
 | A registry file, as downloaded | 64 MiB |
 | Selected native source files, excluding the manifest, icon and resources | 262,144 files, 64 MiB unpacked in total |
-| Content files | 262,144 files, 16 MiB each, 512 MiB in total |
+| Content files | 262,144 files (override with `HORIZON_MAX_CONTENT_FILES`; an invalid or zero value falls back to 262,144), 16 MiB each, 512 MiB in total |
 | `horizon-mod.toml` | 32 MiB |
 | `icon.png` | 256 KiB encoded, 512 × 512 pixels |

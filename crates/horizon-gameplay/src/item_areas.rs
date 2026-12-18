@@ -222,6 +222,7 @@ mod tests {
             previous: p,
             velocity: Vec3::ZERO,
             on_ground: true,
+            support: Default::default(),
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
@@ -232,6 +233,7 @@ mod tests {
             no_gravity: false,
             vertical_collision: false,
             horizontal_collision: false,
+            size_answer: None,
         }
     }
 

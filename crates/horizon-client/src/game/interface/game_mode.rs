@@ -149,6 +149,20 @@ impl Game<'_> {
         self.acting_abilities
             .map_or(self.creative, |a| a.instabuild)
     }
+    /// `Abilities.mayfly`. The acting player's abilities when it acts;
+    /// otherwise the local player's, which the mode changes and a server's
+    /// abilities packet set (`player.may_fly`), or the mode's own setting
+    /// before a player exists.
+    pub(super) fn may_fly(&self) -> bool {
+        self.acting_abilities.map_or_else(
+            || {
+                self.player
+                    .as_ref()
+                    .map_or(self.creative || self.spectator(), |p| p.may_fly)
+            },
+            |a| a.may_fly,
+        )
+    }
     pub(super) fn mode_id(&self) -> i32 {
         self.mode.id()
     }
@@ -185,6 +199,12 @@ impl Game<'_> {
                 p.flying = true;
                 p.spectator = true;
             }
+            if changed && !was_spectator {
+                // `ServerPlayer.setGameMode(SPECTATOR)`: a spectator keeps no
+                // parrot on its shoulder. The guest tick reaches the same
+                // removal a tick later; the local player has no such tick.
+                self.remove_entities_on_shoulder();
+            }
         } else if let Some(p) = self.player.as_mut() {
             p.spectator = false;
             if was_spectator {
@@ -195,6 +215,13 @@ impl Game<'_> {
             } else if was_spectator {
                 p.flying = true;
             }
+        }
+        if changed && was_spectator && mode != GameMode::Spectator {
+            // `ServerPlayer.setGameMode` leaving spectator: the worn armor's
+            // location-changed effects run now, not at the next move or
+            // landing (the guest tick takes this flag once and runs both the
+            // disk and Soul Speed paths with it).
+            self.force_location_effects = true;
         }
         // ServerPlayerGameMode.changeGameModeForPlayer: a player left flying
         // by the change lands when the ground is within a block.

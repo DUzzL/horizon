@@ -52,13 +52,14 @@ impl Game<'_> {
         // access on, this shortcut answers them, where the queued dispatcher
         // would syntax-error on the extra separator.)
         let words: Vec<&str> = command.split_whitespace().collect();
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
         if words.first() == Some(&"list")
             && (words.len() == 1 || words[1..] == ["uuids"])
             && self.native_commands.taken("list").is_none()
         {
+            self.sync_shared_player_visibility();
+            let Some(host) = self.lan.as_ref() else {
+                return;
+            };
             let allowed = self.options.dedicated.is_some() || self.allow_commands();
             // Operators keep `list` even at permission level zero (an ops.json
             // entry, `admin_feedback::is_op`), and so do local splitscreen
@@ -68,10 +69,10 @@ impl Game<'_> {
                     || host.hub.split_players.contains(&g.uuid)
                     || admin_feedback::is_op(&host.hub, g.uuid)
             }) || if host.hub.config.integrated {
-                    host.hub.config.guest_commands
-                } else {
-                    host.settings.guest_commands && allowed
-                };
+                host.hub.config.guest_commands
+            } else {
+                host.settings.guest_commands && allowed
+            };
             if !guest_commands {
                 host.hub.send_to(
                     conn,
@@ -85,7 +86,10 @@ impl Game<'_> {
                 );
                 return;
             }
-            let content = host.hub.list_reply(words.len() == 2);
+            let Some(viewer) = host.hub.guest(conn) else {
+                return;
+            };
+            let content = host.hub.list_reply_for(Some(viewer), words.len() == 2);
             host.hub.send_to(
                 conn,
                 &C::SystemChat(play::SystemChat {
@@ -93,6 +97,9 @@ impl Game<'_> {
                     overlay: false,
                 }),
             );
+            return;
+        }
+        if self.lan.is_none() {
             return;
         }
         // A native mod's command, for every player its level allows,
@@ -225,6 +232,27 @@ impl Game<'_> {
         }
         // What the command earned is announced before its feedback.
         self.announce_guest_advancements();
+        // A guest that killed itself with this command dies before its
+        // feedback, as vanilla's `die` inside `kill` (#20506 remainder):
+        // applied here, from the host side, before the captured lines are
+        // sent below. `leave_guest` has put the command's death cause on
+        // the guest's play record (and restored the host's `ui`); the
+        // tick's own check stays as the backstop (a mod-cancelled death
+        // keeps its cause there for the retry).
+        if let Some(gi) = self.guest_index(c.conn) {
+            let dying = self.lan.as_ref().is_some_and(|host| {
+                let g = &host.hub.guests[gi];
+                g.health <= 0.0 && !g.dead
+            });
+            let caused = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&c.conn))
+                .is_some_and(|p| p.death_cause.is_some());
+            if dying && caused {
+                self.guest_die(gi, c.conn);
+            }
+        }
         if !scattered.is_empty() {
             // A command given whole to another game did nothing here: what that game says is what is told.
             let local = crate::game::region_tasks::Outcome {
@@ -301,15 +329,7 @@ impl Game<'_> {
         let to_ops = host.hub.admin_feedback_to_ops;
         for (line, ops, console) in std::mem::take(&mut self.admin_feedback) {
             if ops && to_ops {
-                let content = horizon_client::lan::data::component_nbt(&line.component());
-                for g in &host.hub.guests {
-                    if Some(g.conn) != source && admin_feedback::is_op(&host.hub, g.uuid) {
-                        g.send(&C::SystemChat(play::SystemChat {
-                            content: content.clone(),
-                            overlay: false,
-                        }));
-                    }
-                }
+                send_admin_feedback_to_hub(&host.hub, source, &line);
             }
             if console {
                 crate::game::dedicated::log("INFO", &format!("System chat: {}", line.plain()));
@@ -338,6 +358,7 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn guest_suggestions(&mut self, conn: u32, payload: &[u8]) {
+        self.sync_shared_player_visibility();
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -376,7 +397,16 @@ impl Game<'_> {
         } else {
             self.ui.registries.players.clone()
         };
-        players.extend(host.hub.online_players().map(|g| g.name.clone()));
+        // The players this viewer may see (local and in the server's other regions).
+        if let Some(viewer) = host.hub.guest(conn) {
+            players.extend(
+                host.hub
+                    .online_players()
+                    .filter(|g| g.uuid == viewer.uuid || host.hub.sees_from(viewer, g.uuid))
+                    .map(|g| g.name.clone()),
+            );
+            players.extend(host.hub.roster_player_names(viewer));
+        }
         let (ops, banned_players, banned_ips, whitelisted) = match &self.server_lists {
             Some(lists) => {
                 let l = lists.lock().unwrap();
@@ -510,6 +540,34 @@ fn merge_suggestion_ranges(
     (start, end)
 }
 
+/// Sends an operator feedback line to every other local op and every remote-region op in the
+/// shared roster (skipping `source`).
+pub(super) fn send_admin_feedback_to_hub(
+    hub: &horizon_client::lan::hub::Hub,
+    source: Option<u32>,
+    line: &horizon_client::text::Text,
+) {
+    let content = horizon_client::lan::data::component_nbt(&line.component());
+    let packet = C::SystemChat(play::SystemChat {
+        content,
+        overlay: false,
+    });
+    for g in &hub.guests {
+        if Some(g.conn) != source && admin_feedback::is_op(hub, g.uuid) {
+            g.send(&packet);
+        }
+    }
+    let others = hub.roster_others_list();
+    if !others.is_empty() {
+        let encoded = packet.encode();
+        for e in others {
+            if Some(e.conn) != source && admin_feedback::is_op(hub, e.uuid) {
+                e.sender.send(encoded.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod merge_tests {
     use super::merge_suggestion_ranges;
@@ -543,4 +601,141 @@ mod merge_tests {
         assert_eq!(list[1].text, "give ranger");
         assert_eq!(list[1].apply(command), "mod kit give ranger");
     }
+
+    #[test]
+    fn admin_feedback_reaches_remote_region_operators_only() {
+        use super::send_admin_feedback_to_hub;
+        use horizon_client::lan::{
+            Joined, Lan, NetConfig, Out, PlayerSender,
+            chunks::ChunkEncoder,
+            data::SyncData,
+            guest::Guest,
+            hub::{Hub, HubConfig},
+        };
+        use horizon_client::text::Text;
+        use horizon_protocol::packets::configuration::ClientInformation;
+        use horizon_protocol::packets::play::Clientbound as C;
+        use horizon_world::native_load_context::{
+            DataLoadOrigin, LoadContext, LoadInputs, LoopSide,
+        };
+        use std::sync::{Arc, atomic::AtomicI32, mpsc};
+
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "AdminFeedbackTest".into(), 4)
+        };
+        let sync = Arc::new(SyncData::empty());
+        let lan = Lan::start_with(sync.clone(), config).unwrap();
+        let encoder = ChunkEncoder::new(
+            [] as [(Arc<str>, bool); 0],
+            &horizon_protocol::registry::Builtin::default(),
+            &[],
+            &[],
+        );
+        let hub_config = HubConfig {
+            default_game_mode: 0,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 10,
+            simulation_distance: 10,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players: 20,
+            integrated: false,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        };
+        let loop_ctx = Arc::new(
+            LoadContext::new(
+                DataLoadOrigin::ServerDataLoad,
+                Arc::new(LoadInputs::new(Default::default(), std::path::PathBuf::new())),
+                [],
+            )
+            .loop_context(LoopSide::Server, []),
+        );
+        let mut region_a = Hub::new(lan, sync, encoder, hub_config, loop_ctx);
+        let mk_guest = |conn: u32, uuid: u128, name: &str| {
+            let (tx, rx) = mpsc::channel();
+            let mut g = Guest::new(
+                Joined {
+                    conn,
+                    uuid,
+                    name: name.into(),
+                    properties: Vec::new(),
+                    info: ClientInformation::new(8),
+                    brand: "vanilla".into(),
+                    sender: PlayerSender::new(tx, Arc::default()),
+                    latency: Arc::new(AtomicI32::new(0)),
+                    address: "127.0.0.1:25565".parse().unwrap(),
+                    expected: false,
+                },
+                conn as i32,
+                [0.5, 64.0, 0.5],
+                8,
+            );
+            g.placed = true;
+            g.loaded = true;
+            (g, rx)
+        };
+
+        let (issuer, issuer_rx) = mk_guest(1, 101, "IssuerOp");
+        let (remote_op, remote_op_rx) = mk_guest(2, 102, "RemoteOp");
+        let (remote_plain, remote_plain_rx) = mk_guest(3, 103, "RemotePlain");
+
+        region_a.ops.insert(101, 4);
+        region_a.ops.insert(102, 4);
+        region_a.guests.push(issuer);
+        region_a.publish_roster();
+
+        let mut region_b = region_a.region_shell();
+        region_b.copy_region_settings(&region_a);
+        region_b.guests.push(remote_op);
+        region_b.guests.push(remote_plain);
+        region_b.publish_roster();
+
+        send_admin_feedback_to_hub(&region_a, Some(1), &Text::literal("[IssuerOp: Set time]"));
+
+        let drain_sys = |rx: &mpsc::Receiver<Out>| -> Vec<String> {
+            let mut out = Vec::new();
+            for item in rx.try_iter() {
+                let bodies = match item {
+                    Out::Packet(b) => vec![b],
+                    Out::Packets(bs) => bs,
+                    Out::Disconnect(_) => continue,
+                };
+                for body in bodies {
+                    let mut reader = horizon_protocol::buf::Reader::new(&body);
+                    let id = reader.varint().unwrap();
+                    if let C::SystemChat(p) = C::decode(id, reader.rest()).unwrap() {
+                        out.push(horizon_protocol::text::plain(
+                            &p.content,
+                            &Default::default(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+
+        assert!(
+            drain_sys(&issuer_rx).is_empty(),
+            "source op does not receive duplicate admin feedback"
+        );
+        assert_eq!(
+            drain_sys(&remote_op_rx),
+            vec!["[IssuerOp: Set time]"],
+            "remote op in another region receives admin feedback"
+        );
+        assert!(
+            drain_sys(&remote_plain_rx).is_empty(),
+            "remote non-op does not receive admin feedback"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/kill_order_tests.rs"]
+mod kill_order_tests;

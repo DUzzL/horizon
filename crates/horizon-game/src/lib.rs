@@ -53,6 +53,8 @@ pub fn give_menu_look() {
 /// first ([`give_menu_look`]); the engine alone draws vanilla's neutral one.
 pub fn main() {
     give_menu_look();
+    #[cfg(feature = "controllers")]
+    horizon_gamecontroller::register();
     horizon_guest_stack::prepare_main();
     horizon_mod_host::exit_if_compile_child();
     let startup = horizon_client::entry::prepare();
@@ -60,6 +62,11 @@ pub fn main() {
     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
     horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
 }
+
+/// A built-in mod compiled into the executable, registered before [`main`].
+pub use horizon_mod_host::BuiltinMod;
+/// Registers a built-in mod before [`main`] starts the game.
+pub use horizon_mod_host::register_builtin as register_builtin_mod;
 
 /// Establish the executable main thread stack before initialization.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;

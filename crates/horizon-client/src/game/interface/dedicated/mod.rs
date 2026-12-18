@@ -598,6 +598,26 @@ pub(super) fn load_integrated_user_cache(dir: &std::path::Path) {
         log_from("main", "WARN", &warning);
     }
     install_user_cache(cache);
+    // A legacy mob owner's name converts over this cache first
+    // (`convertMobOwnerIfNecessary`): a name known only from an earlier
+    // session's file converts to its cached UUID, not the offline one.
+    horizon_client::save::install_legacy_owner_cache(user_cache_legacy_owner_uuid);
+}
+
+/// The installed user cache's player by legacy owner name (any case),
+/// while their entry hasn't expired: the cache check of
+/// `convertMobOwnerIfNecessary` (`Services.nameToIdCache().get`).
+pub(crate) fn user_cache_legacy_owner_uuid(name: &str) -> Option<u128> {
+    let guard = USER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|cache| user_cache_legacy_owner_uuid_in(cache, name))
+}
+
+fn user_cache_legacy_owner_uuid_in(cache: &UserCache, name: &str) -> Option<u128> {
+    cache.find_by_name(name).map(|user| user.id)
 }
 
 /// The integrated server stopped: its cache goes with it, so the next
@@ -628,10 +648,11 @@ pub(super) fn cached_user_by_name(name: &str) -> Option<NameAndId> {
 /// invalid one, on an online-mode server is nobody. Installed at startup
 /// (`install_legacy_owner_resolver`); single player resolves no name
 /// through here and takes its session's known players first, then the
-/// offline player, as vanilla's cache-then-singleplayer branches (the
-/// integrated usercache.json and the profile lookup are gaps there:
-/// `rest-019`). The caller has already taken a UUID spelling, as vanilla's
-/// codec read takes it first.
+/// installed user cache (the integrated usercache.json,
+/// `user_cache_legacy_owner_uuid`), then the offline player, as vanilla's
+/// cache-then-singleplayer branches (the profile lookup on a cache miss
+/// is still a gap there: `rest-019`). The caller has already taken a
+/// UUID spelling, as vanilla's codec read takes it first.
 pub(crate) fn legacy_mob_owner_uuid(name: &str) -> Option<u128> {
     let mut guard = USER_CACHE
         .lock()
@@ -641,9 +662,7 @@ pub(crate) fn legacy_mob_owner_uuid(name: &str) -> Option<u128> {
         // No cache is installed before the dedicated server starts it: the
         // offline player of the lower-cased name, as the resolver's
         // unknown-profile answer.
-        None => Some(horizon_protocol::crypto::offline_uuid(
-            &name.to_lowercase(),
-        )),
+        None => Some(horizon_protocol::crypto::offline_uuid(&name.to_lowercase())),
     }
 }
 
@@ -953,6 +972,54 @@ fn load_combat() -> bool {
     }
 }
 
+/// The `[exploits]` section of a `server.toml` (docs/server.md).
+fn parse_exploits(
+    text: &str,
+) -> std::result::Result<horizon_server_files::exploits::Exploits, String> {
+    use horizon_server_files::exploits::Exploits;
+    let mut table = toml::from_str::<toml::Table>(text).map_err(|e| e.to_string())?;
+    match table.remove("exploits") {
+        Some(section) => section
+            .try_into::<Exploits>()
+            .map_err(|e| format!("[exploits]: {e}")),
+        None => Ok(Exploits::default()),
+    }
+}
+
+/// `server.toml`'s `[exploits]` (docs/server.md): opt-in toggles to patch vanilla duplication
+/// exploits. All default to `false` (1:1 vanilla 26.3 parity) without the file or section, and
+/// (with an error logged) when the section is invalid.
+fn load_exploits() -> horizon_server_files::exploits::Exploits {
+    use horizon_server_files::exploits::Exploits;
+    let Ok(text) = std::fs::read_to_string("server.toml") else {
+        return Exploits::default();
+    };
+    match parse_exploits(&text) {
+        Ok(exploits) => {
+            if !exploits.is_default() {
+                log(
+                    "INFO",
+                    &format!(
+                        "Exploit toggles active (server.toml [exploits]): disable_rail_duplication={}, disable_carpet_duplication={}, disable_gravity_block_duplication={}, disable_tnt_duplication={}",
+                        exploits.disable_rail_duplication,
+                        exploits.disable_carpet_duplication,
+                        exploits.disable_gravity_block_duplication,
+                        exploits.disable_tnt_duplication,
+                    ),
+                );
+            }
+            exploits
+        }
+        Err(e) => {
+            log(
+                "ERROR",
+                &format!("server.toml: {e}; using vanilla [exploits] defaults"),
+            );
+            Exploits::default()
+        }
+    }
+}
+
 /// `server.toml`'s `[mod_http]` (docs/modding/src/how-to/world/http-requests.md): the hosts each mod may reach with
 /// `http_get`. None without the file or the section, and (with an error logged) when it is wrong: then no mod
 /// reaches anything.
@@ -1080,7 +1147,9 @@ fn load_entities() {
                 false,
                 horizon_client::mobs::villager::lobotomy::DEFAULT_INTERVAL,
             );
-            horizon_client::mobs::spawn_tuning::configure_spawn_limits(mod_api::SpawnLimits::VANILLA);
+            horizon_client::mobs::spawn_tuning::configure_spawn_limits(
+                mod_api::SpawnLimits::VANILLA,
+            );
             horizon_client::mobs::spawn_tuning::configure_despawn_ranges(None, None);
         }
     }
@@ -1162,7 +1231,7 @@ fn idles_out(idle_ticks: u64, minutes: i32, won_game: bool) -> bool {
 }
 
 /// Log4j's console pattern: `[HH:mm:ss] [thread/LEVEL]: message`.
-pub(super) fn log(level: &str, message: &str) {
+pub(in crate::game) fn log(level: &str, message: &str) {
     log_from("Server thread", level, message);
 }
 
@@ -1195,9 +1264,16 @@ thread_local! {
 
 /// Runs `f` and returns the lines it logged.
 pub(in crate::game) fn capture_log(f: impl FnOnce()) -> Vec<String> {
-    CAPTURE.set(Some(Vec::new()));
-    f();
-    CAPTURE.take().unwrap_or_default()
+    // A capture inside another (a mod's console command during a control request) keeps its
+    // own lines and leaves the outer one as it was.
+    let outer = CAPTURE.replace(Some(Vec::new()));
+    // A panic in `f` that a caller catches must not leave this capture installed.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let lines = CAPTURE.replace(outer).unwrap_or_default();
+    if let Err(payload) = ran {
+        std::panic::resume_unwind(payload);
+    }
+    lines
 }
 
 /// Main.main up to the server start: arguments, server.properties (stored
@@ -1603,16 +1679,6 @@ pub(super) fn ip_ban(ip_bans: &mut IpBanList, ip: std::net::IpAddr) -> Option<Ba
         .max_by_key(|ban| (ban.expires.is_none(), ban.expires))
 }
 
-/// DedicatedServerProperties.LEGACY_PRESET_NAMES: the old `level-type`
-/// names, before the presets had their own ids.
-const LEGACY_PRESET_NAMES: [(&str, horizon_client::save::WorldPreset); 2] = [
-    ("default", horizon_client::save::WorldPreset::Normal),
-    (
-        "largebiomes",
-        horizon_client::save::WorldPreset::LargeBiomes,
-    ),
-];
-
 /// server.properties' line for `server.toml`'s `max_view_distance` (horizon-server writes it).
 const FAR_PROPERTY: &str = "horizon-max-view-distance";
 /// A tick slower than this, in milliseconds, enters the slow ring (five ticks' worth, a stall players feel) unless `HORIZON_SPIKES` names another.
@@ -1622,51 +1688,389 @@ pub(super) const SLOW_TICK_MS: f32 = 250.0;
 const OVERLOAD_WARNING_INTERVAL: Duration = Duration::from_secs(15);
 /// server.properties' line for `server.toml`'s `admin_feedback_to_ops` (horizon-server writes it).
 const ADMIN_FEEDBACK_PROPERTY: &str = "horizon-admin-feedback-to-ops";
+/// Optional 64-bit salt mixed into placed-feature decoration seeding (`0` / unset = vanilla).
+const FEATURE_SEED_SALT_PROPERTY: &str = "horizon-feature-seed-salt";
 
-/// Identifier.tryParse: `namespace:path`, or a path in `minecraft`.
-fn parse_identifier(text: &str) -> Option<String> {
-    let (namespace, path) = text.split_once(':').unwrap_or(("minecraft", text));
-    let valid = |s: &str, extra: &[char]| {
-        s.chars()
-            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | '-') || extra.contains(&c))
+fn parse_feature_seed_salt(raw: Option<&str>) -> std::result::Result<i64, &'static str> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
     };
-    (valid(namespace, &[]) && valid(path, &['/'])).then(|| format!("{namespace}:{path}"))
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map(|v| v as i64)
+            .map_err(|_| "invalid hex 64-bit integer");
+    }
+    text.parse::<i64>()
+        .or_else(|_| text.parse::<u64>().map(|v| v as i64))
+        .map_err(|_| "invalid 64-bit integer")
+}
+
+/// The saved stems use qualified registry ids, like `LevelStem.CODEC`'s output.
+fn preset_dimensions(json: &str) -> Result<Tag> {
+    use horizon_core::identifier::parse_or_keep;
+    use serde_json::Value;
+
+    let mut preset: Value = serde_json::from_str(json)?;
+    let Some(stems) = preset.get_mut("dimensions").and_then(Value::as_object_mut) else {
+        return Err("missing world preset dimensions".into());
+    };
+    let qualify = |value: Option<&mut Value>| {
+        if let Some(Value::String(id)) = value
+            && (!id.contains(':') || id.starts_with(':'))
+        {
+            *id = parse_or_keep(id);
+        }
+    };
+    let dimensions = std::mem::take(stems)
+        .into_iter()
+        .map(|(id, mut stem)| {
+            qualify(stem.get_mut("type"));
+            if let Some(generator) = stem.get_mut("generator") {
+                qualify(generator.get_mut("type"));
+                if let Some(biome_source) = generator.get_mut("biome_source") {
+                    qualify(biome_source.get_mut("type"));
+                    qualify(biome_source.get_mut("preset"));
+                    if let Some(preset) = biome_source
+                        .get_mut("preset")
+                        .and_then(Value::as_object_mut)
+                    {
+                        qualify(preset.get_mut("preset"));
+                    }
+                    qualify(biome_source.get_mut("biome"));
+                    if let Some(Value::Array(biomes)) = biome_source.get_mut("biomes") {
+                        for biome in biomes {
+                            match biome {
+                                Value::Object(entry) => qualify(entry.get_mut("biome")),
+                                entry => qualify(Some(entry)),
+                            }
+                        }
+                    }
+                }
+                match generator.get_mut("settings") {
+                    Some(settings @ Value::String(_)) => qualify(Some(settings)),
+                    Some(Value::Object(settings)) => {
+                        qualify(settings.get_mut("biome"));
+                        if let Some(Value::Array(layers)) = settings.get_mut("layers") {
+                            for layer in layers {
+                                qualify(layer.get_mut("block"));
+                            }
+                        }
+                        match settings.get_mut("structure_overrides") {
+                            Some(Value::Array(overrides)) => {
+                                for entry in overrides {
+                                    qualify(Some(entry));
+                                }
+                            }
+                            Some(Value::String(id)) => {
+                                if let Some(tag) = id.strip_prefix('#') {
+                                    if !tag.contains(':') || tag.starts_with(':') {
+                                        *id = format!("#{}", parse_or_keep(tag));
+                                    }
+                                } else if !id.contains(':') || id.starts_with(':') {
+                                    *id = parse_or_keep(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let id = if id.contains(':') && !id.starts_with(':') {
+                id
+            } else {
+                parse_or_keep(&id)
+            };
+            (
+                id.as_str().into(),
+                horizon_client::scoreboard::json_to_tag(&stem),
+            )
+        })
+        .collect();
+    Ok(Tag::Compound(dimensions))
+}
+
+#[cfg(test)]
+mod preset_dimensions_tests {
+    use super::preset_dimensions;
+    use horizon_core::nbt::Tag;
+
+    fn at<'a>(tag: &'a Tag, path: &[&str]) -> Option<&'a Tag> {
+        path.iter().try_fold(tag, |tag, key| tag.get(key))
+    }
+
+    fn first(tag: &Tag) -> Option<&Tag> {
+        match tag {
+            Tag::List(entries) => entries.first(),
+            _ => None,
+        }
+    }
+
+    /// Shorthand ids `Identifier.CODEC` accepts in a preset (a bare path is
+    /// `minecraft:`'s) come out of `LevelStem.CODEC` qualified, in the
+    /// biome source as much as in the flat settings.
+    #[test]
+    fn shorthand_biome_source_and_structure_ids_are_qualified() {
+        let dimensions = preset_dimensions(
+            r##"{"dimensions":{
+                "minecraft:overworld":{"type":"level_stem","generator":{"type":"noise","settings":"overworld","biome_source":{"type":"multi_noise","preset":"nether"}}},
+                "minecraft:the_nether":{"type":"level_stem","generator":{"type":"noise","settings":"nether","biome_source":{"type":"fixed","biome":"basalt_deltas"}}},
+                "custom:inline":{"type":"level_stem","generator":{"type":"noise","settings":"overworld","biome_source":{"type":"multi_noise","biomes":[{"parameters":{},"biome":"plains"}]}}},
+                "custom:checker":{"type":"level_stem","generator":{"type":"noise","settings":"overworld","biome_source":{"type":"checkerboard","biomes":["desert"]}}},
+                "flat":{"type":"level_stem","generator":{"type":"flat","settings":{"biome":"plains","layers":[{"block":"stone","height":1}],"structure_overrides":["villages"]}}},
+                "flat_single":{"type":"level_stem","generator":{"type":"flat","settings":{"biome":"plains","layers":[{"block":"stone","height":1}],"structure_overrides":"villages"}}},
+                "flat_tag":{"type":"level_stem","generator":{"type":"flat","settings":{"biome":"plains","layers":[{"block":"stone","height":1}],"structure_overrides":"#villages"}}}
+            }}"##,
+        )
+        .unwrap();
+        let text = |stem: &str, path: &[&str]| {
+            at(&dimensions, &[stem, "generator"])
+                .and_then(|generator| at(generator, path))
+                .cloned()
+        };
+        let id = |name: &str| Some(Tag::String(format!("minecraft:{name}").as_str().into()));
+        assert_eq!(
+            text("minecraft:overworld", &["biome_source", "type"]),
+            id("multi_noise")
+        );
+        assert_eq!(
+            text("minecraft:overworld", &["biome_source", "preset"]),
+            id("nether")
+        );
+        assert_eq!(
+            text("minecraft:the_nether", &["biome_source", "biome"]),
+            id("basalt_deltas")
+        );
+        let inline_path = ["custom:inline", "generator", "biome_source", "biomes"];
+        let inline = at(&dimensions, &inline_path)
+            .and_then(first)
+            .and_then(|entry| entry.get("biome"))
+            .cloned();
+        assert_eq!(inline, id("plains"));
+        let checker_path = ["custom:checker", "generator", "biome_source", "biomes"];
+        let checker = at(&dimensions, &checker_path).and_then(first).cloned();
+        assert_eq!(checker, id("desert"));
+        assert_eq!(text("minecraft:flat", &["settings", "biome"]), id("plains"));
+        let flat = ["minecraft:flat", "generator", "settings"];
+        let flat_settings = at(&dimensions, &flat);
+        let layers = flat_settings
+            .and_then(|settings| settings.get("layers"))
+            .and_then(first)
+            .and_then(|layer| layer.get("block"))
+            .cloned();
+        assert_eq!(layers, id("stone"));
+        let overrides = flat_settings
+            .and_then(|settings| settings.get("structure_overrides"))
+            .and_then(first)
+            .cloned();
+        assert_eq!(overrides, id("villages"));
+        assert_eq!(
+            text(
+                "minecraft:flat_single",
+                &["settings", "structure_overrides"]
+            ),
+            id("villages")
+        );
+        assert_eq!(
+            text("minecraft:flat_tag", &["settings", "structure_overrides"]),
+            Some(Tag::String("#minecraft:villages".into()))
+        );
+    }
+
+    #[test]
+    fn higher_pack_filter_hides_lower_world_preset() {
+        let dir =
+            std::env::temp_dir().join(format!("hz-dedicated-preset-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |pack: &str, rel: &str, text: &str| {
+            let path = dir.join("datapacks").join(pack).join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("a", "pack.mcmeta", r#"{"pack":{"description":"a"}}"#);
+        write(
+            "a",
+            "data/fixture/worldgen/world_preset/terraces.json",
+            r#"{"dimensions":{}}"#,
+        );
+        write(
+            "b",
+            "pack.mcmeta",
+            r#"{"pack":{"description":"b"},"filter":{"block":[{"namespace":"fixture","path":"worldgen/world_preset/terraces\\.json"}]}}"#,
+        );
+        let packs = horizon_client::datapack::discover(&dir);
+        let selection = vec!["vanilla".into(), "file/a".into(), "file/b".into()];
+        let mut bundled = std::collections::BTreeMap::from([(
+            "minecraft:normal".to_owned(),
+            r#"{"dimensions":{}}"#.to_owned(),
+        )]);
+        let overrides = super::load_world_presets(&selection, &packs, &mut bundled).unwrap();
+        let (preset, _, fallback) = overrides
+            .resolve_world_preset(&bundled, "fixture:terraces")
+            .unwrap();
+        assert_eq!(preset, "minecraft:normal");
+        assert!(fallback);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_mode_initial_packs_skips_non_vanilla_presets_and_features() {
+        let dir = std::env::temp_dir().join(format!(
+            "hz-dedicated-preset-safe-mode-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |pack: &str, rel: &str, text: &str| {
+            let path = dir.join("datapacks").join(pack).join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "fixture",
+            "pack.mcmeta",
+            r#"{"pack":{"description":"fixture"},"features":{"enabled":["minecraft:trade_rebalance"]}}"#,
+        );
+        write(
+            "fixture",
+            "data/fixture/worldgen/world_preset/terraces.json",
+            r#"{"dimensions":{}}"#,
+        );
+        let packs = horizon_client::datapack::discover(&dir);
+        let selection =
+            super::initial_dedicated_packs(&dir, &packs, &["vanilla".into()], &[], true);
+        assert_eq!(selection.enabled, ["vanilla"]);
+        assert_eq!(selection.disabled, ["file/fixture"]);
+        assert_eq!(selection.features, ["minecraft:vanilla"]);
+        let mut bundled = std::collections::BTreeMap::from([(
+            "minecraft:normal".to_owned(),
+            r#"{"dimensions":{}}"#.to_owned(),
+        )]);
+        let overrides =
+            super::load_world_presets(&selection.enabled, &packs, &mut bundled).unwrap();
+        let (preset, _, fallback) = overrides
+            .resolve_world_preset(&bundled, "fixture:terraces")
+            .unwrap();
+        assert_eq!(preset, "minecraft:normal");
+        assert!(fallback);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn initial_dedicated_packs(
+    dir: &std::path::Path,
+    packs: &[horizon_client::datapack::DataPack],
+    enabled: &[String],
+    disabled: &[String],
+    safe_mode: bool,
+) -> horizon_client::datapack::InitialPackSelection {
+    use horizon_client::datapack;
+
+    if safe_mode {
+        let all_disabled: Vec<String> = packs.iter().map(|p| p.id.clone()).collect();
+        datapack::initial_pack_selection(None, packs, &[], &all_disabled)
+    } else {
+        datapack::initial_pack_selection(
+            datapack::legacy_selection(dir).as_ref(),
+            packs,
+            enabled,
+            disabled,
+        )
+    }
+}
+
+fn load_world_presets(
+    selection: &[String],
+    packs: &[horizon_client::datapack::DataPack],
+    bundled: &mut std::collections::BTreeMap<String, String>,
+) -> Result<horizon_world::worldgen::overrides::WorldgenOverrides> {
+    use horizon_world::worldgen::overrides::{PackFile, WORLD_PRESET_FOLDER, WorldgenOverrides};
+
+    let mut overrides = WorldgenOverrides::default();
+    let mut seen_vanilla = false;
+    for id in selection {
+        if id == "vanilla" {
+            seen_vanilla = true;
+            continue;
+        }
+        let Some(pack) = packs.iter().find(|p| &p.id == id) else {
+            continue;
+        };
+        if let Some(filter) = pack.filter() {
+            overrides.hide_lower(&filter);
+            if seen_vanilla {
+                bundled.retain(|preset_id, _| {
+                    !filter.hides_resource(WORLD_PRESET_FOLDER, preset_id, ".json")
+                });
+            }
+        }
+        for file in pack.list_folder(WORLD_PRESET_FOLDER) {
+            if overrides.add_file(&pack.id, &file, || {
+                String::from_utf8(pack.read(&file)?).ok()
+            }) == PackFile::Unreadable
+            {
+                return Err(format!("{}: {file}: unreadable world preset", pack.id).into());
+            }
+        }
+    }
+    Ok(overrides)
 }
 
 impl Game<'_> {
-    /// DedicatedServerProperties.createDimensions for a world that doesn't
-    /// exist yet: `level-type`'s preset, a flat world's `generator-settings`
-    /// and `generate-structures`, written before the world opens so that
-    /// streaming reads them. `Main.createNewWorldData`: `--bonusChest` sets the
-    /// world's `bonus_chest` (`WorldOptions.withBonusChest`), hardcore or not.
+    /// `DedicatedServerProperties.createDimensions`: resolve `level-type`
+    /// against the new world's selected registry, and save the stems before
+    /// the world opens so streaming reads them. `Main.createNewWorldData`:
+    /// `--bonusChest` sets the world's `bonus_chest`
+    /// (`WorldOptions.withBonusChest`), hardcore or not.
     fn write_world_gen(
         &self,
         dir: &std::path::Path,
         props: &ServerProperties,
         bonus_chest: bool,
-    ) -> Result<()> {
+        safe_mode: bool,
+    ) -> Result<horizon_client::datapack::InitialPackSelection> {
+        use horizon_client::datapack;
+        use horizon_world::worldgen::overrides::WORLD_PRESETS;
+
+        let packs = super::pack_finders::data_repository(
+            dir,
+            &self.options.resources,
+            &self.pack.additional_data,
+        );
+        let selection = initial_dedicated_packs(
+            dir,
+            &packs,
+            &props.initial_enabled_packs,
+            &props.initial_disabled_packs,
+            safe_mode,
+        );
+        let mut bundled = if selection.enabled.iter().any(|id| id == "vanilla") {
+            let path = self
+                .options
+                .resources
+                .join("worldgen")
+                .join(format!("{WORLD_PRESETS}.json"));
+            let bytes = std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?
+        } else {
+            Default::default()
+        };
+        // Read only the preset registry here; world opening loads the other
+        // registries, including the noise settings the saved stems refer to.
+        let overrides = load_world_presets(&selection.enabled, &packs, &mut bundled)?;
         let level_type = &props.level_type;
-        let preset = parse_identifier(level_type)
-            .as_deref()
-            .and_then(horizon_client::save::WorldPreset::of_id)
-            .or_else(|| {
-                LEGACY_PRESET_NAMES
-                    .iter()
-                    .find(|(name, _)| *name == level_type)
-                    .map(|(_, preset)| *preset)
-            })
-            .unwrap_or_else(|| {
-                log_from(
-                    "Worker-Main-1",
-                    "WARN",
-                    &format!(
-                        "Failed to parse level-type {level_type}, defaulting to minecraft:normal"
-                    ),
-                );
-                horizon_client::save::WorldPreset::Normal
-            });
-        let flat = preset == horizon_client::save::WorldPreset::Flat;
-        let settings = if flat {
+        let (preset, json, fallback) = overrides
+            .resolve_world_preset(&bundled, level_type)
+            .ok_or("Invalid datapack contents: can't find default preset")?;
+        if fallback {
+            log_from(
+                "Worker-Main-1",
+                "WARN",
+                &format!("Failed to parse level-type {level_type}, defaulting to {preset}"),
+            );
+        }
+        let mut dimensions = preset_dimensions(json)
+            .map_err(|err| format!("Invalid world preset {preset}: {err}"))?;
+        if preset == "minecraft:flat" {
             let biomes = world_biomes!(self);
             let (settings, errors) = horizon_client::flatgen::settings_from_json(
                 &props.generator_settings,
@@ -1676,18 +2080,35 @@ impl Game<'_> {
             for e in errors {
                 log_from("Worker-Main-1", "ERROR", &e);
             }
-            settings
-        } else {
-            None
-        };
+            if let Some(settings) = settings
+                && let Some(Tag::Compound(overworld)) = dimensions.get_mut("minecraft:overworld")
+            {
+                overworld.insert(
+                    "generator".into(),
+                    Tag::compound([
+                        ("type", Tag::String("minecraft:flat".into())),
+                        ("settings", settings),
+                    ]),
+                );
+            }
+        }
         let options = horizon_client::save::WorldGen {
-            preset,
             structures: props.generate_structures,
             bonus_chest,
+            ..horizon_client::save::WorldGen::default()
         };
         horizon_client::save::write_world_gen_settings_with(
-            dir, props.seed, options, settings, None, None,
-        )
+            dir,
+            props.seed,
+            options,
+            None,
+            None,
+            Some(dimensions),
+        )?;
+        if !safe_mode {
+            datapack::write_selection(dir, &selection.enabled, &selection.disabled)?;
+        }
+        Ok(selection)
     }
 }
 
@@ -1737,7 +2158,7 @@ fn append(to: &mut Tag, sibling: Tag) {
 }
 
 /// What the server loop keeps between ticks.
-struct ServerState {
+pub(in crate::game) struct ServerState {
     lists: Arc<Mutex<Lists>>,
     console: mpsc::Receiver<String>,
     empty_ticks: i32,
@@ -1946,6 +2367,16 @@ impl Game<'_> {
         drop(finished);
         self.emergency_save = None;
         drop(registered);
+        // `Main.main` returns normally on a refused data load. Preserve the
+        // failure through lifecycle teardown, but don't report a game crash.
+        if let Err(error) = &result
+            && matches!(
+                error.downcast_ref::<mod_api::__private::reload::ReloadStageError>(),
+                Some(mod_api::__private::reload::ReloadStageError::DataSource(_))
+            )
+        {
+            return Ok(());
+        }
         result
     }
 
@@ -1965,6 +2396,53 @@ impl Game<'_> {
     pub(super) fn share_emergency(&self, streaming: &horizon_client::streaming::Streaming) {
         if let Some(emergency) = &self.emergency_save {
             streaming.register_emergency(emergency.stop.clone());
+        }
+    }
+
+    /// `MinecraftServer.logFullTickTime` into `DedicatedServer`'s
+    /// `tickTimeLogger`, a `RemoteSampleLogger`: `useSample` broadcasts the
+    /// tick-time sample (`ClientboundDebugSamplePacket`) to the connections
+    /// subscribed to `dedicated_server_tick_time`, permission gate included,
+    /// and only while someone is subscribed (`isTickTimeLoggingEnabled`).
+    /// The integrated server's logger is the local one, so this never runs
+    /// there. `started`/`method` are the tick's start and its measured
+    /// duration, logged exactly as the integrated loop logs into the same
+    /// chart logger.
+    pub(in crate::game) fn emit_dedicated_tick_sample(
+        &mut self,
+        started: Instant,
+        method: Duration,
+    ) {
+        if !self.is_dedicated_server() {
+            return;
+        }
+        let conns = match self.lan.as_ref() {
+            Some(host) => host.hub.debug_subscriber_conns(
+                horizon_protocol::packets::play::debug_subscription::DEDICATED_SERVER_TICK_TIME,
+            ),
+            None => Vec::new(),
+        };
+        if conns.is_empty() {
+            // Logging is disabled, but vanilla still advances the full-tick
+            // clock (`logFullTickTime`'s `lastTickNanos`), so the next
+            // subscribed sample does not span the whole unsubscribed gap.
+            self.debug_charts.note_tick(started);
+            return;
+        }
+        self.debug_charts.log_tick(started, method);
+        let Some(sample) = self.debug_charts.tick_times.latest_sample() else {
+            return;
+        };
+        let packet = horizon_protocol::packets::play::Clientbound::DebugSample(
+            horizon_protocol::packets::play::DebugSample {
+                sample: sample.to_vec(),
+                kind: horizon_protocol::packets::play::remote_debug_sample_type::TICK_TIME,
+            },
+        );
+        if let Some(host) = self.lan.as_ref() {
+            for conn in conns {
+                host.hub.send_to(conn, &packet);
+            }
         }
     }
 
@@ -2008,11 +2486,16 @@ impl Game<'_> {
             .transpose()?;
         // A native world has no `level.dat_old` recovery to run: its guard and
         // stores are validated read-only first, and only a genuinely new world
-        // gets fresh generator settings written.
+        // gets fresh generator settings written. A new world's pack selection
+        // rides into world creation (`initial_packs`).
+        let captured_packs: std::cell::RefCell<
+            Option<horizon_client::datapack::InitialPackSelection>,
+        > = std::cell::RefCell::new(None);
         let new_world = if horizon_client::save::is_native_world(&world_dir) {
             let new_world = horizon_client::save::dedicated_world_needs_creation(&world_dir)?;
             if new_world {
-                self.write_world_gen(&world_dir, &props, bonus_chest)?;
+                *captured_packs.borrow_mut() =
+                    Some(self.write_world_gen(&world_dir, &props, bonus_chest, safe_mode)?);
             } else {
                 // Before anything writes the world: a refusal leaves it as it was saved.
                 self.check_missing_mods(&world_dir, allow_missing_mods)?;
@@ -2023,10 +2506,15 @@ impl Game<'_> {
                 self,
                 &world_dir,
                 &level_name,
-                |g| g.write_world_gen(&world_dir, &props, bonus_chest),
+                |g| {
+                    *captured_packs.borrow_mut() =
+                        Some(g.write_world_gen(&world_dir, &props, bonus_chest, safe_mode)?);
+                    Ok(())
+                },
                 |g| g.check_missing_mods(&world_dir, allow_missing_mods),
             )?
         };
+        let initial_packs = captured_packs.into_inner();
         if let Some((upgrade, lock)) = upgrade.filter(|_| !new_world) {
             force_upgrade_existing_world(&world_dir, upgrade, lock)?;
         }
@@ -2171,19 +2659,35 @@ impl Game<'_> {
         // `max-world-size` limits every level's border (`MinecraftServer.createLevels`): set before
         // the world's levels read their borders.
         self.levels.set_absolute_max_size(props.max_world_size);
+        let feature_seed_salt = parse_feature_seed_salt(props.raw.get(FEATURE_SEED_SALT_PROPERTY))
+            .map_err(|why| {
+                format!(
+                    "{FEATURE_SEED_SALT_PROPERTY}: {why}; use a decimal or 0x-prefixed hexadecimal 64-bit integer, or remove the line"
+                )
+            })?;
+        self.levels.set_feature_seed_salt(feature_seed_salt);
+        if feature_seed_salt != 0 {
+            log(
+                "INFO",
+                "Feature decoration seed salting enabled (horizon-feature-seed-salt)",
+            );
+        }
         // The registries the server sends are read on a helper thread while the world prepares, as
         // single player's server thread does (`integrated::serve`): they need only the item data.
         // `adopt` keeps them only for a world without data packs of its own.
         let sync = super::lan::sync::preload_sync_data(&self.res.core.item_data);
         let startup_control = self.control.take().map(StartupControl::start).transpose()?;
-        let prepared = self.prepare_world_and_rules(WorldRequest::new(
+        let mut request = WorldRequest::new(
             &folder,
             Some(&level_name),
             Some(props.seed),
             game_mode == 1,
             None,
             Arc::new(crate::game::api_values::game_rule_registry()),
-        )?)?;
+        )?
+        .with_feature_seed_salt(feature_seed_salt);
+        request.initial_packs = initial_packs;
+        let prepared = self.prepare_world_and_rules(request)?;
         *startup_began = true;
         self.native_server_about_to_start(true);
         self.gather_permission_nodes(&props.permission_handler);
@@ -2417,7 +2921,10 @@ impl Game<'_> {
         let anticheat = load_anticheat();
         let anticheat_on = anticheat.enabled;
         let chat_filter = load_chat_filter();
+        // The server's rule, kept on the server side: the window's own PvP option stays the
+        // player's and is never overwritten by server.toml.
         self.set_pvp_legacy_rules(load_combat());
+        self.exploits = load_exploits();
         self.read_runtime_level_cap(|key| props.raw.get(key));
         self.set_mod_http(load_mod_http());
         // Horizon's far ring (docs/hosting.md): server.toml's `max_view_distance`.
@@ -2619,7 +3126,10 @@ impl Game<'_> {
                         state.pause_when_empty_seconds
                     ),
                 );
-                self.save_game_if_storage_healthy(true)?;
+                // The pause transition is an autosave, not a forced /save-all.
+                if auto_save(&state) {
+                    self.save_game_if_storage_healthy(true)?;
+                }
             }
             if !paused && !auto_save(&state) {
                 // `MinecraftServer.autoSave` keeps its schedule while every level's
@@ -2629,7 +3139,8 @@ impl Game<'_> {
                     self.ticks_until_autosave = self.next_autosave_interval() + 1;
                 }
             }
-            // MinecraftServer.tickServer: while paused only the connections run.
+            // `MinecraftServer.tickServer`: a pause keeps connections running.
+            // Horizon also collects outstanding chunk work without simulation.
             // `MinecraftServer.runServer` catches what the tick throws, writes the crash
             // report and still stops the server (saves). A panic here does the same.
             let prelude_span = stretch.span("server_prelude");
@@ -2671,6 +3182,10 @@ impl Game<'_> {
                     break;
                 }
             }
+            // The tick method's measured span, for the tick-time sample
+            // logged at the end of the turn below (logFullTickTime's
+            // partials are read off the same span in vanilla).
+            let tick_method = began.elapsed();
             if !paused {
                 // Parallel Tick's Auto decides here, between ticks, how the next one runs, as it
                 // does on the integrated server. A paused tick does no work to measure, so it feeds
@@ -2707,8 +3222,15 @@ impl Game<'_> {
                 self.kick_idle(idle_timeout);
             }
             // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
-            self.clock.record(tick_start.elapsed());
-            super::health::record_tick(tick_start.elapsed());
+            let took = tick_start.elapsed();
+            self.clock.record(took);
+            // logFullTickTime: the tick-time sample goes to the connections
+            // subscribed to it, as RemoteSampleLogger.useSample sends it.
+            self.emit_dedicated_tick_sample(began, tick_method);
+            super::health::record_tick(took);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.anticheat_record_tick_duration(took);
+            }
             let whole = stretch.span("tick");
             if let Some(detail) = tick_detail.as_mut() {
                 horizon_client::server_perf::spans::complete_tick(
@@ -2758,6 +3280,10 @@ impl Game<'_> {
         let deadline = Instant::now() + Duration::from_secs(600);
         if self.is_dedicated_server() {
             if self.level.spawn.is_none() {
+                // `setInitialSpawn`'s `PREPARE_GLOBAL_SPAWN` start, as
+                // `LoggingLevelLoadListener` logs it (a dedicated server has
+                // no load view to hear the stage).
+                log("INFO", "Selecting global world spawn...");
                 let [x, y, z] = loop {
                     if self.stopped_by_a_crash() {
                         return Err("a worker panicked while the world was loading".into());
@@ -2776,16 +3302,21 @@ impl Game<'_> {
                 self.level.world_spawn.get_or_insert([x, y, z]);
                 // setInitialSpawn's bonus chest, by the spawn just found, from the
                 // world's saved `bonus_chest`. Its chunk loads first (getChunk(FULL)),
-                // and so do the four beside it: a side torch's support can lie there,
-                // and vanilla's level loads that chunk when the torch reads it.
+                // and so does the 3x3 around it: a side torch's support can lie in a
+                // neighbouring chunk, and a data-pack replacement for the
+                // `bonus_chest` feature — placed through the live sim, which drops
+                // writes to unloaded chunks — can reach a diagonal one, where
+                // vanilla's level loads the chunk on read/write.
                 let bonus_chest = self
                     .level
                     .world_gen(&self.world_root)
                     .is_some_and(|g| g.bonus_chest);
                 if !self.spawn_hook_cancelled && bonus_chest {
-                    for [dx, dz] in [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]] {
-                        let key = ((x >> 4) + dx, (z >> 4) + dz);
-                        self.streaming.load_full_chunk(&mut self.world, key);
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            let key = ((x >> 4) + dx, (z >> 4) + dz);
+                            self.streaming.load_full_chunk(&mut self.world, key);
+                        }
                     }
                     self.place_bonus_chest([x, y, z])?;
                 }
@@ -2896,30 +3427,51 @@ impl Game<'_> {
             Some(target.to_owned())
         } else {
             self.lan
-                .as_ref()?
-                .hub
-                .guests
-                .iter()
-                .find(|g| g.participates_online() && g.name.eq_ignore_ascii_case(target))
-                .map(|g| g.address.ip().to_string())
+                .as_ref()
+                .and_then(|h| {
+                    h.hub
+                        .guests
+                        .iter()
+                        .find(|g| g.participates_online() && g.name.eq_ignore_ascii_case(target))
+                        .map(|g| g.address.ip().to_string())
+                })
+                .or_else(|| {
+                    self.away_status_players()
+                        .find(|p| p.name.eq_ignore_ascii_case(target))
+                        .map(|p| p.address.ip().to_string())
+                })
         }
     }
 
-    /// Network players `BanIpCommands` and the management service disconnect for an address.
-    pub(super) fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+    /// Online players matching `ip` (canonical address), here and in resident worker regions.
+    pub(super) fn ip_ban_player_names(&self, ip: &str) -> Vec<(u128, String)> {
         // By the canonical address, as the login check finds a ban: a client on
         // `::ffff:192.0.2.1` is on `192.0.2.1`.
         let Ok(ip) = ip.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) else {
             return Vec::new();
         };
-        self.lan.as_ref().map_or_else(Vec::new, |h| {
+        let mut out: Vec<(u128, String)> = self.lan.as_ref().map_or_else(Vec::new, |h| {
             h.hub
                 .guests
                 .iter()
                 .filter(|g| g.participates_online() && g.address.ip().to_canonical() == ip)
-                .map(|g| g.uuid)
+                .map(|g| (g.uuid, g.name.clone()))
                 .collect()
-        })
+        });
+        for p in self.away_status_players() {
+            if p.address.ip().to_canonical() == ip && !out.iter().any(|(uuid, _)| *uuid == p.uuid) {
+                out.push((p.uuid, p.name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Network players `BanIpCommands` and the management service disconnect for an address.
+    pub(super) fn ip_ban_players(&self, ip: &str) -> Vec<u128> {
+        self.ip_ban_player_names(ip)
+            .into_iter()
+            .map(|(uuid, _)| uuid)
+            .collect()
     }
 
     /// ServerGamePacketListenerImpl.tick: players idle longer than the
@@ -3110,6 +3662,50 @@ impl Game<'_> {
         !canceled
     }
 
+    /// Console `/ban-ip <target> [reason]`: resolves local or worker-region players, updates the shared
+    /// IP ban list, notifies worker regions (`server_lists_changed`), reports affected players, and kicks them.
+    pub(in crate::game) fn console_ban_ip(&mut self, lists: &Arc<Mutex<Lists>>, rest: &[&str]) {
+        if rest.is_empty() {
+            return;
+        }
+        let lit = |s: &str| Text::literal(s.to_owned());
+        let target = rest[0];
+        let ip = self.ban_ip_target(target);
+        let Some(ip) = ip else {
+            self.console_reply(Text::translate("commands.banip.invalid", &[]));
+            return;
+        };
+        let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
+        let added = lists.lock().unwrap().ban_ip(&ip, reason.clone());
+        if !added {
+            self.console_reply(Text::translate("commands.banip.failed", &[]));
+            return;
+        }
+        // Notify resident worker regions so they reconcile the updated IP ban list.
+        self.server_lists_changed();
+        self.console_reply(Text::translate(
+            "commands.banip.success",
+            &[
+                lit(&ip),
+                reason.as_deref().map_or_else(
+                    || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
+                    lit,
+                ),
+            ],
+        ));
+        let banned = self.ip_ban_player_names(&ip);
+        let names: Vec<Text> = banned
+            .iter()
+            .map(|(uuid, name)| self.player_text(name, *uuid))
+            .collect();
+        if let Some(info) = ban_ip_info(&names) {
+            self.console_reply(info);
+        }
+        for (uuid, _) in banned {
+            self.kick_uuid(uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
+        }
+    }
+
     /// `DedicatedServer.handleConsoleInputs` and `DedicatedServer.runCommand`: one console or RCON line,
     /// run as the server (permission level 4) through `Commands.performPrefixedCommand`. Horizon's own
     /// console commands and the few vanilla ones not moved to the dispatcher yet are here; everything
@@ -3117,13 +3713,33 @@ impl Game<'_> {
     /// included, goes to the game's dispatcher, where `GameProfileArgument` and `EntityArgument`
     /// read selectors and Brigadier refuses what is left over (`command.unknown.argument`).
     fn console_command(&mut self, state: &mut ServerState, line: &str) {
+        let lists = state.lists.clone();
+        self.console_builtin(Some(state), &lists, line, true);
+    }
+
+    /// The console's line as `console_command` runs it, with only the lists a mod can reach.
+    /// With `dispatch` off, a line no dedicated-only command takes is not run and the answer is
+    /// false (a mod's `Commands::run_console_command` hands it to the game's dispatcher itself);
+    /// without `state` the commands that need the tick loop's own state (`horizon-report`,
+    /// `horizon-trace`) answer that they cannot run. True when the line was taken.
+    /// This is `DedicatedServer.handleConsoleInputs` for one line.
+    pub(in crate::game) fn console_builtin(
+        &mut self,
+        state: Option<&mut ServerState>,
+        lists: &Arc<Mutex<Lists>>,
+        line: &str,
+        dispatch: bool,
+    ) -> bool {
         let line = line.strip_prefix('/').unwrap_or(line);
-        if !self.console_line_allowed(line) {
-            return;
+        // Only typed console and RCON input is heard (`ServerCommandEvent`); a mod's own
+        // `run_console_command` is not, as Paper's `dispatchCommand` is not.
+        if dispatch && !self.console_line_allowed(line) {
+            // A mod refused the line: it counts as taken, so nothing else runs it.
+            return true;
         }
         let mut words = line.split_whitespace();
         let Some(command) = words.next() else {
-            return;
+            return false;
         };
         let rest: Vec<&str> = words.collect();
         // A vanilla root a mod took over (`replace_vanilla_commands`) skips the console's own
@@ -3140,7 +3756,7 @@ impl Game<'_> {
                 Ok(()) => log("INFO", "digest-sync done"),
                 Err(e) => log("WARN", &format!("digest-sync: {e}")),
             }
-            return;
+            return true;
         }
         #[cfg(feature = "state-digest")]
         if command == "rng-tape-load" {
@@ -3153,13 +3769,20 @@ impl Game<'_> {
         match command {
             // Horizon's own, unlike its tree entry also here without the supervisor, to say why it does nothing.
             "restart" => {
-                let mut lists = state.lists.lock().unwrap();
+                let mut lists = lists.lock().unwrap();
                 let reply = request_restart(supervised(), &mut lists.stop);
                 drop(lists);
                 self.console_reply(reply);
             }
             // Horizon's own, on the console only: a performance report (report.rs).
             "horizon-report" | "horizon-trace" => {
+                let Some(state) = state else {
+                    log(
+                        "INFO",
+                        "horizon-report and horizon-trace run from the console only",
+                    );
+                    return true;
+                };
                 let trace = command == "horizon-trace";
                 let parsed = if trace {
                     report::parse_trace(&rest)
@@ -3219,58 +3842,15 @@ impl Game<'_> {
                 }
             }
             "ban-ip" if !rest.is_empty() => {
-                let target = rest[0];
-                let ip = self.ban_ip_target(target);
-                let Some(ip) = ip else {
-                    self.console_reply(Text::translate("commands.banip.invalid", &[]));
-                    return;
-                };
-                let reason = (rest.len() > 1).then(|| rest[1..].join(" "));
-                let added = state.lists.lock().unwrap().ban_ip(&ip, reason.clone());
-                if !added {
-                    self.console_reply(Text::translate("commands.banip.failed", &[]));
-                    return;
-                }
-                self.console_reply(Text::translate(
-                    "commands.banip.success",
-                    &[
-                        lit(&ip),
-                        reason.as_deref().map_or_else(
-                            || Text::translate("multiplayer.disconnect.banned.reason.default", &[]),
-                            lit,
-                        ),
-                    ],
-                ));
-                let banned: Vec<(u128, String)> = self
-                    .lan
-                    .as_ref()
-                    .map(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .filter(|g| g.address.ip().to_string() == ip)
-                            .map(|g| (g.uuid, g.name.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let names: Vec<Text> = banned
-                    .iter()
-                    .map(|(uuid, name)| self.player_text(name, *uuid))
-                    .collect();
-                if let Some(info) = ban_ip_info(&names) {
-                    self.console_reply(info);
-                }
-                for (uuid, _) in banned {
-                    self.kick_uuid(uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
-                }
+                self.console_ban_ip(lists, &rest);
             }
             "pardon-ip" if !rest.is_empty() => {
                 let ip = rest[0].to_owned();
                 if ip.parse::<std::net::IpAddr>().is_err() {
                     self.console_reply(Text::translate("commands.pardonip.invalid", &[]));
-                    return;
+                    return true;
                 }
-                let removed = state.lists.lock().unwrap().ip_bans.remove(&ip);
+                let removed = lists.lock().unwrap().ip_bans.remove(&ip);
                 let key = if removed {
                     "commands.pardonip.success"
                 } else {
@@ -3287,7 +3867,7 @@ impl Game<'_> {
                         for text in replies {
                             self.console_reply(text);
                         }
-                        return;
+                        return true;
                     }
                 };
                 // An RCON client's `say` is `[Rcon] message`, and its reply stays empty: the line is
@@ -3302,8 +3882,10 @@ impl Game<'_> {
                     h.hub.say(name, &message);
                 }
             }
+            _ if !dispatch => return false,
             _ => self.console_run_line(line),
         }
+        true
     }
 
     /// A console line the dedicated-only commands above did not take: the game's dispatcher, captured for the
@@ -3315,6 +3897,16 @@ impl Game<'_> {
         // looked up by the same first word `console_command` read.
         let ok = self.perform_native_console_command(line.trim())
             || self.as_console_in_overworld(|g| g.run_command(line));
+        // A line of a secret root (`Command::secret_input`) the dispatcher refuses before it reaches
+        // the mods (a tab for a space) fails with the typed text in its answer: logged as the mods'
+        // own failure is, without it.
+        if !ok
+            && self.native_commands.secret(line)
+            && let Some(captured) = self.chat_capture.as_mut()
+        {
+            captured.clear();
+            captured.push(Text::literal(super::native_server::SECRET_INPUT_FAILED));
+        }
         let lines = self.chat_capture.take().unwrap_or_default();
         let scattered = self.take_scattered();
         let routed = std::mem::take(&mut self.regions.routed_away);
@@ -3343,6 +3935,46 @@ impl Game<'_> {
         if let Some(h) = self.lan.as_mut() {
             h.hub.sync_all_effects();
         }
+    }
+
+    /// `Commands::run_console_command`'s first half: `line` (no slash) as the dedicated console
+    /// runs a command only it knows (`restart`, `horizon-report`, `say`, a single-name `kick`...),
+    /// with the lines it answered, as plain text. None when `line` is not one of those, or no
+    /// dedicated server is open: the game's dispatcher is then the caller's to ask. The
+    /// operators are not told of what it did (`broadcast-console-to-ops` is not the mod's).
+    pub(in crate::game) fn console_builtin_for_mod(&mut self, line: &str) -> Option<Vec<String>> {
+        // The caller removed one leading slash; a second one is no console command, and
+        // `console_builtin` would remove it too.
+        if line.starts_with('/') {
+            return None;
+        }
+        let lists = self.server_lists.clone()?;
+        let outer = self.console_broadcast.replace(false);
+        // A mod's line runs as the console's even inside an RCON line's handler.
+        let outer_rcon = std::mem::replace(&mut self.rcon_source, false);
+        // A captured mod command may have feedback pending in the chat capture: the built-in
+        // runs with its own, and the outer one is put back after it, a panic included.
+        let outer_chat = self.chat_capture.take();
+        let mut taken = false;
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_log(|| taken = self.console_builtin(None, &lists, line, false))
+        }));
+        self.console_broadcast = outer;
+        self.rcon_source = outer_rcon;
+        self.chat_capture = outer_chat;
+        let lines = match ran {
+            Ok(lines) => lines,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        taken.then(|| {
+            lines
+                .into_iter()
+                .map(|l| {
+                    l.strip_prefix("System chat: ")
+                        .map_or(l.clone(), str::to_owned)
+                })
+                .collect()
+        })
     }
 
     /// The message of a console `say` line as `SayCommand` takes it: the line is parsed as the
@@ -3483,53 +4115,6 @@ impl Game<'_> {
         }
         // The players of the other regions are checked against the whitelist too.
         self.server_lists_changed();
-    }
-
-    /// The anticheat bans a player (`HostEvent::Ban`): `banned-players.json` gets it as `/ban` adds it,
-    /// with the anticheat as its source, and the player is sent away with the ban's message.
-    pub(super) fn anticheat_ban(&mut self, uuid: u128, name: &str, reason: &str) {
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let hub = &mut host.hub;
-        let Some(lists) = &self.server_lists else {
-            // No ban list to add to: the anticheat's kick, so a flagged cheater still doesn't stay.
-            log(
-                "WARN",
-                &format!("Can't ban {name} ({reason}): no ban list; kicked"),
-            );
-            let conns: Vec<u32> = hub
-                .guests
-                .iter()
-                .filter(|g| g.uuid == uuid)
-                .map(|g| g.conn)
-                .collect();
-            for conn in conns {
-                hub.anticheat_kick(conn);
-            }
-            return;
-        };
-        let user = NameAndId {
-            id: uuid,
-            name: name.to_owned(),
-        };
-        lists.lock().unwrap().bans.add(BanEntry::new(
-            user,
-            Some("Horizon anticheat".into()),
-            None,
-            Some(reason.to_owned()),
-        ));
-        log("INFO", &format!("Banned {name}: {reason}"));
-        let conns: Vec<u32> = hub
-            .guests
-            .iter()
-            .filter(|g| g.uuid == uuid)
-            .map(|g| g.conn)
-            .collect();
-        for conn in conns {
-            hub.kick(conn, translatable("multiplayer.disconnect.banned", &[]));
-        }
-        events::record("ban", name, uuid, serde_json::json!({ "reason": reason }));
     }
 
     /// Kicks the player `uuid` wherever the server holds them: here, or in the region that holds them, which a
@@ -3896,8 +4481,8 @@ mod tests {
     /// even offline, and on an online-mode server an unanswered name is
     /// nobody.
     #[test]
-    fn a_legacy_owner_name_on_an_offline_dedicated_server_converts_to_the_lowercased_offline_player(
-    ) {
+    fn a_legacy_owner_name_on_an_offline_dedicated_server_converts_to_the_lowercased_offline_player()
+     {
         let dir = std::env::temp_dir().join(format!(
             "horizon-legacy-owner-offline-{}",
             std::process::id()
@@ -3930,10 +4515,41 @@ mod tests {
         assert_eq!(cache.find_by_name("steve").unwrap().id, profile.id);
         // Online mode, nobody answers: nobody, and nothing cached.
         cache.resolve_offline_users = false;
-        assert!(
-            super::legacy_mob_owner_uuid_with(&mut cache, "NobodyHere", |_| None).is_none()
-        );
+        assert!(super::legacy_mob_owner_uuid_with(&mut cache, "NobodyHere", |_| None).is_none());
         assert!(cache.find_by_name("nobodyhere").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The integrated server's user cache answers a legacy owner name
+    /// (`convertMobOwnerIfNecessary`'s cache check) over the
+    /// usercache.json loaded at world open: a live entry, in any case.
+    /// An expired entry or an unknown name misses, and single player
+    /// then takes its offline branch.
+    #[test]
+    fn a_legacy_owner_name_in_the_user_cache_converts_to_the_cached_uuid() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-legacy-owner-usercache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("usercache.json"),
+            r#"[{"uuid":"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6","name":"CachedOwner","expiresOn":"2099-01-01 00:00:00 +0000"},
+                {"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"ExpiredOwner","expiresOn":"2000-01-01 00:00:00 +0000"}]"#,
+        )
+        .unwrap();
+        let (cache, warnings) = super::UserCache::load(dir.join("usercache.json"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let cached = 0x6169_9b2e_d327_4a01_9f1e_0ea8_c3f0_6bc6u128;
+        for owner in ["CachedOwner", "cachedowner", "CACHEDOWNER"] {
+            assert_eq!(
+                super::user_cache_legacy_owner_uuid_in(&cache, owner),
+                Some(cached),
+                "{owner}"
+            );
+        }
+        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "ExpiredOwner"), None);
+        assert_eq!(super::user_cache_legacy_owner_uuid_in(&cache, "NobodyHere"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4124,7 +4740,7 @@ mod tests {
 
     #[test]
     fn entering_unpopulated_dimension_keeps_dedicated_streaming_radius_disabled_with_overworld_guests()
-    {
+     {
         let (mut hub, _rx_near, _rx_far) =
             crate::game::lan_particles::tests::test_hub("ded-radius", Vec::new(), None);
         let radius_for = |hub: &horizon_client::lan::hub::Hub| {
@@ -4367,6 +4983,19 @@ mod tests {
         );
     }
 
+    /// A capture inside another keeps its own lines and leaves the outer one as it was.
+    #[test]
+    fn a_nested_log_capture_leaves_the_outer_one_unchanged() {
+        let mut inner = Vec::new();
+        let outer = capture_log(|| {
+            log("INFO", "outer before");
+            inner = capture_log(|| log("INFO", "inner"));
+            log("INFO", "outer after");
+        });
+        assert_eq!(inner, ["inner"]);
+        assert_eq!(outer, ["outer before", "outer after"]);
+    }
+
     /// A console line runs in the overworld even after a server tick left the nether in place.
     #[test]
     fn console_commands_run_in_the_overworld() {
@@ -4468,15 +5097,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exploits_section_defaults_to_vanilla_and_refuses_unknown_keys() {
+        use super::parse_exploits;
+        use horizon_server_files::exploits::Exploits;
+        assert_eq!(parse_exploits(""), Ok(Exploits::default()));
+        assert_eq!(
+            parse_exploits("[exploits]\ndisable_rail_duplication = true\n"),
+            Ok(Exploits {
+                disable_rail_duplication: true,
+                disable_carpet_duplication: false,
+                disable_gravity_block_duplication: false,
+                disable_tnt_duplication: false,
+            })
+        );
+        assert_eq!(
+            parse_exploits(
+                "[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\n"
+            ),
+            Ok(Exploits {
+                disable_rail_duplication: true,
+                disable_carpet_duplication: true,
+                disable_gravity_block_duplication: true,
+                disable_tnt_duplication: true,
+            })
+        );
+        for bad in [
+            "[exploits]\ndisable_rail_duplication = \"no\"\n",
+            "[exploits]\ndisable_unknown_duplication = true\n",
+        ] {
+            assert!(parse_exploits(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
     /// A bypass-prefix player is admitted at login and must not be kicked as
     /// unlisted; a plain unlisted player is still both refused and kickable.
     #[test]
     fn a_bypass_player_is_not_kicked_as_unlisted() {
         use super::{Lists, NameAndId};
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-kick-bypass-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("horizon-kick-bypass-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let lists = Lists {
             ops: super::OpList::new(dir.join("ops.json")),
@@ -4500,7 +5159,10 @@ mod tests {
             name: "Plain".into(),
         };
         assert!(lists.whitelisted(&bridge), "login admits by bypass");
-        assert!(lists.listed_for_kick(&bridge), "the kick spares the same player");
+        assert!(
+            lists.listed_for_kick(&bridge),
+            "the kick spares the same player"
+        );
         assert!(!lists.whitelisted(&plain));
         assert!(!lists.listed_for_kick(&plain));
         let _ = fs::remove_dir_all(&dir);
@@ -4512,10 +5174,8 @@ mod tests {
     #[ignore = "daily"]
     fn enforce_whitelist_kick_spares_bypass_guests() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
-            let dir = std::env::temp_dir().join(format!(
-                "horizon-kick-bypass-path-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("horizon-kick-bypass-path-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let lists = super::Lists {
                 ops: super::OpList::new(dir.join("ops.json")),
@@ -5431,5 +6091,22 @@ mod force_upgrade_tests {
             error.to_string().contains("native Horizon chunk storage"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn feature_seed_salt_property_parses_decimal_hex_and_rejects_garbage() {
+        use super::parse_feature_seed_salt;
+        assert_eq!(parse_feature_seed_salt(None), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("   ")), Ok(0));
+        assert_eq!(parse_feature_seed_salt(Some("-42")), Ok(-42));
+        assert_eq!(
+            parse_feature_seed_salt(Some("0x5A17BEEF12345678")),
+            Ok(0x5A17_BEEF_1234_5678_u64 as i64)
+        );
+        assert_eq!(
+            parse_feature_seed_salt(Some("18446744073709551615")),
+            Ok(-1)
+        );
+        assert!(parse_feature_seed_salt(Some("not-a-salt")).is_err());
     }
 }

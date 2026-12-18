@@ -93,7 +93,7 @@ fn block_changed_by_names_the_player_the_command_the_explosion_and_the_mod() {
             game.as_guest(12, |g| {
                 g.with_level(|_, level, ticks| {
                     LevelWriteHost::set_block(
-                        &mut LevelTicks { level, ticks },
+                        &mut LevelTicks::new(level, ticks),
                         [3, 64, 0],
                         api_stone,
                         BlockUpdateFlags::NEIGHBORS,
@@ -802,10 +802,16 @@ fn a_frame_a_player_breaks_is_heard_with_its_old_item() {
                     horizon_core::random::LegacyRandom::new(0),
                 ),
                 check_interval: 0,
+                size_answer: None,
             });
             // A creative player's shot breaks a fixed frame whole, item and all.
             assert_eq!(
-                game.as_guest(12, |g| g.projectile_hurts_frame(951, true, true)),
+                game.as_guest(12, |g| g.projectile_hurts_frame_from(
+                    951,
+                    Some(crate::game::commands::Target::Player),
+                    true,
+                    "minecraft:arrow",
+                )),
                 Some(true)
             );
             assert!(game.item_frames.is_empty());

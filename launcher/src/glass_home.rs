@@ -20,6 +20,14 @@ pub(super) const SIDE_BY_SIDE: f32 = 1200.;
 /// Under this window width the top bar's tabs tighten and Settings' sections go above the page.
 pub(super) const COMPACT: f32 = 1180.;
 
+/// Why Home's version chip carries the Outdated warning treatment.
+enum OutdatedChip {
+    /// Known earlier Minecraft version (e.g. `"26.3"`).
+    Minecraft(String),
+    /// Retained listed legacy release without Minecraft metadata in a grouped catalog.
+    Legacy,
+}
+
 /// The Version menu's state (Home's picker).
 #[derive(Default)]
 pub(super) struct PickerState {
@@ -83,6 +91,7 @@ impl Launcher {
                 .items_center()
                 .gap(px(10.))
                 .child(self.play_group(tag, prepared || java.is_some(), cx))
+                .children(self.version_chip(cx))
                 .children(Some(mods))
                 .children(self.folder_group(java.is_none(), cx))
                 .children(settings(self, cx))
@@ -100,6 +109,7 @@ impl Launcher {
                         .items_center()
                         .gap(px(10.))
                         .child(self.play_group(tag, prepared || java.is_some(), cx))
+                        .children(self.version_chip(cx))
                         .children(self.folder_group(java.is_none(), cx))
                         .children(settings(self, cx)),
                 )
@@ -248,7 +258,6 @@ impl Launcher {
             44.,
             FontWeight::SEMIBOLD,
         );
-        let version = self.version_chip(cx);
         let whats_new = self.whats_new_link(cx);
         div()
             .mt(px(16.))
@@ -291,7 +300,6 @@ impl Launcher {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
-                    .children(version)
                     .children(whats_new),
             )
     }
@@ -345,22 +353,28 @@ impl Launcher {
                 }
             })
         });
-        let official = self.official_players.map(|count| {
-            link(
-                "official-players",
-                format!(
-                    "· {}",
-                    trf(
-                        "{count} on the official SMP",
-                        &[("count", &thousands(count))]
-                    )
-                ),
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.go(Page::Servers);
-                cx.notify();
-            }))
-        });
+        // The top-bar SMP pill already shows the live count when an official server is configured.
+        let official = self
+            .official_smp_address()
+            .is_none()
+            .then_some(self.official_players)
+            .flatten()
+            .map(|count| {
+                link(
+                    "official-players",
+                    format!(
+                        "· {}",
+                        trf(
+                            "{count} on the official SMP",
+                            &[("count", &thousands(count))]
+                        )
+                    ),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.go(Page::Servers);
+                    cx.notify();
+                }))
+            });
         // A local unsigned developer base is said as such, with its trust warning.
         let developer = self
             .selected_instance()
@@ -464,14 +478,13 @@ impl Launcher {
             mod_state,
             Some(native_status::State::NotBuilt | native_status::State::Outdated)
         );
+        let waiting_for_update = stable && update.is_some() && self.stable_update_waits();
         let busy: Option<(SharedString, Option<f32>)> =
             match (installing, self.preparing, is_selected_starting) {
                 (Some(p), _, _) => Some((tr("Updating").into(), Some(p))),
                 (_, _, _) if own.is_some() => Some((tr("Installing").into(), own.flatten())),
                 // A Stable update never replaces another download: it waits, and says so.
-                _ if stable && update.is_some() && self.stable_update_waits() => {
-                    Some((tr("Waiting for another download").into(), None))
-                }
+                _ if waiting_for_update => Some((tr("Waiting for another download").into(), None)),
                 (_, true, _) => Some((
                     tr("Preparing").into(),
                     home::download_progress().map(|(d, n)| d as f32 / n.max(1) as f32),
@@ -559,7 +572,14 @@ impl Launcher {
         let stop_pre_launch = (is_selected_starting || (other_is_starting && other_without_home))
             && self.pre_launch_stoppable();
         let stop_other = other_is_running && other_without_home && busy.is_none();
-        let more = if building || stop_pre_launch || stop_other {
+        let prepare_stop = prepare_stop(
+            self.prepare_job.is_some(),
+            installing,
+            own,
+            waiting_for_update || building || stop_pre_launch,
+        );
+        let stop_prepare = prepare_stop == Some(PrepareStop::Inline);
+        let more = if building || stop_pre_launch || stop_other || stop_prepare {
             div()
                 .id("play-cancel")
                 .occlude()
@@ -575,6 +595,8 @@ impl Launcher {
                 .child(ui::icon("stop", 18., glyph))
                 .tooltip(ui::tip(if building {
                     tr("Stop the build")
+                } else if stop_prepare {
+                    tr("Cancel preparation")
                 } else {
                     tr("Stop")
                 }))
@@ -585,6 +607,8 @@ impl Launcher {
                         if !this.native_stopping {
                             this.stop_native_build();
                         }
+                    } else if stop_prepare {
+                        this.cancel_preparation();
                     } else if stop_pre_launch {
                         this.stop_pre_launch();
                     } else {
@@ -867,6 +891,20 @@ impl Launcher {
         // which presses nothing, doesn't.
         let more = keyboard(more, &t);
         let mut wrap = div().relative().child(group.child(more));
+        // Don't attach the preparation's Stop to an unrelated download's
+        // progress, or replace a build's own Stop.
+        if prepare_stop == Some(PrepareStop::Separate) {
+            let cancel = hero_button("cancel-prepare", "stop", tr("Cancel preparation").into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_preparation();
+                    cx.notify();
+                }));
+            wrap = wrap
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(keyboard(cancel, &t));
+        }
         if open {
             let locked = any_game_active || !busy_none || self.pending_build_import.is_some();
             let mut items: Vec<(&'static str, SharedString, String, bool, PlayItem)> = Vec::new();
@@ -984,19 +1022,155 @@ impl Launcher {
         )
     }
 
-    /// What the instance plays, at the title's right: "Latest version", "Nov 11 update",
-    /// "26.3 · Fabric 0.17". Its versions are in instance settings, which a click opens on
-    /// Installation.
+    /// A Horizon instance's Minecraft version label (`"26.4 · Latest"` or `"26.3 · Dec 13"`) and,
+    /// when it plays an outdated build (an earlier Minecraft version or a listed legacy untagged
+    /// release in a grouped catalog), the warning reason.
+    fn minecraft_chip(
+        &self,
+        instance: &horizon_launcher::instances::Instance,
+    ) -> Option<(String, Option<OutdatedChip>)> {
+        if instance.java.is_some() {
+            return None;
+        }
+        let Load::Ready(releases) = &self.releases else {
+            return None;
+        };
+        let newest = releases
+            .iter()
+            .find(|r| r.nightly.is_some() && !r.prerelease);
+        let tag = instance
+            .version
+            .as_deref()
+            .or_else(|| self.version_of(instance).map(String::as_str))
+            .or_else(|| newest.map(|r| r.tag.as_str()))?;
+        let grouped = horizon_launcher::version_groups::groups(releases);
+        let build = releases.iter().find(|r| r.tag == tag);
+        if let Some(minecraft) = self.minecraft_of_tag(tag) {
+            let when = match build {
+                Some(build) if newest.is_some_and(|n| n.tag == build.tag) => {
+                    tr("Latest").to_string()
+                }
+                Some(build) => glass_versions::published(&build.date, ""),
+                None => horizon_launcher::nightly::published(tag)
+                    .map(|(date, _)| glass_versions::published(&date, ""))
+                    .unwrap_or_else(|| self.version_label(tag)),
+            };
+            let outdated = grouped
+                .as_ref()
+                .filter(|g| g.current.minecraft != minecraft)
+                .map(|_| OutdatedChip::Minecraft(minecraft.to_owned()));
+            return Some((format!("{minecraft} · {when}"), outdated));
+        }
+        if grouped.is_some() && build.is_some() {
+            return Some((self.sheet_version(instance), Some(OutdatedChip::Legacy)));
+        }
+        None
+    }
+
+    /// What the instance plays, beside Play: "26.4 · Latest", "26.3 · Dec 6" (the Minecraft version
+    /// and, unless it is the newest build, the day its build came out), else "Latest version",
+    /// "Nov 11 update" or "26.3 · Fabric 0.17". When pinned to an outdated Minecraft version, styles
+    /// the button with a clear warning accent and an `Outdated` badge so players never forget.
     fn version_chip(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let instance = self.selected_instance()?.clone();
-        let label = self.sheet_version(&instance);
-        Some(
+        let (label, outdated_chip) = match self.minecraft_chip(&instance) {
+            Some((label, outdated)) => (label, outdated),
+            None => (self.sheet_version(&instance), None),
+        };
+        let button = if let Some(outdated_reason) = outdated_chip {
+            let tip = match outdated_reason {
+                OutdatedChip::Minecraft(mc_ver) => trf(
+                    "Minecraft {version} is outdated and no longer supported. Change the version in instance settings.",
+                    &[("version", &mc_ver)],
+                ),
+                OutdatedChip::Legacy => format!(
+                    "{} — {}",
+                    tr("Outdated · Unsupported"),
+                    tr("Change the version in instance settings"),
+                ),
+            };
+            let id = SharedString::from("home-version");
+            let warn = ui::warn();
+            let danger = ui::danger();
+            track_hover(
+                div()
+                    .id(id.clone())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(TALL))
+                    .pl(px(14.))
+                    .pr(px(14.))
+                    .rounded(px(radius::CONTROL))
+                    .overflow_hidden()
+                    .bg(danger.opacity(0.20))
+                    .border_1()
+                    .border_color(warn.opacity(0.85))
+                    .cursor_pointer()
+                    .font_family(horizon_theme::glass::FONT)
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(white(ink::FULL))
+                    .active(|s| s.bg(danger.opacity(0.30)))
+                    .shadow(ui::glows(vec![
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.22),
+                            offset: gpui::point(px(0.), px(1.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                            inset: true,
+                        },
+                        gpui::BoxShadow {
+                            color: warn.opacity(0.42),
+                            offset: gpui::point(px(0.), px(4.)),
+                            blur_radius: px(18.),
+                            spread_radius: px(-6.),
+                            inset: false,
+                        },
+                    ]))
+                    .child(ui::hover_edge(&id, radius::CONTROL, 0.06, true))
+                    .child(ui::sheen(&id))
+                    .child(ui::icon("information-circle", 18., warn).relative())
+                    .child(div().relative().child(label))
+                    .child(div().relative().child(glass_versions::outdated_tag()))
+                    .tooltip(ui::tip(tip)),
+                id,
+            )
+        } else {
+            // Picking the Minecraft version matters now (#23669): an accent edge with a soft glow,
+            // and Play's sheen under the pointer, so it reads as the next thing to look at after Play.
+            let accent = ui::color(self.look.accent);
             hero_button("home-version", "package-01", label.into())
+                .h(px(TALL))
+                .overflow_hidden()
+                .border_color(accent.opacity(0.8))
+                .shadow(ui::glows(vec![
+                    gpui::BoxShadow {
+                        color: white(0.14),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                        inset: true,
+                    },
+                    gpui::BoxShadow {
+                        color: accent.opacity(0.35),
+                        offset: gpui::point(px(0.), px(4.)),
+                        blur_radius: px(18.),
+                        spread_radius: px(-6.),
+                        inset: false,
+                    },
+                ]))
+                .child(ui::sheen(&SharedString::from("home-version")))
                 .tooltip(ui::tip(tr("Change the version in instance settings")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
-                    cx.notify();
-                })),
+        };
+        Some(
+            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_instance_sheet(instance.clone(), glass_sheet::SheetTab::Installation);
+                cx.notify();
+            })),
         )
     }
 
@@ -1400,6 +1574,25 @@ fn launch_command(id: &str) -> String {
     format!("horizon-launcher play --instance {id}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareStop {
+    Inline,
+    Separate,
+}
+
+fn prepare_stop(
+    active: bool,
+    updating: Option<f32>,
+    installing: Option<Option<f32>>,
+    occupied: bool,
+) -> Option<PrepareStop> {
+    active.then_some(if updating.is_some() || installing.is_some() || occupied {
+        PrepareStop::Separate
+    } else {
+        PrepareStop::Inline
+    })
+}
+
 fn play_busy_caption(label: &str, progress: Option<f32>) -> String {
     match progress {
         Some(p) => format!("{label} {:.0}%", p * 100.),
@@ -1460,6 +1653,21 @@ mod tests {
         let (_, window) = cx.add_window_view(|_, _| ErrorNotice);
         let copy = window.debug_bounds("home-play-notice-copy").unwrap();
         assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
+    }
+
+    #[test]
+    fn an_unrelated_install_keeps_its_progress_and_prepare_gets_its_own_stop() {
+        use PrepareStop::{Inline, Separate};
+        for (update, install) in [
+            (Some(0.5), None),
+            (None, Some(None)),
+            (None, Some(Some(0.2))),
+        ] {
+            assert_eq!(prepare_stop(true, update, install, false), Some(Separate));
+            assert_eq!(prepare_stop(false, update, install, false), None);
+        }
+        assert_eq!(prepare_stop(true, None, None, true), Some(Separate));
+        assert_eq!(prepare_stop(true, None, None, false), Some(Inline));
     }
 
     #[test]

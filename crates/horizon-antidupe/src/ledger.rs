@@ -104,11 +104,21 @@ pub(crate) struct ActiveEntry {
 /// anywhere it was since, but no census of its home has missed it.
 pub(crate) const UNCONFIRMED: u64 = u64::MAX;
 
+/// The `missing_since_tick` of a stack that a native mod removed from a player via
+/// `Actor::Mod` / `Cause::ModWrite` into an external store (e.g. auction house, market, stash).
+/// Exempt from [`LOST_AFTER`] retirement until it reappears in-world or is delivered back.
+pub(crate) const MOD_HELD: u64 = u64::MAX - 1;
+
 impl ActiveEntry {
-    /// A census of its home has missed it.
+    /// A census of its home has missed it (and no mod took it into an external store).
     fn missed(&self) -> bool {
         self.missing_since_tick
-            .is_some_and(|tick| tick != UNCONFIRMED)
+            .is_some_and(|tick| tick != UNCONFIRMED && tick != MOD_HELD)
+    }
+
+    /// A mod removed it from its last home into an external store.
+    fn mod_held(&self) -> bool {
+        self.missing_since_tick == Some(MOD_HELD)
     }
 }
 
@@ -397,7 +407,7 @@ impl State {
         if let Some(home) = self.homes.get(place) {
             for id in home.difference(ids) {
                 let entry = self.active.get_mut(id).unwrap();
-                if !entry.missed() {
+                if !entry.missed() && !entry.mod_held() {
                     entry.missing_since_tick = Some(tick);
                 }
             }
@@ -547,6 +557,31 @@ impl Ledger {
 }
 
 impl Ledger {
+    #[cfg(test)]
+    pub(crate) fn synthetic_missing_snapshot(&self, count: u64) -> (usize, usize) {
+        let mut inner = self.inner.lock().unwrap();
+        for seq in 1..=count {
+            inner.state.set_active(
+                StackId::new(0, seq).raw(),
+                ActiveEntry {
+                    item: "minecraft:totem_of_undying".into(),
+                    count: 1,
+                    home: LocationKey::PlayerSlot(1, 0),
+                    place: PlaceKey::Player(1),
+                    parent: 0,
+                    missing_since_tick: Some(0),
+                },
+            );
+        }
+        inner.last_tick = LOST_AFTER;
+        inner.retire_lost();
+        let snapshot = inner.state.for_checkpoint();
+        let active = snapshot.active.len();
+        let terminal = snapshot.terminal.len();
+        inner.stopped = true;
+        (active, terminal)
+    }
+
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let dir = world.join("horizon-antidupe");
         // Before the open writes anything: the files as the last shutdown left them, and the
@@ -732,9 +767,9 @@ const MAX_HELD: usize = 65_536;
 /// `the_pending_bound_holds_many_saves_of_the_worlds_scale`).
 pub(crate) const MAX_PENDING_BYTES: usize = 64 << 20;
 
-/// An hour of ticks: how long an ID an entity held may go unseen by every save before
-/// [`Inner::retire_lost`] retires it. A mob or an item that went on living is in some chunk, and
-/// that chunk's save shows it within an autosave or two.
+/// An hour of ticks: how long an ID may go unseen by every save before [`Inner::retire_lost`]
+/// retires it. A live stack remains in a saved holder, and that holder's save shows it within an
+/// autosave or two.
 pub(crate) const LOST_AFTER: u64 = 72_000;
 
 impl Inner {
@@ -1134,23 +1169,29 @@ impl Inner {
         let tick = context.tick;
         let actor = context.actor;
         let stamped = self.state.minted.get(&id).map(|m| (m.source, m.actor));
+        let mod_held = self
+            .state
+            .active
+            .get(&id)
+            .is_some_and(ActiveEntry::mod_held);
         let stale = stamped.is_none()
-            && context.stored
             && matches!(stack.origin, Origin::Kept)
-            && self.state.active.get(&id).is_none_or(|entry| {
-                let restored_player_vehicle = entry.home == loc
-                    && matches!(
-                        entry.home,
-                        LocationKey::Entity(..) | LocationKey::Nested(..)
-                    )
-                    && matches!(entry.place, PlaceKey::Player(_))
-                    && matches!(place, PlaceKey::EntityChunk(..));
-                !restored_player_vehicle && (entry.place != place || entry.missed())
-            })
-            && self.state.sealed_places.get(&place).map_or_else(
-                || self.state.departed.get(&id) == Some(&place),
-                |saved| !saved.ids.contains(&id),
-            );
+            && ((context.loading && mod_held)
+                || (context.stored
+                    && self.state.active.get(&id).is_none_or(|entry| {
+                        let restored_player_vehicle = entry.home == loc
+                            && matches!(
+                                entry.home,
+                                LocationKey::Entity(..) | LocationKey::Nested(..)
+                            )
+                            && matches!(entry.place, PlaceKey::Player(_))
+                            && matches!(place, PlaceKey::EntityChunk(..));
+                        !restored_player_vehicle && (entry.place != place || entry.missed())
+                    })
+                    && self.state.sealed_places.get(&place).map_or_else(
+                        || self.state.departed.get(&id) == Some(&place),
+                        |saved| !saved.ids.contains(&id),
+                    )));
         let terminal = self.state.terminal.contains_key(&id);
         // After a crash, a place's first load can bring back what the log has since ended or
         // moved: the world is older than the log. A copy that place's last save held is the
@@ -1167,6 +1208,8 @@ impl Inner {
             self.hold_live(tick, records, id, by_crash);
             let detail = if terminal {
                 format!("{loc:?} contains a terminal ID")
+            } else if mod_held {
+                format!("{loc:?} reloaded in {place:?} while held by a mod")
             } else {
                 format!("{loc:?} reloaded in {place:?} after a save without this ID")
             };
@@ -1355,7 +1398,7 @@ impl Inner {
         &mut self,
         tick: u64,
         place: &PlaceKey,
-        ids: &HashSet<u64>,
+        view: &View<'_>,
         live: bool,
         records: &mut Vec<RecordKind>,
     ) {
@@ -1364,7 +1407,12 @@ impl Inner {
             .candidates
             .get(place)
             .into_iter()
-            .flat_map(|candidates| candidates.difference(ids).copied())
+            .flat_map(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|id| !view.contains_key(id))
+                    .copied()
+            })
             .collect();
         for id in obsolete {
             self.record(
@@ -1390,26 +1438,43 @@ impl Inner {
             .collect();
         for (id, mut sights) in resolving {
             self.record(tick, records, RecordKind::ClearPending { id });
-            if ids.contains(&id) {
-                let home = self.state.active[&id].home;
-                let unsure = self.recovery_ambiguous(id);
-                for sight in sights {
-                    let both_live = live && sight.live;
-                    let post_crash = if both_live {
-                        self.in_restored_place(id)
-                    } else {
-                        unsure
-                    };
-                    // Two live copies are held all the same.
-                    self.hold_live(tick, records, id, !both_live && post_crash);
-                    self.alert_with_recovery(
+            if let Some(&(_, loc)) = view.get(&id) {
+                if let Some(matched) = sights.iter().position(|sight| sight.candidate.home == loc) {
+                    // The previous home is gone and the only sighting of `id` in `place` is this
+                    // candidate itself (e.g. same-EntityChunk mob death drop -> ItemEntity):
+                    // promote it cleanly into `place` instead of firing a false LocationCollision.
+                    let mut promoted = sights.remove(matched);
+                    promoted.candidate.place = place.clone();
+                    self.record(
                         tick,
-                        AlertKind::LocationCollision,
-                        id,
-                        sight.candidate.item,
-                        (sight.actor, post_crash),
-                        format!("{home:?} and {:?} both hold the ID", sight.candidate.home),
+                        records,
+                        RecordKind::Move {
+                            id,
+                            entry: promoted.candidate,
+                        },
                     );
+                }
+                if !sights.is_empty() {
+                    let home = self.state.active[&id].home;
+                    let unsure = self.recovery_ambiguous(id);
+                    for sight in sights {
+                        let both_live = live && sight.live;
+                        let post_crash = if both_live {
+                            self.in_restored_place(id)
+                        } else {
+                            unsure
+                        };
+                        // Two live copies are held all the same.
+                        self.hold_live(tick, records, id, !both_live && post_crash);
+                        self.alert_with_recovery(
+                            tick,
+                            AlertKind::LocationCollision,
+                            id,
+                            sight.candidate.item,
+                            (sight.actor, post_crash),
+                            format!("{home:?} and {:?} both hold the ID", sight.candidate.home),
+                        );
+                    }
                 }
             } else {
                 let first = sights.remove(0);
@@ -1457,19 +1522,14 @@ impl Inner {
         self.stopped = shutdown;
     }
 
-    /// Retires the IDs an entity held (a mob's gear, an item on the ground) that its chunk's save
-    /// stopped showing [`LOST_AFTER`] ticks ago, and that no place has shown since. A mob that dies
-    /// without dropping its gear, or despawns, takes it with it and reports nothing: on the live
-    /// store of 2026-12-07, 106,437 of the 107,513 missing IDs were such gear (bows, golden swords,
-    /// crossbows, golden armour), kept active for good. An ID one comes back with later is a
-    /// Resurrection, as for any other ended ID.
+    /// Retires IDs whose last confirmed home stopped showing them [`LOST_AFTER`] ticks ago and
+    /// that no place has shown since. An ID that comes back later is a Resurrection, as for any
+    /// other ended ID.
     fn retire_lost(&mut self) {
         let now = self.last_tick;
         let lost: Vec<u64> = (self.state.active.iter())
             .filter(|(_, entry)| {
-                matches!(entry.home, LocationKey::Entity(..))
-                    && matches!(entry.place, PlaceKey::EntityChunk(..) | PlaceKey::Entity(_))
-                    && entry.missed()
+                entry.missed()
                     // Ticks count from 0 in each process: a miss ahead of the clock is an
                     // earlier run's, missing at least since this one began.
                     && entry.missing_since_tick.is_some_and(|since| {
@@ -1486,7 +1546,7 @@ impl Inner {
             self.record(now, &mut records, RecordKind::Retire { id });
         }
         log::info!(
-            "anti-dupe: retired {} IDs no save has shown an entity holding for an hour",
+            "anti-dupe: retired {} IDs no save has shown holding for an hour",
             lost.len()
         );
         self.retired_lost += lost.len() as u64;
@@ -1760,26 +1820,27 @@ impl Sink for Ledger {
             inner.record(t.tick, &mut records, record);
         }
         let reconcile_player = match (t.actor, t.cause, t.player_view) {
-            (Actor::Player { uuid, .. }, Cause::Tick, _) if t.before.is_empty() => Some(uuid),
-            (Actor::Mod, Cause::ModWrite, player) => player,
+            (Actor::Player { uuid, .. }, Cause::Tick, _) if t.before.is_empty() => {
+                Some((uuid, false))
+            }
+            (Actor::Mod, Cause::ModWrite, Some(uuid)) => Some((uuid, true)),
             _ => None,
         };
-        if let Some(uuid) = reconcile_player {
+        if let Some((uuid, by_mod)) = reconcile_player {
             let place = PlaceKey::Player(uuid);
-            let ids = view.keys().copied().collect();
-            inner.reconcile(t.tick, &place, &ids, true, &mut records);
+            inner.reconcile(t.tick, &place, &view, true, &mut records);
             let missing: Vec<_> = inner
                 .state
                 .homes
                 .get(&place)
                 .into_iter()
-                .flat_map(|home| home.difference(&ids))
+                .flat_map(|home| home.iter().filter(|id| !view.contains_key(id)))
                 .filter_map(|&id| {
                     let mut entry = inner.state.active[&id].clone();
-                    if entry.missed() {
+                    if entry.missed() || entry.mod_held() {
                         return None;
                     }
-                    entry.missing_since_tick = Some(t.tick);
+                    entry.missing_since_tick = Some(if by_mod { MOD_HELD } else { t.tick });
                     Some(RecordKind::Move { id, entry })
                 })
                 .collect();
@@ -1895,9 +1956,11 @@ impl Sink for Ledger {
                 // marked until next seen; counted as missing they read like mass loss.
                 let mut missing = BTreeMap::<Arc<str>, usize>::new();
                 let mut unconfirmed = 0usize;
+                let mut mod_held = 0usize;
                 for entry in inner.state.active.values() {
                     match entry.missing_since_tick {
                         Some(UNCONFIRMED) => unconfirmed += 1,
+                        Some(MOD_HELD) => mod_held += 1,
                         Some(_) => *missing.entry(entry.item.clone()).or_default() += 1,
                         None => {}
                     }
@@ -1906,7 +1969,7 @@ impl Sink for Ledger {
                 let (segments, history_bytes) = self.history.stats();
                 let mut lines = vec![format!(
                     "active={} missing={} terminal={} unsighted minted={} WAL={} bytes history={} bytes ({} segments) degraded={}",
-                    inner.state.active.len() - missing_count - unconfirmed,
+                    inner.state.active.len() - missing_count - unconfirmed - mod_held,
                     missing_count,
                     inner.state.terminal.len(),
                     inner.state.minted.len(),
@@ -1937,7 +2000,7 @@ impl Sink for Ledger {
                 ));
                 if inner.retired_lost > 0 {
                     lines.push(format!(
-                        "retired {} IDs no save showed an entity holding for an hour",
+                        "retired {} IDs no save showed holding for an hour",
                         inner.retired_lost
                     ));
                 }
@@ -2345,7 +2408,7 @@ impl Ledger {
                 }
             }
         }
-        inner.reconcile(c.tick, &place, &ids, !loading, &mut records);
+        inner.reconcile(c.tick, &place, &view, !loading, &mut records);
         let context = Observation {
             tick: c.tick,
             actor: None,
@@ -2378,8 +2441,10 @@ impl Ledger {
         }
         let current = inner.state.sealed_places.get(&place);
         let missing = inner.state.homes.get(&place).is_some_and(|home| {
-            home.difference(&ids)
-                .any(|id| !inner.state.active[id].missed())
+            home.difference(&ids).any(|id| {
+                let entry = &inner.state.active[id];
+                !entry.missed() && !entry.mod_held()
+            })
         });
         match c.pass {
             Pass::Save

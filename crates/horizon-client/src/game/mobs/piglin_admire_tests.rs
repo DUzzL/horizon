@@ -144,7 +144,6 @@ fn piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter() {
                 horizon_client::mobs::ai::after_hurt(
                     &mut g.mobs[0],
                     &horizon_client::mobs::Damage::player([1.0, 100.0, 0.0]),
-                    &horizon_client::health::Attack::default(),
                 );
                 let events = std::mem::take(&mut g.mobs[0].outbox);
                 g.handle_mob_events(events).unwrap();
@@ -287,6 +286,112 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
             g.piglin_pickups();
             assert!(item_stack(&g.mobs[0], OFFHAND).is_some());
             assert!(g.dropped.is_empty());
+        })
+    });
+}
+
+/// `Mob.aiStep` pickup reach (#20559): a piglin whose brain did not turn this
+/// tick (NoAI, paused, or a DAB-skipped turn) still takes a wanted item whose
+/// box overlaps its box grown by (1, 0, 1), and leaves one that does not --
+/// sideways, above its head, and below its feet. Sensing an item stays with
+/// the brain turn (paused_piglin_only_notices_gold_on_resume).
+#[test]
+#[ignore = "daily"]
+fn a_piglin_without_a_brain_turn_picks_up_by_box_reach() {
+    use horizon_core::geometry::Vec3;
+
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.build_registries();
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            // (piglin feet, item position, takes): centres may be up to
+            // width/2 + 1 + 0.125 apart sideways, and the item's box may lie
+            // from 0.25 below the feet to the mob's height above them.
+            for (piglin, item, takes) in [
+                ([0.5, 100.0, 0.5], [1.85, 100.0, 0.5], true),
+                ([0.5, 100.0, 0.5], [2.0, 100.0, 0.5], false),
+                ([0.5, 100.0, 0.5], [1.5, 101.5, 0.5], true),
+                ([0.5, 100.5, 0.5], [1.5, 100.0, 0.5], false),
+            ] {
+                g.mobs.clear();
+                g.dropped.clear();
+                assert!(
+                    g.run_command("summon minecraft:piglin 0 100 0 {IsImmuneToZombification:1b}")
+                );
+                g.mobs[0].extra.set_main_hand(None);
+                g.mobs[0].position = Vec3::new(piglin[0], piglin[1], piglin[2]);
+                g.mobs[0].no_ai = true;
+                g.mobs[0].age = 10;
+                assert_ne!(g.mobs[0].extra.piglin.brain_tick, g.mobs[0].age);
+                let id = g.mobs[0].id;
+                g.creatures.ticked.insert(id);
+                g.spawn_item(ItemStack::new("minecraft:gold_ingot", 1), item, [0.0; 3], 0);
+                g.piglin_pickups();
+                assert_eq!(
+                    item_stack(&g.mobs[0], OFFHAND).is_some(),
+                    takes,
+                    "piglin {piglin:?} item {item:?}"
+                );
+                assert_eq!(
+                    g.dropped.is_empty(),
+                    takes,
+                    "piglin {piglin:?} item {item:?}"
+                );
+            }
+        })
+    });
+}
+
+/// `StopHoldingItemIfNoLongerAdmiring` re-reads the held stack's
+/// `blocks_attacks` component: patched on, a gold ingot stays held; patched
+/// off a shield (which blocks by default), it is put away like any other.
+#[test]
+#[ignore = "daily"]
+fn a_piglin_keeps_an_off_hand_item_only_when_its_stack_blocks_attacks() {
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.build_registries();
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert!(g.run_command("summon minecraft:piglin 0 100 0 {IsImmuneToZombification:1b}"));
+            let id = g.mobs[0].id;
+            let mut patched = ItemStack::new("minecraft:gold_ingot", 1);
+            patched.data_mut().set_other(
+                "minecraft:blocks_attacks",
+                Some(horizon_core::nbt::Tag::Compound(Default::default())),
+            );
+            g.mobs[0]
+                .extra
+                .set_slot_stack(OFFHAND, Some(patched.clone()));
+            g.finish_admiring(id);
+            assert_eq!(
+                item_stack(&g.mobs[0], OFFHAND).as_ref(),
+                Some(&patched),
+                "the patched-on stack stays held"
+            );
+            // A shield stack of two: kept held whole it would stay two, but
+            // patched off it is put away and re-equipped as one (its
+            // equippable slot is the off hand), so the count drops.
+            let mut stripped = ItemStack::new("minecraft:shield", 2);
+            stripped.data_mut().set_other(
+                "!minecraft:blocks_attacks",
+                Some(horizon_core::nbt::Tag::Compound(Default::default())),
+            );
+            g.mobs[0].extra.set_slot_stack(OFFHAND, Some(stripped));
+            g.finish_admiring(id);
+            let kept = item_stack(&g.mobs[0], OFFHAND).unwrap();
+            assert_eq!(&*kept.item, "minecraft:shield");
+            assert_eq!(
+                kept.count, 1,
+                "the patched-off shield was put away and re-equipped as one"
+            );
         })
     });
 }

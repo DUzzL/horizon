@@ -170,6 +170,7 @@ pub(super) struct LevelState {
     pub difficulty: u8,
     pub difficulty_locked: bool,
     pub border: Arc<horizon_client::worldborder::WorldBorder>,
+    pub dim_borders: Arc<FxHashMap<Dim, horizon_client::worldborder::WorldBorder>>,
     pub clock: super::chat::WorldClock,
     pub end_clock_state: super::chat::WorldClock,
     pub command_clocks: Arc<std::collections::BTreeMap<String, (i64, super::chat::WorldClock)>>,
@@ -180,12 +181,16 @@ pub(super) struct LevelState {
     pub caps: Arc<Caps>,
     /// The last message of each region the global tick has applied.
     pub acked: Arc<FxHashMap<RegionId, u64>>,
+    pub exploits: horizon_server_files::exploits::Exploits,
 }
 
 /// What every game of a server shares of the global tick: the snapshots, the inbox, the tickets and the siege night.
 #[derive(Default)]
 pub(super) struct GlobalTick {
     levels: RwLock<FxHashMap<Dim, Arc<LevelState>>>,
+    /// All dimensions use the same structure templates. A reload publishes
+    /// them independently of the level clock and the next tick snapshot.
+    pub(super) template_sources: RwLock<super::functions::DataResources>,
     inbox: Mutex<Vec<Message>>,
     tickets: Mutex<FxHashMap<u64, Ticket>>,
     next_ticket: AtomicU64,
@@ -466,6 +471,14 @@ impl LevelState {
             Some(p) if *p.border == g.border => Arc::clone(&p.border),
             _ => Arc::new(g.border.clone()),
         };
+        let dim_borders = match prev {
+            Some(p) if g.dim_borders_match(&p.dim_borders) => Arc::clone(&p.dim_borders),
+            _ => {
+                let mut map = FxHashMap::default();
+                g.copy_dim_borders_into(&mut map);
+                Arc::new(map)
+            }
+        };
         let level = match prev {
             Some(p) if !copy_level => Arc::clone(&p.level),
             _ => Arc::new(g.level.clone()),
@@ -482,6 +495,7 @@ impl LevelState {
             difficulty: g.ui.difficulty,
             difficulty_locked: g.level.difficulty_locked,
             border,
+            dim_borders,
             clock: g.ui.clock,
             end_clock_state: g.ui.end_clock,
             command_clocks: Arc::new(g.ui.command_clocks.clone()),
@@ -490,6 +504,7 @@ impl LevelState {
             sky_light: g.streaming.sky_light,
             caps: Arc::new(caps),
             acked: Arc::new(acked.clone()),
+            exploits: g.exploits,
         }
     }
 }
@@ -630,6 +645,9 @@ impl Game<'_> {
         if self.border != *s.border {
             self.border.clone_from(&s.border);
         }
+        if self.regions.dim_borders != *s.dim_borders {
+            self.regions.dim_borders.clone_from(&s.dim_borders);
+        }
         self.ui.clock = s.clock;
         self.ui.end_clock = s.end_clock_state;
         self.ui.command_clocks.clone_from(&s.command_clocks);
@@ -647,25 +665,21 @@ impl Game<'_> {
         }
         self.level.difficulty_locked = s.difficulty_locked;
         self.streaming.sky_light = s.sky_light;
+        self.exploits = s.exploits;
         let acked = s.acked.get(&id).copied().unwrap_or(0);
         self.regions.unacked.retain(|(seq, _)| *seq > acked);
         let again = self.regions.unacked.clone();
         for (_, change) in &again {
             change.apply(self);
         }
-        // A difficulty another region, a command or the console changed: this region's players are told, and a
-        // peaceful level loses its monsters here too.
+        // Tell this region's players of difficulty changes from another region or the console.
         if read_before && (self.ui.difficulty, self.level.difficulty_locked) != difficulty_before {
             self.difficulty_changed_elsewhere();
         }
     }
 
-    /// The difficulty or its lock changed in another game: this one's players are told, and a peaceful level's
-    /// monsters go (`MinecraftServer.setDifficulty`, `updateMobSpawningFlags`).
+    /// Notify players here too; `Mob.checkDespawn` handles Peaceful on the mob's own tick.
     pub(super) fn difficulty_changed_elsewhere(&mut self) {
-        if self.ui.difficulty == 0 {
-            self.mobs.retain(|m| !m.hostile());
-        }
         let Some(host) = self.lan.as_ref() else {
             return;
         };

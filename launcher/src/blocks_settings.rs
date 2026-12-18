@@ -21,6 +21,16 @@ impl Launcher {
                 cx.notify();
             },
         ));
+        let show_outdated = switch(
+            "show-outdated-versions",
+            self.settings.show_outdated_versions,
+            &t,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings.show_outdated_versions = !this.settings.show_outdated_versions;
+            this.save_settings();
+            cx.notify();
+        }));
         // Linux: the launcher's entry in the applications menu (`horizon_launcher::desktop`).
         let menu_entry = switch("desktop-entry", self.settings.desktop_entry(), &t).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -35,6 +45,30 @@ impl Launcher {
                 cx.notify();
             }),
         );
+        // macOS: the launcher's command line tool on the PATH (`horizon_launcher::cli_path`).
+        let cli_path = switch("cli-path", self.settings.cli_path(), &t).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                let on = !this.settings.cli_path();
+                this.settings.cli_path = Some(on);
+                this.save_settings();
+                let done = if on {
+                    horizon_launcher::cli_path::install(backend::exe_path()).map(|_| ())
+                } else {
+                    horizon_launcher::cli_path::remove().map(|_| ())
+                };
+                if let Err(error) = done {
+                    // The switch shows what happened, not what was asked: the old
+                    // preference comes back and the error says why, so a click retries.
+                    this.settings.cli_path = Some(!on);
+                    this.save_settings();
+                    crate::glass_toast::say(trf(
+                        "Could not change the command line tool: {error}",
+                        &[("error", &error)],
+                    ));
+                }
+                cx.notify();
+            },
+        ));
         let horizon = horizon_row_status(
             self.updates.horizon.as_ref().map(update_name),
             self.update_error.as_deref(),
@@ -173,7 +207,9 @@ impl Launcher {
                 glass_settings::Built {
                     install: toggle,
                     prune,
+                    show_outdated,
                     menu_entry,
+                    cli_path,
                     horizon,
                     horizon_action,
                     launcher,
@@ -201,7 +237,19 @@ impl Launcher {
                     .flex_col()
                     .child(group("Account", "user").mt_0())
                     .child(accounts)
-                    .child(group("Updates", "reload"))
+                    .child(
+                        group("Updates", "reload").relative().child(
+                            gpui::canvas(
+                                {
+                                    let slot = self.blocks_updates_top.clone();
+                                    move |bounds, _, _| slot.set(Some(bounds.top()))
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_0(),
+                        ),
+                    )
                     .child(index_row(n + 1, "Horizon", Some(plain(&horizon)), horizon_action, &t))
                     .child(index_row(
                         n + 1,
@@ -235,6 +283,19 @@ impl Launcher {
                                 .into_any_element(),
                         ),
                         Some(prune.into_any_element()),
+                        &t,
+                    ))
+                    .child(index_row(
+                        n + 3,
+                        tr("Show outdated Minecraft versions"),
+                        Some(
+                            div()
+                                .child(tr(
+                                    "Show older Minecraft versions in Versions and Instance Settings. Older versions are unsupported and do not receive security or bug fixes.",
+                                ))
+                                .into_any_element(),
+                        ),
+                        Some(show_outdated.into_any_element()),
                         &t,
                     ))
                     .child(group("Launcher", "monitor"))
@@ -281,6 +342,19 @@ impl Launcher {
                                 "Not in your desktop's menu."
                             })),
                             Some(menu_entry.into_any_element()),
+                            &t,
+                        ))
+                    })
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.child(index_row(
+                            n + 11,
+                            tr("Command line"),
+                            Some(plain(if self.settings.cli_path() {
+                                "Horizon sets up the command line tool automatically."
+                            } else {
+                                "Horizon does not set up the command line tool."
+                            })),
+                            Some(cli_path.into_any_element()),
                             &t,
                         ))
                     }),

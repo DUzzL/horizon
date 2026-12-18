@@ -15,6 +15,7 @@ enum LocalRegistry<'a> {
     Loot(&'a horizon_client::items::Items),
     Recipes(&'a horizon_client::crafting::Recipes),
     Professions(&'a horizon_client::mobs::villager::ResolvedProfessions),
+    VillagerTypes(&'a horizon_client::mobs::villager_types::Registry),
 }
 impl LocalRegistry<'_> {
     fn contains(&self, id: &str) -> bool {
@@ -26,6 +27,7 @@ impl LocalRegistry<'_> {
             Self::HashJson(table) => table.contains_key(id),
             Self::Loot(table) => table.has_loot_table(id),
             Self::Professions(table) => table.registry_contains(id),
+            Self::VillagerTypes(table) => table.contains(id),
             // RecipeSnapshot is the accepted recipe table, including custom recipe types.
             // Unlike the other owners it has no global name index.
             Self::Recipes(table) => table
@@ -47,6 +49,7 @@ impl LocalRegistry<'_> {
             Self::HashJson(table) => table.keys().map(String::as_str).collect(),
             Self::Loot(table) => table.loot_table_ids().collect(),
             Self::Professions(table) => table.registry_ids().collect(),
+            Self::VillagerTypes(table) => table.ids().collect(),
             Self::Recipes(table) => table
                 .by_type
                 .values()
@@ -67,7 +70,7 @@ impl Game<'_> {
         &self,
         registry: &str,
     ) -> Option<&std::collections::HashMap<String, serde_json::Value>> {
-        self.res.providers().registry(registry)
+        self.active_providers().registry(registry)
     }
     fn local_registry(&self, registry: &str) -> Option<LocalRegistry<'_>> {
         Some(match registry {
@@ -85,6 +88,14 @@ impl Game<'_> {
             "minecraft:villager_trade" => LocalRegistry::HashJson(&self.stations().trades.trades),
             "minecraft:villager_profession" => {
                 LocalRegistry::Professions(&self.stations().professions)
+            }
+            horizon_client::mobs::villager_types::REGISTRY_ID => {
+                let registry = if self.remote.is_some() {
+                    self.declared_villager_types().ok()?
+                } else {
+                    &self.mob_maps().villager_type_registry
+                };
+                LocalRegistry::VillagerTypes(registry)
             }
             _ => LocalRegistry::HashJson(self.context_registry(registry)?),
         })
@@ -145,6 +156,11 @@ impl Game<'_> {
             if registry == "minecraft:game_rule" {
                 return self.ui.rules.registry().position(id).is_some();
             }
+            if registry == horizon_client::mobs::villager_types::REGISTRY_ID {
+                return self
+                    .declared_villager_types()
+                    .is_ok_and(|table| table.contains(id));
+            }
             return network_id(&remote.builtin, &remote.registries, registry, id).is_some()
                 || self
                     .registry_datapacks(registry)
@@ -164,11 +180,22 @@ impl Game<'_> {
         {
             return true;
         }
+        if let Some(tables) = &self.world_tables
+            && let Some(kind) = registry.strip_prefix("minecraft:")
+            && horizon_client::lan::data::world::KINDS.contains(&kind)
+        {
+            return tables.bound.files.contains(kind, id);
+        }
         if let Some(table) = self.local_registry(registry) {
             return table.contains(id);
         }
         if registry == "minecraft:dimension" {
-            return self.level(id).is_some();
+            return self.level(id).is_some()
+                || self
+                    .regions
+                    .dim_borders
+                    .keys()
+                    .any(|dimension| dimension.id() == id);
         }
         if registry == "minecraft:trial_spawner" {
             return horizon_client::mobs::trial_spawner::registry_contains(id).unwrap_or(false);
@@ -224,19 +251,43 @@ impl Game<'_> {
             if registry == "minecraft:game_rule" {
                 return identifiers(LocalRegistry::Rules(self.ui.rules.registry()).ids());
             }
+            if registry == horizon_client::mobs::villager_types::REGISTRY_ID {
+                return self
+                    .declared_villager_types()
+                    .ok()
+                    .and_then(|table| identifiers(table.ids()));
+            }
             return network_entries(&remote.builtin, &remote.registries, &registry);
+        }
+        if let Some(tables) = &self.world_tables
+            && let Some(kind) = registry.strip_prefix("minecraft:")
+            && horizon_client::lan::data::world::KINDS.contains(&kind)
+        {
+            return identifiers(tables.bound.files.entries(kind).map(|(id, _)| id));
         }
         if let Some(table) = self.local_registry(&registry) {
             return identifiers(table.ids());
         }
         if registry == "minecraft:dimension" {
-            return identifiers(
+            let mut extra: Vec<&str> = self
+                .regions
+                .dim_borders
+                .keys()
+                .map(|dimension| dimension.id())
+                .collect();
+            extra.sort_unstable();
+            return Some(identifiers_ordered(
                 std::iter::once(self.dim.id())
-                    .chain(self.levels.parked.keys().map(|dimension| dimension.id())),
-            );
+                    .chain(self.levels.parked.keys().map(|dimension| dimension.id()))
+                    .chain(extra),
+            ));
         }
         if registry == "minecraft:trial_spawner" {
-            return identifiers(horizon_client::mobs::trial_spawner::registry_ids()?);
+            return identifiers(
+                horizon_client::mobs::trial_spawner::registry_ids()?
+                    .iter()
+                    .map(String::as_str),
+            );
         }
         if let Some(entries) = self.res.behaviours().live_features().and_then(|features| {
             features

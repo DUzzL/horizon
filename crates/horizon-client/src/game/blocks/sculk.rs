@@ -10,7 +10,7 @@ use horizon_client::{
     containers::BlockEntity,
     effects::{EffectInstance, PlayerEffects},
     fast_hash::{FxHashMap, FxHashSet},
-    mobs::{Mob, Species, Who, allay, equine, warden},
+    mobs::{Mob, Species, Who, allay, equine, warden, warden_brain},
     particles::{ParticleOptions, ParticleType},
     sculk::{self, Context, Info, SculkEntity, SculkKind, WardenSpawnTracker},
     text::Text,
@@ -35,6 +35,7 @@ struct Standing {
     source: EventSource,
     thrower: Option<[i32; 4]>,
     at: [f64; 3],
+    step: BlockPos,
 }
 impl Standing {
     fn of(source: EventSource, p: Vec3) -> Self {
@@ -42,6 +43,7 @@ impl Standing {
             source,
             thrower: None,
             at: [p.x, p.y, p.z],
+            step: BlockPos::containing(p.subtract(Vec3::new(0.0, 0.2, 0.0))),
         }
     }
 }
@@ -94,6 +96,7 @@ struct VehicleMotion {
     id: u32,
     at: Vec3,
     bounds: Aabb,
+    support: Option<BlockPos>,
     on_ground: bool,
     /// `Entity.isOnRails`: only a minecart's `onRails`.
     on_rails: bool,
@@ -203,7 +206,7 @@ fn dist_sqr_f(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// The source of a blast's `minecraft:explode` (`ServerExplosion.source`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::game) struct BlastEventSource {
     /// The entity `level.explode` was given: a creeper, a primed TNT, a wind
     /// charge, a fireball; none for a bed or a respawn anchor.
@@ -216,6 +219,10 @@ pub(in crate::game) struct BlastEventSource {
     /// in vanilla's level while its blast goes off (`Creeper.explodeCreeper`
     /// discards it after), though it may have left the mob list already.
     pub exploding: bool,
+    /// The exploding source's bounds, captured while it was still in the mob
+    /// list: `Warden.canTargetEntity`'s border check reads them after the
+    /// source has gone (`None` keeps the captured verdict).
+    pub source_bounds: Option<Aabb>,
 }
 impl BlastEventSource {
     /// A blast set off by `source` itself.
@@ -233,6 +240,7 @@ impl BlastEventSource {
             owner,
             guest: guest.filter(|_| owner == Some(Who::Player)),
             exploding: false,
+            source_bounds: None,
         }
     }
 }
@@ -733,6 +741,15 @@ impl Game<'_> {
             .player
             .as_ref()
             .map_or((true, true), |p| (p.health.dead_or_dying(), self.creative));
+        let hidden = self.lan.as_ref().is_some_and(|host| {
+            self.lan_acting_uuid
+                .or_else(|| {
+                    self.level
+                        .player_uuid
+                        .map(horizon_client::lan::playerdata::ints_uuid)
+                })
+                .is_some_and(|uuid| host.hub.hidden.contains_key(&uuid))
+        });
         Context {
             source: Some(Who::Player.into()),
             owner: None,
@@ -743,10 +760,40 @@ impl Game<'_> {
             spectator: self.spectator(),
             stepping_carefully: self.keys.held(Action::Sneak),
             dampens: false,
-            targetable: !dead && !creative && !self.spectator(),
+            targetable: !dead && !creative && !self.spectator() && !hidden,
             living: true,
             player: true,
         }
+    }
+    /// `GameEvent.Context.of(guest, state)`: a server player other than the
+    /// window's own, read from its guest record (while it acts, its own turn
+    /// swaps it into the player slot and [`Self::player_context`] reads it).
+    /// Its UUID is known here, so the context names it as vanilla's does.
+    pub(in crate::game) fn guest_player_context(
+        &self,
+        conn: u32,
+        state: Option<BlockStateId>,
+    ) -> Option<Context> {
+        let g = self.lan.as_ref()?.hub.guest(conn)?;
+        let dead = g.dead || g.health <= 0.0;
+        let hidden = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.hidden.contains_key(&g.uuid));
+        Some(Context {
+            source: Some(Who::Player.into()),
+            owner: None,
+            affected_state: state,
+            source_uuid: Some(horizon_client::lan::playerdata::uuid_ints(g.uuid)),
+            owner_uuid: None,
+            dampening_state: self.state_dampens(state),
+            spectator: g.spectator(),
+            stepping_carefully: g.sneaking,
+            dampens: false,
+            targetable: !dead && !g.creative() && !g.spectator() && !hidden,
+            living: true,
+            player: true,
+        })
     }
     /// `GameEvent.Context.of(mob, state)`.
     pub(super) fn mob_context(&mut self, id: u32, state: Option<BlockStateId>) -> Context {
@@ -912,7 +959,16 @@ impl Game<'_> {
         }
         let ctx = if mod_api::__private::listened(mod_api::HookId::VanillaGameEvent) {
             let ctx = make_ctx(self);
-            let cause = event_cause(ctx.source, self.lan_acting_entity);
+            // A player source outside any guest's turn (a guest boat
+            // driver's splash on the common server tick) names its guest by
+            // UUID in the context: the hook's cause is that guest.
+            let named_player = match ctx.source {
+                Some(EventSource::Player) => ctx
+                    .source_uuid
+                    .and_then(|uuid| self.guest_entity_by_uuid(uuid)),
+                _ => None,
+            };
+            let cause = event_cause(ctx.source, self.lan_acting_entity, named_player);
             let mut cancel = false;
             self.native_vanilla_game_event(
                 self.dim.id(),
@@ -1256,14 +1312,46 @@ impl Game<'_> {
             return;
         }
         let now = self.world.game_time;
-        let ctx = warden::heard_by(*ctx, &self.mob_teams(), self.mobs[index].id);
+        // `Warden.canTargetEntity` on the source: its box within the border
+        // (an armor stand has no player or mob actor, so it is refused in
+        // `heard_by` itself).
+        let geometry = self.border.geometry();
+        let source_in_border = match ctx.source.and_then(|s| s.actor()) {
+            Some(Who::Player) => self
+                .player
+                .as_ref()
+                .is_some_and(|p| warden_brain::box_within_border(Some(geometry), p.bounds())),
+            // A mob out of the list (an exploding creeper) has no box to
+            // look up here: `explode_event` already applied this border
+            // half to the carried bounds, in the `targetable` it restored.
+            Some(Who::Mob(id)) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| warden_brain::box_within_border(Some(geometry), m.bounds())),
+            None => true,
+        };
+        let ctx = warden_brain::heard_by(
+            *ctx,
+            &self.mob_teams(),
+            self.mobs[index].id,
+            source_in_border,
+        );
         let (occludes, world) = (&self.sculk.tables.occludes, &self.world);
-        let avoided = warden::listen(&mut self.mobs[index], now, event, pos, &ctx, |a, b| {
-            sculk::is_occluded(a, b, |p| {
-                let state = world.block(p.x, p.y, p.z);
-                occludes.get(state.0 as usize).copied().unwrap_or(false)
-            })
-        });
+        let avoided = warden::listen(
+            &mut self.mobs[index],
+            now,
+            event,
+            pos,
+            &ctx,
+            Some(geometry),
+            |a, b| {
+                sculk::is_occluded(a, b, |p| {
+                    let state = world.block(p.x, p.y, p.z);
+                    occludes.get(state.0 as usize).copied().unwrap_or(false)
+                })
+            },
+        );
         if avoided {
             self.trigger_player("minecraft:avoid_vibration");
         }
@@ -1303,8 +1391,7 @@ impl Game<'_> {
         let mut laps = horizon_client::spans::laps();
         self.sculk_prepare();
         laps.lap("sculk_prepare");
-        self.load_warden_tracker();
-        self.sculk.tracker.tick();
+        self.tick_warden_tracker();
         self.tick_darkness_blend();
         laps.lap("sculk_wardens");
         // Idle fast path (#14221): with no sculk block listener loaded, no
@@ -1416,18 +1503,7 @@ impl Game<'_> {
                 self.step_on_redstone_ore(at, false, false);
             }
         }
-        for i in 0..self.dropped.len() {
-            let (at, on_ground) = {
-                let d = &self.dropped[i];
-                (
-                    [d.position.x, d.position.y, d.position.z],
-                    d.on_ground,
-                )
-            };
-            if on_ground && ticking(at[0].floor() as i32, at[2].floor() as i32) {
-                self.step_on_redstone_ore(at, false, false);
-            }
-        }
+        self.item_redstone_steps();
     }
     /// Prime the trackers for the first tick with a listener, from the
     /// counters the entities keep themselves: a mob's and the player's
@@ -1559,8 +1635,13 @@ impl Game<'_> {
             .iter()
             .filter_map(|&key| {
                 let (cx, cz) = (key.0 >> 4, key.2 >> 4);
-                // `LevelChunk.isTicking`: its own chunk's entities loaded too.
-                if !ticks(cx, cz)
+                // `LevelChunk.isTicking`: inside the world border first,
+                // then its own chunk's entities loaded too.
+                if !self
+                    .border
+                    .geometry()
+                    .is_within_bounds(f64::from(key.0), f64::from(key.2), 0.0)
+                    || !ticks(cx, cz)
                     || pending.contains(&(cx, cz))
                     || matches!(entities.get(&key), Some(BlockEntity::Sculk(e)) if e.idle())
                 {
@@ -1848,6 +1929,7 @@ impl Game<'_> {
         {
             standing.push(Standing {
                 thrower: i.thrower,
+                step: self.legacy_on_pos(i.position, i.support.supporting_block),
                 ..Standing::of(EventSource::Entity(i.id), i.position)
             });
         }
@@ -1856,14 +1938,20 @@ impl Game<'_> {
             .iter()
             .filter(|o| o.on_ground && ticks_at(o.position))
         {
-            standing.push(Standing::of(EventSource::Entity(o.id), o.position));
+            standing.push(Standing {
+                step: self.legacy_on_pos(o.position, o.support.supporting_block),
+                ..Standing::of(EventSource::Entity(o.id), o.position)
+            });
         }
         for t in self
             .tnts
             .iter()
             .filter(|t| t.on_ground && ticks_at(t.position))
         {
-            standing.push(Standing::of(EventSource::Entity(t.id), t.position));
+            standing.push(Standing {
+                step: self.legacy_on_pos(t.position, t.support.supporting_block),
+                ..Standing::of(EventSource::Entity(t.id), t.position)
+            });
         }
         for a in self
             .armor_stands
@@ -1891,14 +1979,10 @@ impl Game<'_> {
             source,
             thrower,
             at,
+            step,
         } in standing
         {
-            // getOnPosLegacy: 0.2 below the feet.
-            let key = (
-                at[0].floor() as i32,
-                (at[1] - 0.2).floor() as i32,
-                at[2].floor() as i32,
-            );
+            let key = (step.x, step.y, step.z);
             if !self.sculk.index.contains(&key) {
                 continue;
             }
@@ -2160,6 +2244,16 @@ impl Game<'_> {
             let r = &mut self.world.random;
             let dx = r.next_int_bound(11).unwrap_or(0) - 5;
             let dz = r.next_int_bound(11).unwrap_or(0) - 5;
+            // `SpawnUtil.trySpawnMob` refuses a candidate outside the
+            // world border (the block position itself, margin 0) before
+            // it looks for ground or creates the mob, then retries.
+            if !self.border.geometry().is_within_bounds(
+                f64::from(key.0 + dx),
+                f64::from(key.2 + dz),
+                0.0,
+            ) {
+                continue;
+            }
             let Some(at) = self.spawn_position(key.0 + dx, key.1 + 6, key.2 + dz, 6) else {
                 continue;
             };
@@ -2679,12 +2773,16 @@ impl Game<'_> {
         let ctx = self.event_source_context(blast.source, None);
         let mut ctx = self.with_projectile_owner(ctx, blast.owner);
         // A creeper out of the list is still a living source a warden may
-        // target (`Warden.canTargetEntity` while it explodes).
+        // target (`Warden.canTargetEntity` while it explodes), with the
+        // source bounds it carried winning the border half of that check
+        // (`warden_listen` cannot look the mob up any more).
         if blast.exploding
             && let Some(EventSource::Mob(id)) = blast.source
             && self.mob_slot(id).is_none()
         {
-            ctx.targetable = true;
+            ctx.targetable = blast.source_bounds.is_none_or(|b| {
+                warden_brain::box_within_border(Some(self.border.geometry()), b)
+            });
         }
         self.post_game_event("minecraft:explode", at, ctx);
     }
@@ -2753,23 +2851,27 @@ impl Game<'_> {
         ctx.player = owner == Some(Who::Player);
         self.post_game_event(event, at, ctx);
     }
-    /// The state HIT_GROUND names for an entity of `bounds` landing at
-    /// `position` (`Entity.checkFallDamage`): its supporting block's
-    /// (`mainSupportingBlockPos`), else the block at `getOnPosLegacy`.
-    pub(super) fn landing_state(&self, position: Vec3, bounds: Aabb) -> BlockStateId {
-        let p = self.landing_pos(position, bounds);
+    /// `Entity.checkFallDamage` for a landing reported by its footprint
+    /// (armor stands). Movers that recorded a support use it directly.
+    pub(super) fn landing_pos(&self, position: Vec3, bounds: Aabb) -> BlockPos {
+        self.supporting_block(position, bounds)
+            .unwrap_or_else(|| self.legacy_on_pos(position, None))
+    }
+    /// `Entity.checkFallDamage` uses the actual support for HIT_GROUND,
+    /// which can be different from the legacy cell used by `Block.fallOn`.
+    pub(super) fn landing_state(&self, position: Vec3, support: Option<BlockPos>) -> BlockStateId {
+        let p = support.unwrap_or_else(|| self.legacy_on_pos(position, None));
         self.world.block(p.x, p.y, p.z)
     }
-    /// Where [`Self::landing_state`] reads its block: the supporting block,
-    /// else `getOnPosLegacy`.
-    pub(super) fn landing_pos(&self, position: Vec3, bounds: Aabb) -> BlockPos {
-        self.supporting_block(position, bounds).unwrap_or_else(|| {
-            BlockPos::new(
-                position.x.floor() as i32,
-                (position.y - 0.2).floor() as i32,
-                position.z.floor() as i32,
-            )
-        })
+    /// `Entity.getOnPosLegacy`: keep the supporting column, including the
+    /// special heights of fences, walls and gates.
+    pub(super) fn legacy_on_pos(&self, position: Vec3, support: Option<BlockPos>) -> BlockPos {
+        crate::motion::legacy_block_support_at(
+            &self.world,
+            self.world_movement(),
+            position,
+            support,
+        )
     }
     /// The player shot or threw something.
     pub(super) fn player_projectile_shot(&mut self) {
@@ -2793,31 +2895,25 @@ impl Game<'_> {
             let present: HashSet<u32> = self.dropped.iter().map(|item| item.id).collect();
             self.sculk.falling_items.retain(|id| present.contains(id));
         }
-        // Dropped items are entities too: Entity.applyEffectsFromBlocks, from
-        // ItemEntity.tick, so only for the items in entity-ticking chunks.
+        self.item_redstone_steps();
+    }
+    /// `ItemEntity.tick` steps on redstone ore even on a tick with no move.
+    fn item_redstone_steps(&mut self) {
         let ticking = self.entity_ticking_area();
-        let items: Vec<[f64; 3]> = self
-            .dropped
-            .iter()
-            .filter(|i| {
-                i.on_ground && ticking(i.position.x.floor() as i32, i.position.z.floor() as i32)
-            })
-            .map(|i| [i.position.x, i.position.y, i.position.z])
-            .collect();
-        for at in items {
-            self.step_on_redstone_ore(at, false, false);
+        for i in 0..self.dropped.len() {
+            let item = &self.dropped[i];
+            let p = item.position;
+            if item.on_ground && ticking(p.x.floor() as i32, p.z.floor() as i32) {
+                let on = self.legacy_on_pos(p, item.support.supporting_block);
+                self.redstone_ore_at([on.x, on.y, on.z], false);
+            }
         }
     }
 
     /// `Entity.checkFallDamage` for item movement: retain a fall across an
     /// exact-height contact, without changing the saved fall-distance getter.
-    pub(super) fn item_landing_event(
-        &mut self,
-        id: u32,
-        previous: Vec3,
-        position: Vec3,
-        on_ground: bool,
-    ) {
+    pub(super) fn item_landing_event(&mut self, item: &horizon_client::entities::ItemEntity) {
+        let (id, previous, position) = (item.id, item.previous, item.position);
         let at = [position.x, position.y, position.z];
         if self.in_water_at(at) {
             self.sculk.falling_items.remove(&id);
@@ -2826,13 +2922,8 @@ impl Game<'_> {
         if position.y < previous.y {
             self.sculk.falling_items.insert(id);
         }
-        if on_ground && self.sculk.falling_items.remove(&id) {
-            // EntityType.ITEM: 0.25 by 0.25.
-            let bounds = Aabb::new(
-                Vec3::new(position.x - 0.125, position.y, position.z - 0.125),
-                Vec3::new(position.x + 0.125, position.y + 0.25, position.z + 0.125),
-            );
-            self.post_landing_event(position, bounds, false);
+        if item.on_ground && self.sculk.falling_items.remove(&id) {
+            self.post_landing_event(position, item.support.supporting_block, false);
         }
     }
 
@@ -2840,14 +2931,14 @@ impl Game<'_> {
     pub(in crate::game) fn post_landing_event(
         &mut self,
         position: Vec3,
-        bounds: Aabb,
+        support: Option<BlockPos>,
         living: bool,
     ) {
         if self.remote.is_some() || self.options.execution_role.is_client() {
             return;
         }
         self.sculk_prepare();
-        let state = self.landing_state(position, bounds);
+        let state = self.landing_state(position, support);
         let mut context = self.who_context(None, Some(state));
         context.living = living;
         self.post_game_event(
@@ -2895,8 +2986,11 @@ impl Game<'_> {
 
     /// `RedStoneOreBlock.spawnParticles`: a red dust puff for each face of the
     /// ore that is not against a solid block. Non-axis coordinates draw from
-    /// the client level random, x then y then z. It is `level.addParticle`, so
-    /// only the local player's own click or step draws it, not a guest's turn.
+    /// the level random, x then y then z: the server's `world.random` on the
+    /// server (`interact`/`attack`, whose `addParticle` draws still count),
+    /// the client level random in remote prediction. It is
+    /// `level.addParticle`, so only the local player's own click or step
+    /// draws it, not a guest's turn.
     pub(super) fn redstone_ore_particles(&mut self, pos: [i32; 3]) {
         if self.lan_acting.is_some()
             || !matches!(
@@ -2925,6 +3019,8 @@ impl Game<'_> {
             for axis in 0..3 {
                 at[axis] = if step[axis] != 0 {
                     0.5 + 0.5625 * f64::from(step[axis])
+                } else if self.remote.is_none() && !self.options.execution_role.is_client() {
+                    f64::from(self.world.random.next_float())
                 } else {
                     f64::from(self.particles.level_random().next_float())
                 };
@@ -2953,6 +3049,9 @@ impl Game<'_> {
             (at[1] - 0.2).floor() as i32,
             at[2].floor() as i32,
         ];
+        self.redstone_ore_at(pos, burst);
+    }
+    fn redstone_ore_at(&mut self, pos: [i32; 3], burst: bool) {
         self.sculk_prepare();
         let state = self.world.block(pos[0], pos[1], pos[2]);
         if self.state_is(&self.sculk.tables.redstone_ore, state) {
@@ -2964,12 +3063,58 @@ impl Game<'_> {
         }
     }
 
-    /// `RedStoneOreBlock.useItemOn`: a right-click lights the ore whatever the
-    /// hand holds. PASS when the hand holds a block item, which goes on
-    /// to be placed; SUCCESS otherwise.
+    /// `BlockPlaceContext.canPlace` for a click on the ore at `pos` through
+    /// `face`, in the real placement context of the click (clicked face and
+    /// point, inside flag, the player's yaw, pitch and sneaking, the held
+    /// item): the clicked cell or the cell past the face can be replaced.
+    pub(super) fn redstone_ore_can_place(
+        &mut self,
+        pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
+        held: Option<&horizon_client::items::ItemStack>,
+    ) -> bool {
+        let Some(held) = held.filter(|s| {
+            self.res
+                .items()
+                .get(&s.item)
+                .is_some_and(|i| i.block.is_some())
+        }) else {
+            return false;
+        };
+        let face = Direction::ALL
+            .into_iter()
+            .find(|d| d.normal() == face)
+            .unwrap_or(Direction::Up);
+        let ctx = horizon_world::level::PlaceContext {
+            clicked_pos: BlockPos::new(pos[0], pos[1], pos[2]),
+            face,
+            hit: Vec3::new(point[0], point[1], point[2]),
+            inside,
+            source: horizon_world::level::PlacementSource::Player {
+                yaw: self.yaw,
+                pitch: self.pitch,
+                sneaking,
+            },
+            item: held.item.to_string(),
+            can_use_game_master_blocks: self.can_use_game_master_blocks(),
+        };
+        self.with_level(|b, level, ticks| b.block_place_can_place(level, ticks, &ctx))
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the ore's interact runs whatever the
+    /// hand holds — dust on the client, lit on the server. PASS (placement
+    /// continues) only when the hand holds a block item that can be placed
+    /// (`BlockPlaceContext.canPlace`); SUCCESS otherwise.
     pub(super) fn use_redstone_ore(
         &mut self,
         pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
         held: Option<&horizon_client::items::ItemStack>,
     ) -> Result<Option<mod_api::InteractionResult>> {
         use mod_api::InteractionResult as Answer;
@@ -2981,17 +3126,13 @@ impl Game<'_> {
         }
         self.redstone_ore_particles(pos);
         self.attack_block(pos)?;
-        let block_item = held.is_some_and(|s| {
-            self.res
-                .items()
-                .get(&s.item)
-                .is_some_and(|i| i.block.is_some())
-        });
-        Ok(Some(if block_item {
-            Answer::Pass
-        } else {
-            Answer::Success
-        }))
+        Ok(Some(
+            if self.redstone_ore_can_place(pos, face, point, inside, sneaking, held) {
+                Answer::Pass
+            } else {
+                Answer::Success
+            },
+        ))
     }
 
     pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
@@ -3191,7 +3332,7 @@ impl Game<'_> {
             == horizon_client::blocks::Fluid::Water
     }
     /// `Entity.checkSupportingBlock`: the block under this box closest to the
-    /// entity. Everything but the player works it out when it asks (Breeze ground dust too).
+    /// entity, for living callers that still query their current footprint.
     pub(in crate::game) fn supporting_block(
         &self,
         position: Vec3,
@@ -3354,6 +3495,7 @@ impl Game<'_> {
             id: c.id,
             at: c.position,
             bounds: c.bounds(),
+            support: c.support.supporting_block,
             on_ground: c.on_ground,
             on_rails: c.on_rails,
             in_water: c.in_water,
@@ -3362,6 +3504,7 @@ impl Game<'_> {
             id: b.id,
             at: b.position,
             bounds: b.bounds(),
+            support: b.support.supporting_block,
             on_ground: b.on_ground,
             on_rails: false,
             in_water: b.in_liquid(),
@@ -3403,16 +3546,13 @@ impl Game<'_> {
         self.sculk_prepare();
         // Entity.getOnPos: mainSupportingBlockPos on the ground, else the
         // block 1.0E-5 below the feet.
-        let on_pos = v
-            .on_ground
-            .then(|| self.supporting_block(v.at, v.bounds))
-            .flatten()
-            .map(|p| [p.x, p.y, p.z])
-            .unwrap_or([
+        let on_pos = v.support.map(|p| [p.x, p.y, p.z]).unwrap_or_else(|| {
+            [
                 at[0].floor() as i32,
-                (at[1] - 1.0e-5).floor() as i32,
+                (v.bounds.min_position().y - f64::from(1.0e-5_f32)).floor() as i32,
                 at[2].floor() as i32,
-            ]);
+            ]
+        });
         let state = self.world.block(on_pos[0], on_pos[1], on_pos[2]);
         let climbable = self.state_is(&self.sculk.tables.climbable, state);
         let travelled = if climbable {
@@ -3551,9 +3691,15 @@ fn flaps(species: Species, resting: bool, on_ground: bool, age: u32) -> bool {
     }
 }
 
-fn event_cause(source: Option<EventSource>, acting_player: Option<u32>) -> Option<u32> {
+fn event_cause(
+    source: Option<EventSource>,
+    acting_player: Option<u32>,
+    named_player: Option<u32>,
+) -> Option<u32> {
     match source {
-        Some(EventSource::Player) => acting_player,
+        // The acting player while a turn runs; else the player the context
+        // names by UUID (a guest outside any turn).
+        Some(EventSource::Player) => acting_player.or(named_player),
         Some(EventSource::Mob(id) | EventSource::Entity(id)) => Some(id),
         None => None,
     }
@@ -3565,14 +3711,103 @@ mod tests {
 
     #[test]
     fn game_event_cause_uses_acting_guest() {
-        assert_eq!(event_cause(Some(Who::Player.into()), Some(42)), Some(42));
-        assert_eq!(event_cause(Some(Who::Player.into()), None), None);
-        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(42), None), Some(42));
+        assert_eq!(event_cause(Some(Who::Player.into()), None, None), None);
+        // Nobody acting, but the context names the player by UUID (a guest
+        // boat driver's splash): that guest is the cause.
+        assert_eq!(event_cause(Some(Who::Player.into()), None, Some(42)), Some(42));
+        // An acting guest still wins over the named one.
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(7), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42), None), Some(7));
         assert_eq!(
-            event_cause(Some(EventSource::Entity(99)), Some(42)),
+            event_cause(Some(EventSource::Entity(99)), Some(42), None),
             Some(99)
         );
-        assert_eq!(event_cause(None, Some(42)), None);
+        assert_eq!(event_cause(None, Some(42), Some(42)), None);
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the interact runs unconditionally —
+    /// dust and lit in every arm. PASS (placement continues) only for a
+    /// block item whose placement cell can be replaced; a solid cell or a
+    /// non-block item answers SUCCESS instead.
+    #[test]
+    #[ignore = "daily"]
+    fn redstone_ore_passes_only_when_the_held_block_can_be_placed() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, items::ItemStack};
+        use mod_api::InteractionResult;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            // The dust limiter drops particles past 32 blocks of the camera.
+            game.particles.camera = [1.5, 65.5, 1.5];
+            let registry = game.pack.assets.registry;
+            let ore = registry.default_state("minecraft:redstone_ore").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            let lit = |game: &Game<'_>| {
+                game.pack
+                    .assets
+                    .registry
+                    .state(game.world.block(1, 64, 1))
+                    .and_then(|s| s.properties.get("lit").cloned())
+                    == Some("true".into())
+            };
+            let click = |game: &mut Game<'_>, held: &ItemStack| {
+                game.particles.clear();
+                let answer = game
+                    .use_redstone_ore(
+                        [1, 64, 1],
+                        [0, 1, 0],
+                        [1.5, 65.0, 1.5],
+                        false,
+                        false,
+                        Some(held),
+                    )
+                    .unwrap();
+                // Spawned dust queues in the engine until its next tick.
+                let level = horizon_client::particles::ParticleLevel {
+                    world: &game.world,
+                    facts: game.res.facts(),
+                    collision: game.collision,
+                    player: None,
+                    cached_chunk: std::cell::Cell::new(None),
+                };
+                game.particles.tick(&level);
+                (answer, !game.particles.is_empty())
+            };
+            let block_item = ItemStack::new("minecraft:stone", 1);
+            let stick = ItemStack::new("minecraft:stick", 1);
+            game.world.set(1, 64, 1, ore).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Pass), true),
+                "air above: interact lights and dusts, then passes to placement"
+            );
+            assert!(lit(game), "the interact lit the ore even on the PASS arm");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, stone).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Success), true),
+                "a solid cell above cannot take the block: SUCCESS, still lit and dusted"
+            );
+            assert!(lit(game), "the ore lit");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, air).unwrap();
+            assert_eq!(
+                click(game, &stick),
+                (Some(InteractionResult::Success), true),
+                "a non-block item: SUCCESS, lit and dusted whatever stands above"
+            );
+            assert!(lit(game), "the ore lit");
+        });
     }
 
     #[test]
@@ -4256,6 +4491,47 @@ mod tests {
             dropped.thrower = Some(thrower);
             game.sculk_step_on();
             assert!(shrieking(game), "the thrower's item sets the shrieker off");
+        });
+    }
+
+    /// `SpawnUtil.trySpawnMob`: a candidate outside the world border is
+    /// refused before the mob is created, so a shrieker whose every
+    /// candidate is outside a far border summons nothing, while the
+    /// same ground inside a wide border summons the warden.
+    #[test]
+    #[ignore = "daily"]
+    fn a_warden_summon_stays_inside_the_world_border() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            step_on_world(game);
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in -6..=6 {
+                for z in -6..=6 {
+                    game.world.set(x, 64, z, stone).unwrap();
+                }
+            }
+            let wardens = |game: &Game<'_>| {
+                game.mobs
+                    .iter()
+                    .filter(|m| m.kind.id == "minecraft:warden")
+                    .count()
+            };
+            // A border far from the shrieker: every candidate is outside.
+            game.border.set_center([1000.0, 1000.0]);
+            game.border.set_size(10.0);
+            assert!(!game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 0);
+            // The same ground inside a wide border summons.
+            game.border.set_center([0.0, 0.0]);
+            game.border.set_size(100.0);
+            assert!(game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 1);
         });
     }
 

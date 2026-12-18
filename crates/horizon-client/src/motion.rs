@@ -3,6 +3,7 @@
 //! powder snow's block-inside effects and freezing. Entity lifecycle, other
 //! block-inside effects and audiovisual event consumers remain separate work.
 mod player_init;
+mod position_observer;
 use crate::{
     Result, assets::Assets, collisions::SceneCollisions, living_attributes::attribute_error,
     world::World,
@@ -23,7 +24,6 @@ use horizon_world::{
     collision_exclusions,
     edge_backoff::{self, EdgeBackoffInput, EdgeBackoffWorld},
     entity_move::{self, CollisionFlags, EntityMoveWorld, MovementHistory, MoverType},
-    entity_obstruction::EntityIdentity,
     ground_support::{GroundState, find_supporting_block},
     living_air::{self, LivingAirWorld},
     living_fall::ImpulseContext,
@@ -43,6 +43,7 @@ use horizon_world::{
     world_movement::MovementRequest,
     worldgen::tags::TagDefinitions,
 };
+pub use position_observer::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -169,9 +170,9 @@ mod fluids;
 pub mod ladder;
 pub mod surface;
 pub use fluids::{
-    BubbleColumn, FluidResources, FluidTags, LAVA, PlayerFluids, RiddenBoat, WATER,
-    bubble_column_at, bubble_column_at_fluids, bubble_column_push, bubble_column_push_over,
-    bubble_column_surfaces,
+    BubbleColumn, FluidClip, FluidRayProvider, FluidResources, FluidTags, LAVA, PlayerFluids,
+    RiddenBoat, WATER, bubble_column_at, bubble_column_at_fluids, bubble_column_push,
+    bubble_column_push_over, bubble_column_surfaces, clip_world_with_fluids,
 };
 pub(crate) use surface::ModBlockFactors;
 pub use surface::{
@@ -551,6 +552,9 @@ pub struct PlayerMotion {
     pub shift_key_down: bool,
     pub local_crouching: bool,
     pub pose: crate::pose::Pose,
+    /// When set by a server mod (`EntityRef::set_pose` with `hold = true`),
+    /// `update_player_pose` keeps `pose` instead of replacing it with the desired pose.
+    pub held_pose: bool,
     pub dimensions: crate::pose::Dimensions,
     /// What `entity_size` answered for this body's pose and vanilla size (see
     /// `game/modding/entity_sizes.rs`); `refresh_dimensions` keeps it while it holds.
@@ -591,6 +595,11 @@ pub struct PlayerMotion {
     /// `teleported` at the end of a guest's turn.
     pub teleported_delta: [bool; 3],
     pub events: Vec<MotionEvent>,
+    /// A hit reached `Player.removeEntitiesOnShoulder` (hurtServer offset
+    /// 48) inside this body's own tick (a motion hazard or starvation),
+    /// where no Game funnel respawns the parrots: the game drains this at
+    /// its shoulder step the same tick, refused and zeroed hits included.
+    pub shoulder_removal_pending: bool,
     pub attributes: LiveAttributes<Box<dyn horizon_world::attributes::live::Identities>>,
     pub impulse: ImpulseContext,
     /// `ServerPlayer.spawnExtraParticlesOnFall`: a mace smash on a grounded
@@ -845,6 +854,35 @@ impl PlayerMotion {
             .value(Some(key), ValueKind::Computed)
             .map_err(attribute_error)?)
     }
+    /// `ServerPlayer.updatePlayerAttributes`: keep the creative reach bonuses
+    /// on the live instances, alongside equipment and command modifiers.
+    pub fn update_creative_reach(&mut self, creative: bool) {
+        for (attribute, id, amount) in [
+            (
+                "minecraft:block_interaction_range",
+                "minecraft:creative_mode_block_range",
+                0.5,
+            ),
+            (
+                "minecraft:entity_interaction_range",
+                "minecraft:creative_mode_entity_range",
+                2.0,
+            ),
+        ] {
+            let Some(key) = self.attributes.key(attribute) else {
+                continue;
+            };
+            // getAttribute creates the instance, a creative player's or not.
+            if !matches!(self.attributes.get_instance(Some(key.clone())), Ok(Some(_))) {
+                continue;
+            }
+            let has = self.attributes.has_modifier(Some(key), id).unwrap_or(false);
+            if has != creative {
+                let _ = self.set_modifier(attribute, id, amount, "add_value", creative);
+            }
+        }
+    }
+
     /// Add (or remove) a transient attribute modifier, e.g. from equipment
     /// (`LivingEntity.collectEquipmentChanges` applying item modifiers).
     pub fn set_modifier(
@@ -1132,7 +1170,7 @@ impl MotionWorld<'_, '_, '_> {
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
             CollisionEntity {
-                identity: EntityIdentity(0),
+                identity: self.entity_identity(),
                 kind: horizon_world::collision_context::EntityContextKind::Player,
                 y: self.player.position.y,
                 descending: self.player.shift_key_down,
@@ -1790,6 +1828,13 @@ impl MotionWorld<'_, '_, '_> {
         if self.player.no_jump_delay > 0 {
             self.player.no_jump_delay -= 1;
         }
+        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
+        // distance every tick, before travel, so landing under either does
+        // not hurt -- outside the move's fall check too, which an
+        // unloaded-chunk edge skips whole.
+        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
+            self.player.fall_distance = 0.0;
+        }
         self.player.drop_tiny_velocity();
         let mut input = match input {
             TickInput::Living(v) => Vec3::new(
@@ -1813,26 +1858,10 @@ impl MotionWorld<'_, '_, '_> {
         if self.player.block_effects {
             self.apply_effects_from_blocks()?;
         }
-        // LivingEntity.aiStep "freezing" (server).
-        if !self.player.in_powder_snow || !self.player.can_freeze() {
-            self.player.ticks_frozen = (self.player.ticks_frozen - 2).max(0);
+        if !self.player.client_side {
+            self.server_freezing()?;
         }
-        self.player.remove_frost()?;
-        let on = self.support(movement_support::LEGACY_SUPPORT_OFFSET)?;
-        let on_air = self.assets.registry.state(self.block(on)).is_none_or(|s| {
-            matches!(
-                s.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            )
-        });
-        self.player.try_add_frost(on_air)?;
         self.update_soul_speed_block()?;
-        if self.player.health.tick_count % 40 == 0
-            && self.player.is_fully_frozen()
-            && self.player.can_freeze()
-        {
-            self.freeze_damage()?;
-        }
         if self.player.auto_spin_attack_ticks > 0 {
             self.player.auto_spin_attack_ticks -= 1;
             self.check_auto_spin_attack(before_travel);
@@ -1862,7 +1891,10 @@ impl MotionWorld<'_, '_, '_> {
         // (arismoko/horizon#2414): whichever travel branch runs, `move_self` arms the gate it
         // receives here.
         let mut gate = MoveGate::new();
-        if self.player.swimming {
+        // `Player.travel`: a passenger takes the living travel only — no
+        // swim steering and no flying keep below.
+        let passenger = self.player.is_passenger;
+        if !passenger && self.player.swimming {
             let look_y =
                 horizon_world::view_direction::view_vector(self.player.pitch, self.player.yaw).y;
             let near_surface = BlockPos::containing(Vec3::new(
@@ -1878,7 +1910,7 @@ impl MotionWorld<'_, '_, '_> {
                 self.player.velocity.y += (look_y - self.player.velocity.y) * blend;
             }
         }
-        let flying_y = self.player.flying.then_some(self.player.velocity.y);
+        let flying_y = (!passenger && self.player.flying).then_some(self.player.velocity.y);
         self.living_travel(&mut gate, input)?;
         if let Some(y) = flying_y {
             self.player.velocity.y = y * 0.6;
@@ -2059,16 +2091,32 @@ impl MotionWorld<'_, '_, '_> {
     /// moves its client sent since `from` (in its history): the damage of
     /// magma, cactus, lit campfires and grown sweet berry bushes, and powder
     /// snow's FREEZE, then `LivingEntity.aiStep`'s freezing and its damage.
-    /// Its client moves it, so the slowing and the rest are the client's.
+    /// Its client moves it, using the movement speed this server sends.
     pub fn server_block_damage(&mut self, from: Vec3) -> Result<()> {
         self.player.old_position = from;
         // Entity.baseTick
         self.player.was_in_powder_snow = self.player.in_powder_snow;
         self.player.in_powder_snow = false;
         self.effects_from_blocks(BlockPass::ServerDamage)?;
-        // LivingEntity.aiStep "freezing" (server).
+        self.server_freezing()
+    }
+
+    /// `LivingEntity.aiStep`'s ServerLevel-only freezing step, after block
+    /// contact. Both the frozen count and the speed modifier are synced.
+    fn server_freezing(&mut self) -> Result<()> {
         if !self.player.in_powder_snow || !self.player.can_freeze() {
             self.player.ticks_frozen = (self.player.ticks_frozen - 2).max(0);
+        }
+        self.player.remove_frost()?;
+        if self.player.ticks_frozen > 0 {
+            let on = self.support(movement_support::LEGACY_SUPPORT_OFFSET)?;
+            let on_air = self.assets.registry.state(self.block(on)).is_none_or(|s| {
+                matches!(
+                    s.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+            });
+            self.player.try_add_frost(on_air)?;
         }
         if self.player.health.tick_count % 40 == 0
             && self.player.is_fully_frozen()
@@ -2103,6 +2151,9 @@ impl MotionWorld<'_, '_, '_> {
             crate::block_contact::QuietBox::learn(&*self.scene, bounds, key, facts).map(Box::new);
     }
     fn effects_from_blocks(&mut self, pass: BlockPass) -> Result<()> {
+        self.effects_from_blocks_for(pass, None)
+    }
+    fn effects_from_blocks_for(&mut self, pass: BlockPass, from: Option<Vec3>) -> Result<()> {
         use horizon_world::entity_move::MovementRecord;
         thread_local! {
             static SCRATCH: std::cell::RefCell<(
@@ -2147,14 +2198,16 @@ impl MotionWorld<'_, '_, '_> {
             }
         }
         movements.clear();
-        movements.extend(self.player.history.records().iter().copied());
-        if pass != BlockPass::ServerStuck {
-            self.player.history.clear();
+        if from.is_none() {
+            movements.extend(self.player.history.records().iter().copied());
+            if pass != BlockPass::ServerStuck {
+                self.player.history.clear();
+            }
         }
         let position = self.player.position;
         match movements.last() {
             None => movements.push(MovementRecord {
-                from: self.player.old_position,
+                from: from.unwrap_or(self.player.old_position),
                 to: position,
                 original: None,
             }),
@@ -2399,9 +2452,8 @@ impl MotionWorld<'_, '_, '_> {
         if self.player.block_effects {
             self.apply_effects_from_blocks()?;
         }
-        // LivingEntity.aiStep "freezing" (server), as the client predicts it on foot.
-        if !self.player.in_powder_snow || !self.player.can_freeze() {
-            self.player.ticks_frozen = (self.player.ticks_frozen - 2).max(0);
+        if !self.player.client_side {
+            self.server_freezing()?;
         }
         // The vehicle moves the passenger between ticks: the next sweep starts here.
         self.player.old_position = self.player.position;
@@ -2802,6 +2854,134 @@ impl MotionWorld<'_, '_, '_> {
         }
         entity_move::move_entity(self, mover, gate.delta())
     }
+    /// `PistonMovingBlockEntity.moveEntityByPiston`: the player's ordinary
+    /// `Entity.move` owns the limiter and collision flags. Even a spent budget
+    /// leaves an immediate block-contact check at the resulting position.
+    pub fn piston_push(&mut self, movement: Vec3) -> Result<()> {
+        let gate = crate::move_gate::armed(
+            self.loop_context,
+            self.player.entity_id as u32,
+            "minecraft:player",
+            MoverType::Piston,
+            movement,
+        );
+        if gate.skipped() {
+            return Ok(());
+        }
+        let from = self.player.position;
+        self.move_local(MoverType::Piston, gate.delta())?;
+        if self.player.block_effects {
+            self.effects_from_blocks_for(BlockPass::Client, Some(from))?;
+        }
+        self.player.history.remove_latest();
+        Ok(())
+    }
+
+    /// `Entity.move(SELF)`: a game-side move gate has already admitted the mod's
+    /// displacement. Run the normal player physics, then refresh the actual
+    /// support under the new footprint (including a step with no requested Y).
+    pub fn move_player_displacement(&mut self, gate: &MoveGate) -> Result<()> {
+        self.move_player_displacement_with(gate, Self::refresh_displacement_support)
+    }
+
+    fn move_player_displacement_with(
+        &mut self,
+        gate: &MoveGate,
+        refresh_after: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let saved_player = self.player.clone();
+        let pending_len = crate::block_contact::pending_len();
+        let result = (|| {
+            if !self.player.ground.on_ground {
+                self.refresh_displacement_support()?;
+            }
+            entity_move::move_entity(self, MoverType::SelfMovement, gate.delta())?;
+            refresh_after(self)
+        })();
+        if result.is_err() {
+            *self.player = saved_player;
+            crate::block_contact::truncate_pending(pending_len);
+        }
+        result
+    }
+
+    /// Apply the server's resolved translation in this player's predicted frame,
+    /// not as velocity or an absolute correction. If walking already changed
+    /// the footprint, clip the granted translation again; do not grant a new step.
+    pub fn predict_player_displacement(&mut self, delta: Vec3) -> Result<()> {
+        let movement = if self.player.spectator {
+            delta
+        } else {
+            self.resolve_player_movement(delta, 0.0)?
+        };
+        self.player.position = self.player.position.add_vector(movement);
+        self.refresh_displacement_support()
+    }
+
+    fn refresh_displacement_support(&mut self) -> Result<()> {
+        let position = self.player.position;
+        let bounds = self.player.bounds();
+        let context = self.context();
+        let mut scene = self.collisions();
+        let mut ground = self.player.ground;
+        ground.supporting_block = None;
+        ground.on_ground_no_blocks = false;
+        let blocks = !self.player.spectator;
+        ground.check_support(blocks, bounds, None, |area| {
+            let exclusions = self.player.collision_exclusions.boxes();
+            if exclusions.is_empty() {
+                find_supporting_block(&mut scene, context, position, area, 1_000_000)
+            } else {
+                find_supporting_block(
+                    &mut collision_exclusions::Excluding {
+                        world: &mut scene,
+                        boxes: exclusions,
+                    },
+                    context,
+                    position,
+                    area,
+                    1_000_000,
+                )
+            }
+        })?;
+        let min = bounds.min_position();
+        let max = bounds.max_position();
+        let feet = Aabb::new(
+            Vec3::new(min.x, min.y - 1.0e-6, min.z),
+            Vec3::new(max.x, min.y, max.z),
+        );
+        ground.on_ground = ground.supporting_block.is_some()
+            || (blocks && self.entities.iter().any(|bounds| bounds.intersects(feet)));
+        ground.on_ground_no_blocks = ground.on_ground && ground.supporting_block.is_none();
+        self.player.ground = ground;
+        Ok(())
+    }
+
+    fn resolve_player_movement(&mut self, movement: Vec3, max_step: f32) -> Result<Vec3> {
+        let bounds = self.player.bounds();
+        if let Some(reads) = &mut self.player.collision_reads {
+            // What `resolve_world_movement` scans at most: the sweep, and a step's raised box.
+            reads.push(bounds.expand_towards(movement).expand_towards(Vec3::new(
+                0.0,
+                f64::from(max_step.max(0.0)),
+                0.0,
+            )));
+        }
+        Ok(collision_exclusions::resolve_world_movement(
+            &mut self.movement_collisions(),
+            &self.player.collision_exclusions,
+            MovementRequest {
+                entity: self.entity_identity(),
+                context: self.context(),
+                bounds,
+                movement,
+                max_step,
+                on_ground: self.player.ground.on_ground,
+                candidate_budget: 1_000_000,
+            },
+        )?)
+    }
+
     /// `LocalPlayer.move`: the move, then `updateAutoJump` with the float
     /// horizontal displacement. The gate is this invocation's (arismoko/horizon#2414), armed
     /// here before the move's own handling, no-physics included.
@@ -2817,8 +2997,12 @@ impl MotionWorld<'_, '_, '_> {
         if gate.skipped() {
             return Ok(());
         }
+        self.move_local(MoverType::SelfMovement, gate.delta())
+    }
+
+    fn move_local(&mut self, mover: MoverType, delta: Vec3) -> Result<()> {
         let before = self.player.position;
-        entity_move::move_entity(self, MoverType::SelfMovement, gate.delta())?;
+        entity_move::move_entity(self, mover, delta)?;
         let dx = (self.player.position.x - before.x) as f32;
         let dz = (self.player.position.z - before.z) as f32;
         self.update_auto_jump(dx, dz)
@@ -2858,7 +3042,7 @@ impl crate::auto_jump::AutoJumpWorld for MotionWorld<'_, '_, '_> {
 impl MovementStatisticsWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     fn passenger(&mut self) -> Result<bool> {
-        Ok(false)
+        Ok(self.player.is_passenger)
     }
     fn swimming(&mut self) -> Result<bool> {
         Ok(self.player.swimming)
@@ -2937,7 +3121,8 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         self.player.position
     }
     fn set_position(&mut self, p: Vec3) -> Result<()> {
-        self.player.position = p;
+        let from = std::mem::replace(&mut self.player.position, p);
+        position_observer::notify_position_written(from, p, self.player);
         Ok(())
     }
     fn record_movement(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
@@ -2996,28 +3181,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     }
     fn collide(&mut self, movement: Vec3) -> Result<Vec3> {
         let max_step = self.player.attribute("minecraft:step_height")? as f32;
-        let bounds = self.player.bounds();
-        if let Some(reads) = &mut self.player.collision_reads {
-            // What `resolve_world_movement` scans at most: the sweep, and a step's raised box.
-            reads.push(bounds.expand_towards(movement).expand_towards(Vec3::new(
-                0.0,
-                f64::from(max_step.max(0.0)),
-                0.0,
-            )));
-        }
-        Ok(collision_exclusions::resolve_world_movement(
-            &mut self.movement_collisions(),
-            &self.player.collision_exclusions,
-            MovementRequest {
-                entity: EntityIdentity(0),
-                context: self.context(),
-                bounds,
-                movement,
-                max_step,
-                on_ground: self.player.ground.on_ground,
-                candidate_budget: 1_000_000,
-            },
-        )?)
+        self.resolve_player_movement(movement, max_step)
     }
     fn fall_distance(&self) -> f64 {
         self.player.fall_distance
@@ -3097,6 +3261,22 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     fn on_ground(&mut self) -> Result<bool> {
         Ok(self.player.ground.on_ground)
     }
+    /// `Entity.touchingUnloadedChunk`: the player's box inflated by one
+    /// block reaches a chunk with no resident column here.
+    fn touching_unloaded_chunk(&mut self) -> Result<bool> {
+        let half = f64::from(self.player.dimensions.width) / 2.0 + 1.0;
+        let at = self.player.position;
+        let section = |v: f64| (v as i32) >> 4;
+        let (x0, x1) = (
+            section((at.x - half).floor()),
+            section((at.x + half).ceil()),
+        );
+        let (z0, z1) = (
+            section((at.z - half).floor()),
+            section((at.z + half).ceil()),
+        );
+        Ok(!(x0..=x1).all(|x| (z0..=z1).all(|z| self.scene.chunks.contains_key(&(x, z)))))
+    }
     fn check_fall_damage(
         &mut self,
         dy: f64,
@@ -3104,12 +3284,9 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         state: BlockStateId,
         position: BlockPos,
     ) -> Result<()> {
-        // LivingEntity.aiStep: Slow Falling and Levitation reset the fall
-        // distance every tick, so landing under either does not hurt.
-        if self.player.status.slow_falling || self.player.status.levitation.is_some() {
-            self.player.fall_distance = 0.0;
-        }
         // LivingEntity.checkFallDamage: a landing runs onChangedBlock.
+        // (Slow Falling and Levitation reset the fall distance in aiStep,
+        // before travel: `dry_tick`.)
         if grounded && self.player.fall_distance > 0.0 {
             self.player.location_effects.landed = true;
         }
@@ -3642,11 +3819,28 @@ pub fn block_jump_factor_at(
     )
 }
 /// `Entity.getOnPosLegacy` with the world's bound fence and wall tags.
-pub(crate) fn legacy_block_support_at(
+pub fn legacy_block_support_at(
     world: &World,
     properties: &BoundMovementProperties,
     position: Vec3,
     supporting_block: Option<BlockPos>,
+) -> BlockPos {
+    block_support_at(
+        world,
+        properties,
+        position,
+        supporting_block,
+        movement_support::LEGACY_SUPPORT_OFFSET,
+    )
+}
+
+/// `Entity.getOnPos(float)` with the movement table bound to this level.
+pub fn block_support_at(
+    world: &World,
+    properties: &BoundMovementProperties,
+    position: Vec3,
+    supporting_block: Option<BlockPos>,
+    offset: f32,
 ) -> BlockPos {
     movement_support::support_position(
         &mut RegistryMovementWorld {
@@ -3656,12 +3850,12 @@ pub(crate) fn legacy_block_support_at(
         },
         position,
         supporting_block,
-        movement_support::LEGACY_SUPPORT_OFFSET,
+        offset,
     )
     .unwrap_or_else(|_| {
         BlockPos::new(
             position.x.floor() as i32,
-            (position.y - f64::from(movement_support::LEGACY_SUPPORT_OFFSET)).floor() as i32,
+            (position.y - f64::from(offset)).floor() as i32,
             position.z.floor() as i32,
         )
     })

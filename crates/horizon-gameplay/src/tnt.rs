@@ -25,6 +25,7 @@ pub struct PrimedTnt {
     pub ticks: u32,
     pub fuse: i32,
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.fallDistance` (`fall_distance` in its save).
     pub fall_distance: f64,
     /// `Entity.stuckSpeedMultiplier`: set by powder snow or a cobweb it is
@@ -43,6 +44,9 @@ pub struct PrimedTnt {
     pub used_portal: bool,
     /// PrimedTnt.DATA_BLOCK_STATE_ID; None is the default TNT state.
     pub block_state: Option<horizon_world::registry::BlockStateId>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 impl PrimedTnt {
     /// The live state encoded for each existing save view.
@@ -58,13 +62,34 @@ impl PrimedTnt {
 
     /// `EntityTypes.TNT`'s `sized(0.98F, 0.98F)`, widened from the float.
     pub const SIZE: f64 = 0.98_f32 as f64;
+    /// Vanilla `[width, height, eye_height]` (`EntityType.TNT`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [Self::SIZE as f32, Self::SIZE as f32, 0.15_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     pub fn bounds(&self) -> Aabb {
-        let h = Self::SIZE / 2.0;
+        let [w, height, _] = self.dims();
+        let h = f64::from(w) / 2.0;
         Aabb::new(
             Vec3::new(self.position.x - h, self.position.y, self.position.z - h),
             Vec3::new(
                 self.position.x + h,
-                self.position.y + Self::SIZE,
+                self.position.y + f64::from(height),
                 self.position.z + h,
             ),
         )
@@ -117,6 +142,7 @@ impl PrimedTnt {
     /// snow and cobwebs it went through make it stuck, a bubble column lifts or
     /// drags it, and slime it stands on slows it, first. Returns the columns it
     /// is at the top of, which send their surface particles.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_effects_from_blocks(
         &mut self,
         world: &horizon_client::world::World,
@@ -125,14 +151,19 @@ impl PrimedTnt {
         collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
         from: Vec3,
         original: Option<Vec3>,
+        blocks: Option<&horizon_world::movement_properties::BoundMovementProperties>,
     ) -> Vec<BlockPos> {
         if self.on_ground {
             // SlimeBlock.stepOn, before the blocks it is inside.
-            let under = world.block(
-                self.position.x.floor() as i32,
-                (self.position.y - f64::from(0.2_f32)).floor() as i32,
-                self.position.z.floor() as i32,
+            let p = horizon_client::entities::body_on_pos(
+                world,
+                facts,
+                blocks,
+                self.position,
+                self.support.supporting_block,
+                0.2,
             );
+            let under = world.block(p.x, p.y, p.z);
             if &*facts.get(under).name == "minecraft:slime_block"
                 && let Some(scale) = horizon_client::entities::slime_step_on_scale(self.velocity.y)
             {
@@ -143,10 +174,14 @@ impl PrimedTnt {
         // Entity.checkInsideBlocks: a column pushes it from every block the
         // move went through, not only those its box ends in.
         let mut tops = Vec::new();
-        let effects = horizon_client::falling_block::apply_effects_from_blocks(
-            from,
-            self.position,
-            original,
+        let dims = horizon_client::pose::Dimensions::from_array(self.dims());
+        let effects = horizon_client::falling_block::apply_effects_from_blocks_of(
+            horizon_client::falling_block::Effects {
+                bounds: move |p| dims.bounds(p),
+                from,
+                to: self.position,
+                original,
+            },
             &mut self.velocity,
             &mut self.fall_distance,
             &mut tops,
@@ -160,7 +195,8 @@ impl PrimedTnt {
                 match &*facts.get(state).name {
                     "minecraft:powder_snow" => Inside::PowderSnow,
                     "minecraft:cobweb" => Inside::Cobweb,
-                    _ => horizon_client::motion::bubble_column_at(
+                    // `bubble_column_at` answers for no other block.
+                    "minecraft:bubble_column" => horizon_client::motion::bubble_column_at(
                         world,
                         assets.registry,
                         facts,
@@ -168,6 +204,7 @@ impl PrimedTnt {
                         p,
                     )
                     .map_or(Inside::Nothing, Inside::BubbleColumn),
+                    _ => Inside::Nothing,
                 }
             },
         );
@@ -258,7 +295,7 @@ impl PrimedTnt {
         )
         .unwrap_or(Vec3::ZERO);
         let from = self.position;
-        let recorded = horizon_client::entities::move_applies(wanted, moved);
+        let recorded = !gate.skipped() && horizon_client::entities::move_applies(wanted, moved);
         if recorded {
             self.position = Vec3::new(
                 self.position.x + moved.x,
@@ -266,8 +303,26 @@ impl PrimedTnt {
                 self.position.z + moved.z,
             );
         }
-        self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
-        let landed = self.check_fall_damage(moved.y);
+        if !gate.skipped()
+            && (wanted.y != 0.0
+                || context.side() == horizon_world::native_load_context::LoopSide::Server)
+        {
+            self.on_ground = wanted.y < 0.0 && moved.y != wanted.y;
+            horizon_client::entities::check_body_support(
+                &mut collisions.blocks,
+                self.position,
+                self.bounds(),
+                self.on_ground,
+                Some(moved),
+                Some(self.collision_context()),
+                &mut self.support,
+            );
+        }
+        let landed = if gate.skipped() {
+            None
+        } else {
+            self.check_fall_damage(moved.y)
+        };
         if moved.x != wanted.x {
             self.velocity.x = 0.0;
         }
@@ -276,11 +331,15 @@ impl PrimedTnt {
         }
         if moved.y != wanted.y {
             // Entity.restituteMovementAfterCollisions: slime bounces it.
-            let below = world.block(
-                self.position.x.floor() as i32,
-                (self.position.y - f64::from(1.0e-5_f32)).floor() as i32,
-                self.position.z.floor() as i32,
+            let p = horizon_client::entities::body_on_pos(
+                world,
+                facts,
+                blocks,
+                self.position,
+                self.support.supporting_block,
+                0.2,
             );
+            let below = world.block(p.x, p.y, p.z);
             // Restitution reads the velocity, at rest after a stuck move.
             self.velocity.y = horizon_client::entities::vertical_collision_velocity(
                 self.velocity.y,
@@ -298,7 +357,7 @@ impl PrimedTnt {
                 blocks,
                 context,
                 self.position,
-                None,
+                self.support.supporting_block,
             );
             self.velocity = horizon_world::entity_move::scale_by_block_speed(self.velocity, factor);
         }
@@ -309,6 +368,7 @@ impl PrimedTnt {
             collision,
             from,
             recorded.then_some(wanted),
+            blocks,
         );
         // Entity.scale(getAirDrag()): 0.98F, widened before it scales motion.
         self.velocity = horizon_client::entity_rules::scale_air_drag(self.velocity);

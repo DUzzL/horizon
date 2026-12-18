@@ -4,19 +4,10 @@
 use super::{Game, commands::Target};
 use horizon_client::{
     merchant::{MerchantOffer, Trader},
-    mobs::{Species, render::VILLAGER_TYPES, villager},
+    mobs::{Species, villager, villager_types::type_id},
 };
 use horizon_core::identifier::Identifier;
 use mod_api::{EntityRef, LevelReadError, MenuRef, MerchantRef, PlayerRef};
-
-/// The index of a `minecraft:` registry id in a table of bare names.
-fn registry_index(id: &str, names: &[&str]) -> Option<u8> {
-    let id = Identifier::parse(id).ok()?;
-    if id.namespace() != "minecraft" {
-        return None;
-    }
-    names.iter().position(|n| *n == id.path()).map(|i| i as u8)
-}
 
 impl Game<'_> {
     /// An item stack a trade can hold: a nonempty stack of an item the game
@@ -203,6 +194,26 @@ impl Game<'_> {
         Ok(Some(merchant.session.offers.as_slice()))
     }
 
+    /// The selected offer index of the local player's open merchant menu:
+    /// the session's selection hint (`MerchantContainer.setSelectionHint`),
+    /// an index into `menu_merchant_offers`. `Ok(None)` for a stale or
+    /// foreign handle or another menu; `Unavailable` when the merchant
+    /// screen's copy is missing. A menu without offers still reads its hint.
+    pub(super) fn menu_merchant_selected_trade(
+        &self,
+        menu: MenuRef,
+    ) -> Result<Option<usize>, LevelReadError> {
+        if self.native_client_menu_name(menu) != Some("minecraft:merchant") {
+            return Ok(None);
+        }
+        let merchant = self
+            .station
+            .as_ref()
+            .and_then(|station| station.merchant.as_ref())
+            .ok_or(LevelReadError::Unavailable)?;
+        Ok(Some(merchant.session.selection_hint))
+    }
+
     /// `AbstractVillager.getOffers`, as they are now (a copy). Offers not
     /// rolled yet read as empty: they are rolled when a player first trades,
     /// or by `add_offer`; reading never draws a random.
@@ -360,8 +371,7 @@ impl Game<'_> {
         } else {
             self.client_villager(merchant)?
         };
-        let name = VILLAGER_TYPES[mob.extra.variant as usize % VILLAGER_TYPES.len()];
-        Some(format!("minecraft:{name}"))
+        Some(type_id(mob).to_owned())
     }
 
     /// `VillagerData.withType`: also the type a trading guest's session
@@ -371,19 +381,19 @@ impl Game<'_> {
         let Some(index) = self.native_villager_index(merchant) else {
             return false;
         };
-        let Some(kind) = registry_index(kind, &VILLAGER_TYPES) else {
+        let Some(kind) = self.mob_maps().villager_type_registry.resolve(kind) else {
             return false;
         };
         let id = self.mobs[index].id;
         if let Some(conn) = self.lan_trade_conn(id) {
-            let variant = format!("minecraft:{}", VILLAGER_TYPES[kind as usize]);
+            let variant = kind.id().to_owned();
             if !self.lan_trade_edit(conn, |session| session.variant = variant) {
                 return false;
             }
         } else if self.mobs[index].extra.flag2 {
             return false;
         }
-        self.mobs[index].extra.variant = kind;
+        kind.apply(&mut self.mobs[index]);
         true
     }
 
@@ -620,7 +630,10 @@ pub(super) mod tests {
                 .try_into_engine(game.items())
                 .unwrap();
             let tag = horizon_client::entity_nbt::offers_to_nbt(&saved);
-            assert_eq!(horizon_client::entity_nbt::offers_from_nbt(&tag), saved);
+            assert_eq!(
+                horizon_client::entity_nbt::offers_from_nbt(&tag),
+                Some(saved)
+            );
 
             let stale = MerchantRef::new(EntityRef::new(
                 WorldEpoch::new(villager.entity().epoch().get() + 1),
@@ -797,6 +810,11 @@ pub(super) mod tests {
                 Ok(None),
                 "not a merchant's"
             );
+            assert_eq!(
+                inventory.merchant_selected_trade(game),
+                Ok(None),
+                "not a merchant's"
+            );
 
             game.handle_packet(C::OpenScreen(play::OpenScreen {
                 container: 3,
@@ -806,6 +824,11 @@ pub(super) mod tests {
             .unwrap();
             let menu = game.player_container_menu(player).unwrap();
             assert_eq!(menu.merchant_offers(game), Ok(Some(Vec::new())));
+            assert_eq!(
+                menu.merchant_selected_trade(game),
+                Ok(Some(0)),
+                "no offers yet, the fresh hint"
+            );
             assert_eq!(inventory.merchant_offers(game), Ok(None), "replaced");
             game.handle_packet(C::MerchantOffers(play::MerchantOffers {
                 container: 3,
@@ -865,10 +888,14 @@ pub(super) mod tests {
                     ),
                 ]
             );
+            assert_eq!(menu.merchant_selected_trade(game), Ok(Some(0)));
+            assert!(game.merchant_click((0.0, 48.0)), "pick the second offer");
+            assert_eq!(menu.merchant_selected_trade(game), Ok(Some(1)));
 
             game.handle_packet(C::ContainerClose(play::ContainerClose { container: 3 }))
                 .unwrap();
             assert_eq!(menu.merchant_offers(game), Ok(None), "closed");
+            assert_eq!(menu.merchant_selected_trade(game), Ok(None), "closed");
         });
     }
 }

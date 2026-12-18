@@ -1,6 +1,8 @@
 """Every test moved to the daily run is run by some leg of the daily matrix (tools/ci/check_ignored_test_rows.py)."""
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -14,7 +16,7 @@ spec = importlib.util.spec_from_file_location("check_ignored_test_rows", ROOT / 
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 
-FULL = [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()]
+FULL = [*ignored_shards.expand(ignored_shards.SHARDS), *(leg for workspace in ignored_shards.WORKSPACES for leg in ignored_shards.daily_rows_leg_names(workspace))]
 
 
 def row(package, test, target="lib"):
@@ -34,7 +36,10 @@ class DailyRowsCoverage(unittest.TestCase):
         printed = subprocess.run([sys.executable, str(ROOT / "tools/ci/ignored_shards.py"), "--matrix", "--all"],
                                  capture_output=True, text=True, check=True).stdout
         legs = json.loads(printed.removeprefix("matrix="))["shard"]
-        self.assertIn(ignored_shards.DAILY_ROWS, legs)
+        for leg in ignored_shards.daily_rows_leg_names("."):
+            self.assertIn(leg, legs)
+        if len(ignored_shards.daily_rows_leg_names(".")) > 1:
+            self.assertNotIn(ignored_shards.DAILY_ROWS, legs)
         self.assertIn("daily-rows-launcher", legs)
 
     def test_a_row_no_leg_runs_fails(self):
@@ -44,9 +49,22 @@ class DailyRowsCoverage(unittest.TestCase):
         problems = check.daily_problems(rows, self.TARGETS, ignored_shards.expand(ignored_shards.SHARDS))
         self.assertEqual(len(problems), 1)
         self.assertIn("horizon-relay b: no leg runs it", problems[0])
-        problems = check.daily_problems(rows, self.TARGETS, [ignored_shards.DAILY_ROWS])
+        problems = check.daily_problems(rows, self.TARGETS, ignored_shards.daily_rows_leg_names("."))
         self.assertEqual(len(problems), 1)
         self.assertIn("no leg runs horizon-world's shard", problems[0])
+
+    def test_a_split_daily_rows_leg_runs_rows_by_either_leg_name(self):
+        rows = [row("horizon-relay", "b", "test:tunnel")]
+        with unittest.mock.patch.dict(ignored_shards.DAILY_ROWS_COUNTS, {".": 2}):
+            split = [*ignored_shards.expand(ignored_shards.SHARDS),
+                     *ignored_shards.daily_rows_leg_names("."), "daily-rows-launcher"]
+            self.assertIn("daily-rows#1of2", split)
+            self.assertEqual(check.daily_problems(rows, self.TARGETS, split), [])
+            # The plain leg name no longer runs anything once split.
+            plain = [*ignored_shards.expand(ignored_shards.SHARDS), "daily-rows", "daily-rows-launcher"]
+            problems = check.daily_problems(rows, self.TARGETS, plain)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("no leg runs it", problems[0])
 
     def test_a_row_must_name_a_package_and_one_of_its_targets(self):
         problems = check.daily_problems([row("horizon-nothing", "a"), row("horizon-relay", "b", "test:missing")],
@@ -63,6 +81,8 @@ class DailyRowsCoverage(unittest.TestCase):
             in_leg = entry.test in groups.get((entry.package, entry.reference), ())
             self.assertNotEqual(in_shard, in_leg, entry)
 
+    @unittest.skipUnless(shutil.which("cargo") or os.environ.get("HORIZON_GAME_DISCOVERY"),
+                         "needs cargo, or HORIZON_GAME_DISCOVERY set to a built horizon-game-discovery")
     def test_the_command_passes_on_the_committed_rows(self):
         result = subprocess.run([sys.executable, str(ROOT / "tools/ci/check_ignored_test_rows.py")],
                                 capture_output=True, text=True)

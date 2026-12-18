@@ -214,6 +214,16 @@ impl<B: TerrainBlockStates> HeightmapChunk for TerrainBlocks<'_, B> {
     fn block_state(&self, x: i32, y: i32, z: i32) -> B::State {
         self.properties.heightmap_state(self.block(x, y, z))
     }
+    fn uniform_section(&self, section_y: i32) -> Option<B::State> {
+        let section = self.section_index(section_y)?;
+        if self.non_air[section] == 0 {
+            Some(self.properties.heightmap_state(self.air))
+        } else {
+            self.sections[section]
+                .uniform_state()
+                .map(|state| self.properties.heightmap_state(state))
+        }
+    }
 }
 impl<B: TerrainBlockStates> TerrainBlocks<'_, B> {
     #[inline]
@@ -413,9 +423,8 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         if self.blocks.non_air[section] == 0 && state == self.blocks.air {
             return Ok(state);
         }
-        let previous = self.set_block_raw(x, y, z, state)?;
+        let (previous, properties) = self.set_block_raw_props(x, y, z, state)?;
         let (lx, lz) = (x & 15, z & 15);
-        let properties = self.blocks.properties.heightmap_state(state);
         let mut missing = [HeightmapType::WorldSurfaceWg; 6];
         let mut missing_len = 0usize;
         for &kind in self.stage.heightmaps() {
@@ -475,9 +484,8 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             return Ok(state);
         }
         // `BlockSection::set` rejects a state outside the registry first.
-        let previous = self.set_block_raw(x, y, z, state)?;
+        let (previous, properties) = self.set_block_raw_props(x, y, z, state)?;
         let (x, z) = (x & 15, z & 15);
-        let properties = self.blocks.properties.heightmap_state(state);
         for &kind in self.stage.heightmaps() {
             if y <= limits[kind as usize] {
                 continue;
@@ -672,14 +680,43 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             .section_index(y)
             .ok_or(TerrainError::OutsideBuildHeight)?;
         let old = self.blocks.sections[section].set(local_index(x, y, z), state)?;
-        let old_air = self.blocks.properties.heightmap_state(old).is_air();
-        let new_air = self.blocks.properties.heightmap_state(state).is_air();
-        if old_air && !new_air {
-            self.blocks.non_air[section] += 1;
-        } else if !old_air && new_air {
-            self.blocks.non_air[section] -= 1;
+        // Rewriting the same state cannot change the non-air count.
+        if old != state {
+            let old_air = self.blocks.properties.heightmap_state(old).is_air();
+            let new_air = self.blocks.properties.heightmap_state(state).is_air();
+            if old_air && !new_air {
+                self.blocks.non_air[section] += 1;
+            } else if !old_air && new_air {
+                self.blocks.non_air[section] -= 1;
+            }
         }
         Ok(old)
+    }
+    /// `set_block_raw`, also resolving the new state's properties for
+    /// callers that need them for the heightmaps anyway: after the section
+    /// write validates `state`, the same lookup serves both instead of two.
+    fn set_block_raw_props(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: BlockStateId,
+    ) -> Result<(BlockStateId, B::State), TerrainError> {
+        let section = self
+            .blocks
+            .section_index(y)
+            .ok_or(TerrainError::OutsideBuildHeight)?;
+        let old = self.blocks.sections[section].set(local_index(x, y, z), state)?;
+        let state_props = self.blocks.properties.heightmap_state(state);
+        if old != state {
+            let old_air = self.blocks.properties.heightmap_state(old).is_air();
+            if old_air && !state_props.is_air() {
+                self.blocks.non_air[section] += 1;
+            } else if !old_air && state_props.is_air() {
+                self.blocks.non_air[section] -= 1;
+            }
+        }
+        Ok((old, state_props))
     }
     /// Write a vertical run of one non-air state from `y_top` downward, all
     /// inside the chunk. Returns how many blocks changed from air; section
@@ -738,6 +775,11 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
             .update(&self.blocks, x, y, z, state)?)
     }
     pub fn prime_heightmaps(&mut self, kinds: &[HeightmapType]) -> Result<(), TerrainError> {
+        // Snapshot before `ensure_heightmap` creates empty maps: only a final
+        // map absent at entry may copy a twin that already existed at entry,
+        // so a twin created by this call (empty) is never copied.
+        let absent: [bool; 6] = std::array::from_fn(|i| self.heightmaps[i].is_none());
+        let pre_terrain = self.stage.status() < crate::chunk_status::ChunkStatus::Terrain;
         let mut order = [0usize; 6];
         let mut len = 0usize;
         for &kind in kinds {
@@ -751,52 +793,93 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         if len == 0 {
             return Ok(());
         }
+        // `WorldSurface`/`OceanFloor` share their opaque predicates with the
+        // WG twins, which `set_block_worldgen` maintains at every pre-Terrain
+        // stage. Copy those words instead of rescanning; every other map, and
+        // these maps at/after Terrain (where the twins go stale), scan. The
+        // 48-word buffer covers the widest map `Heightmap::new` admits
+        // (4064 high: 12 bits x 256 columns / 64).
+        let mut scan_order = [0usize; 6];
+        let mut scan_len = 0usize;
+        for &key in &order[..len] {
+            let twin = match HeightmapType::ALL[key] {
+                HeightmapType::WorldSurface => Some(HeightmapType::WorldSurfaceWg as usize),
+                HeightmapType::OceanFloor => Some(HeightmapType::OceanFloorWg as usize),
+                _ => None,
+            };
+            let mut copied = false;
+            if let Some(twin) = twin.filter(|&twin| {
+                pre_terrain && absent[key] && !absent[twin] && !order[..len].contains(&twin)
+            }) {
+                let mut words = [0u64; 48];
+                let twin_map = self.heightmaps[twin].take().unwrap();
+                let src_len = twin_map.raw_data().len();
+                let can_copy = src_len <= words.len()
+                    && self.heightmaps[key].as_ref().unwrap().raw_data().len() == src_len;
+                if can_copy {
+                    words[..src_len].copy_from_slice(twin_map.raw_data());
+                }
+                self.heightmaps[twin] = Some(twin_map);
+                if can_copy {
+                    self.heightmaps[key]
+                        .as_mut()
+                        .unwrap()
+                        .set_raw_data(&self.blocks, &words[..src_len])?;
+                    copied = true;
+                }
+            }
+            if !copied {
+                scan_order[scan_len] = key;
+                scan_len += 1;
+            }
+        }
         let mut slots = self.heightmaps.each_mut().map(Option::as_mut);
-        match len {
-            1 => Heightmap::prime(&self.blocks, &mut [slots[order[0]].take().unwrap()])?,
+        match scan_len {
+            0 => {}
+            1 => Heightmap::prime(&self.blocks, &mut [slots[scan_order[0]].take().unwrap()])?,
             2 => Heightmap::prime(
                 &self.blocks,
                 &mut [
-                    slots[order[0]].take().unwrap(),
-                    slots[order[1]].take().unwrap(),
+                    slots[scan_order[0]].take().unwrap(),
+                    slots[scan_order[1]].take().unwrap(),
                 ],
             )?,
             3 => Heightmap::prime(
                 &self.blocks,
                 &mut [
-                    slots[order[0]].take().unwrap(),
-                    slots[order[1]].take().unwrap(),
-                    slots[order[2]].take().unwrap(),
+                    slots[scan_order[0]].take().unwrap(),
+                    slots[scan_order[1]].take().unwrap(),
+                    slots[scan_order[2]].take().unwrap(),
                 ],
             )?,
             4 => Heightmap::prime(
                 &self.blocks,
                 &mut [
-                    slots[order[0]].take().unwrap(),
-                    slots[order[1]].take().unwrap(),
-                    slots[order[2]].take().unwrap(),
-                    slots[order[3]].take().unwrap(),
+                    slots[scan_order[0]].take().unwrap(),
+                    slots[scan_order[1]].take().unwrap(),
+                    slots[scan_order[2]].take().unwrap(),
+                    slots[scan_order[3]].take().unwrap(),
                 ],
             )?,
             5 => Heightmap::prime(
                 &self.blocks,
                 &mut [
-                    slots[order[0]].take().unwrap(),
-                    slots[order[1]].take().unwrap(),
-                    slots[order[2]].take().unwrap(),
-                    slots[order[3]].take().unwrap(),
-                    slots[order[4]].take().unwrap(),
+                    slots[scan_order[0]].take().unwrap(),
+                    slots[scan_order[1]].take().unwrap(),
+                    slots[scan_order[2]].take().unwrap(),
+                    slots[scan_order[3]].take().unwrap(),
+                    slots[scan_order[4]].take().unwrap(),
                 ],
             )?,
             _ => Heightmap::prime(
                 &self.blocks,
                 &mut [
-                    slots[order[0]].take().unwrap(),
-                    slots[order[1]].take().unwrap(),
-                    slots[order[2]].take().unwrap(),
-                    slots[order[3]].take().unwrap(),
-                    slots[order[4]].take().unwrap(),
-                    slots[order[5]].take().unwrap(),
+                    slots[scan_order[0]].take().unwrap(),
+                    slots[scan_order[1]].take().unwrap(),
+                    slots[scan_order[2]].take().unwrap(),
+                    slots[scan_order[3]].take().unwrap(),
+                    slots[scan_order[4]].take().unwrap(),
+                    slots[scan_order[5]].take().unwrap(),
                 ],
             )?,
         }
@@ -889,7 +972,8 @@ fn fill_noise_inner<B: TerrainBlockStates>(
     let default_props = chunk.blocks.properties.heightmap_state(default_block);
     // A non-air, non-fluid default block may be written as a run without asking
     // the aquifer or touching the heightmap below the run's top.
-    let solid_runs = default_block != chunk.blocks.air && !default_props.has_fluid();
+    let air_block = chunk.blocks.air;
+    let solid_runs = default_block != air_block && !default_props.has_fluid();
     const MAPS: [HeightmapType; 2] = [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg];
     let default_opaque = MAPS.map(|kind| kind.is_opaque(default_props));
     for z in 0..sz {
@@ -918,10 +1002,11 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                 // through the section once instead of per block; the heightmap
                 // only changes at the run's top.
                 if solid_runs && value > 0.0 {
-                    let mut run = 1usize;
-                    while run <= y && col_density[y - run] > 0.0 {
-                        run += 1;
-                    }
+                    let run = col_density[..=y]
+                        .iter()
+                        .rev()
+                        .take_while(|&&v| v > 0.0)
+                        .count();
                     aquifer.note_skipped();
                     chunk.fill_solid_run(x as i32, world_y, z as i32, run as i32, default_block)?;
                     for (slot, kind) in MAPS.into_iter().enumerate() {
@@ -959,13 +1044,16 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                     // written for them and `note_skipped` only clears a flag, so
                     // one call covers the run. A NaN (not `<= 0.0`) ends the run and
                     // starts its own.
-                    let mut run = 1usize;
-                    while run <= y
-                        && col_density[y - run] <= 0.0
-                        && world_y.wrapping_sub(run as i32) > limit
-                    {
-                        run += 1;
-                    }
+                    // The current cell is in the run even when it is NaN (the
+                    // predicate below only extends it): `cap` more cells
+                    // would reach `limit`, so at most `cap - 1` join it.
+                    let cap = (i64::from(world_y) - i64::from(limit)) as usize;
+                    let run = 1 + col_density[..y]
+                        .iter()
+                        .rev()
+                        .take(cap - 1)
+                        .take_while(|&&v| v <= 0.0)
+                        .count();
                     aquifer.note_skipped();
                     y -= run - 1;
                     continue;
@@ -974,11 +1062,10 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                         .compute_substance(context, [world_x, world_y, world_z], f64::from(value))?
                         .unwrap_or(default_block)
                 };
-                if state == chunk.blocks.air {
+                if state == air_block {
                     continue;
                 }
-                chunk.set_block_raw(x as i32, world_y, z as i32, state)?;
-                let props = chunk.blocks.properties.heightmap_state(state);
+                let (_, props) = chunk.set_block_raw_props(x as i32, world_y, z as i32, state)?;
                 for (slot, kind) in MAPS.into_iter().enumerate() {
                     if let Ok(current) = bounds[slot]
                         && (world_y <= current
@@ -995,7 +1082,10 @@ fn fill_noise_inner<B: TerrainBlockStates>(
                             .map(|first| first.wrapping_sub(2));
                     }
                 }
-                if aquifer.should_schedule_fluid_update() && props.has_fluid() {
+                // `should_schedule_fluid_update` only reads the pending flag
+                // both implementations keep, so the cheap local check first
+                // skips that call for the usual non-fluid block.
+                if props.has_fluid() && aquifer.should_schedule_fluid_update() {
                     chunk.mark_postprocessing(world_x, world_y, world_z);
                 }
             }
@@ -1131,6 +1221,123 @@ mod tests {
                 h2.as_ref().map(|m| m.raw_data())
             );
         }
+    }
+
+    #[test]
+    fn prime_heightmaps_copies_wg_twins_before_terrain() {
+        let registry = test_registry();
+        let stone = BlockStateId(2);
+        let water = BlockStateId(3);
+        let air = BlockStateId(0);
+        let mut copied =
+            TerrainChunk::new(ChunkPos::new(0, 0), -32, 64, &registry, Properties).unwrap();
+        let mut scanned =
+            TerrainChunk::new(ChunkPos::new(0, 0), -32, 64, &registry, Properties).unwrap();
+        let mut stale =
+            TerrainChunk::new(ChunkPos::new(0, 0), -32, 64, &registry, Properties).unwrap();
+        for chunk in [&mut copied, &mut scanned, &mut stale] {
+            chunk.set_generation_stage(PreLightChunkStage::Biomes);
+            // Stone floor to y=-10 everywhere.
+            for z in 0..16 {
+                for x in 0..16 {
+                    for y in -32..=-10 {
+                        chunk.set_block_worldgen(x, y, z, stone).unwrap();
+                    }
+                }
+            }
+            // (0,0): stone to y=0. (1,0): water at -9..=-8 over the floor.
+            // (2,0): stone to y=4 then the top removed. (3,0): floor removed.
+            for y in -9..=0 {
+                chunk.set_block_worldgen(0, y, 0, stone).unwrap();
+            }
+            for y in -9..=-8 {
+                chunk.set_block_worldgen(1, y, 0, water).unwrap();
+            }
+            for y in -9..=4 {
+                chunk.set_block_worldgen(2, y, 0, stone).unwrap();
+            }
+            chunk.set_block_worldgen(2, 4, 0, air).unwrap();
+            for y in -32..=-10 {
+                chunk.set_block_worldgen(3, y, 0, air).unwrap();
+            }
+        }
+        const FINALS: [HeightmapType; 4] = [
+            HeightmapType::WorldSurface,
+            HeightmapType::OceanFloor,
+            HeightmapType::MotionBlocking,
+            HeightmapType::MotionBlockingNoLeaves,
+        ];
+        copied.prime_heightmaps(&FINALS).unwrap();
+        // Advancing past Terrain makes the same prime scan instead of copying.
+        scanned.set_generation_stage(PreLightChunkStage::Terrain);
+        scanned.prime_heightmaps(&FINALS).unwrap();
+        for kind in FINALS {
+            assert_eq!(
+                copied.heightmap(kind).unwrap().raw_data(),
+                scanned.heightmap(kind).unwrap().raw_data(),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            copied
+                .heightmap(HeightmapType::WorldSurface)
+                .unwrap()
+                .raw_data(),
+            copied
+                .heightmap(HeightmapType::WorldSurfaceWg)
+                .unwrap()
+                .raw_data()
+        );
+        assert_eq!(
+            copied
+                .heightmap(HeightmapType::OceanFloor)
+                .unwrap()
+                .raw_data(),
+            copied
+                .heightmap(HeightmapType::OceanFloorWg)
+                .unwrap()
+                .raw_data()
+        );
+        let first = |chunk: &TerrainChunk<'_, Properties>, kind: HeightmapType, x: i32, z: i32| {
+            chunk
+                .heightmap(kind)
+                .unwrap()
+                .first_available(x, z)
+                .unwrap()
+        };
+        // (0,0) stone to y=0; (1,0) water over a floor topping y=-10;
+        // (2,0) stone to y=3 after removing y=4; (3,0) emptied.
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 0, 0), 1);
+        assert_eq!(first(&copied, HeightmapType::OceanFloor, 0, 0), 1);
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 1, 0), -7);
+        assert_eq!(first(&copied, HeightmapType::OceanFloor, 1, 0), -9);
+        assert_eq!(first(&copied, HeightmapType::MotionBlocking, 1, 0), -7);
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 2, 0), 4);
+        assert_eq!(first(&copied, HeightmapType::OceanFloor, 2, 0), 4);
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 3, 0), -32);
+        assert_eq!(first(&copied, HeightmapType::OceanFloor, 3, 0), -32);
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 4, 1), -9);
+
+        // A final map already present is re-primed by scanning, not copying:
+        // a raw write the WG twin never saw is reflected.
+        copied.set_block_raw(0, 20, 0, stone).unwrap();
+        copied
+            .prime_heightmaps(&[HeightmapType::WorldSurface])
+            .unwrap();
+        assert_eq!(first(&copied, HeightmapType::WorldSurface, 0, 0), 21);
+        assert_eq!(first(&copied, HeightmapType::WorldSurfaceWg, 0, 0), 1);
+
+        // At Terrain the WG twins are stale and must not be copied.
+        stale.set_generation_stage(PreLightChunkStage::Terrain);
+        stale.set_block_raw(0, 20, 0, stone).unwrap();
+        stale.set_block_raw(3, 10, 0, stone).unwrap();
+        stale
+            .prime_heightmaps(&[HeightmapType::WorldSurface, HeightmapType::OceanFloor])
+            .unwrap();
+        assert_eq!(first(&stale, HeightmapType::WorldSurface, 0, 0), 21);
+        assert_eq!(first(&stale, HeightmapType::OceanFloor, 0, 0), 21);
+        assert_eq!(first(&stale, HeightmapType::WorldSurface, 3, 0), 11);
+        assert_eq!(first(&stale, HeightmapType::WorldSurfaceWg, 0, 0), 1);
     }
 
     #[test]

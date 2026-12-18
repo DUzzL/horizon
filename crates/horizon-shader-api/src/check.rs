@@ -90,8 +90,8 @@ pub struct CheckedStage {
 }
 
 impl CheckedStage {
-    /// Whether the stage against the scene reads the entity layer too: its pack's files name
-    /// `RAY_ENTITY` (`names_ray_entity`), so the renderer binds the layer for it.
+    /// Whether the stage against the scene binds the entity layer. Terrain-only
+    /// passes can share the pack's `RayHit` type without those bindings.
     pub fn traces_entities(&self) -> bool {
         self.scene.as_ref().is_some_and(|module| {
             module.global_variables.iter().any(|(_, g)| {
@@ -500,8 +500,8 @@ fn decode_png_within(
 }
 
 /// Checks every stage of `pack`, and that each option is an `override` of
-/// its type in some stage, or one `[shadow]` sizes its map by. Returns every problem
-/// found, not just the first.
+/// its type in some stage, or is read by a manifest key that does not require a WGSL override.
+/// Returns every problem found.
 pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     let m = &pack.manifest;
     let stages = m
@@ -534,17 +534,27 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size, the sun's tilt and the moon's orbit follow need no
-    // `override`: the frame has the size, the directions and the moon.
-    let sizes: Vec<&String> = m
+    // These options are consumed by the renderer, so they need no WGSL override.
+    let renderer_options: Vec<&String> = m
         .shadow
         .iter()
-        .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .flat_map(|s| {
+            (s.resolution_option.iter())
+                .chain(&s.distance_option)
+                .chain(&s.entities_option)
+        })
         .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
         .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
+        .chain(m.post.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.before_world.iter().filter_map(|s| s.option.as_ref()))
+        .chain(m.kept.resources.iter().filter_map(|r| r.option.as_ref()))
         .collect();
     if problems.is_empty() {
-        for option in m.options.iter().filter(|o| !sizes.contains(&&o.id)) {
+        for option in m
+            .options
+            .iter()
+            .filter(|o| !renderer_options.contains(&&o.id))
+        {
             let used = checked.iter().any(|c| {
                 c.module
                     .overrides
@@ -620,19 +630,43 @@ fn check_entry(
     if kind == StageKind::Material {
         own.text += crate::stages::PBR_STUB;
     }
-    let module = parse(&own).map_err(|mut problems| {
-        // A motion guide name the pack didn't ask for: say how to ask.
-        let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
-        for p in problems
-            .iter_mut()
-            .filter(|_| pack.manifest.motion.is_none())
-        {
-            if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
-                p.message += "; the motion guide's names need `[motion]` in the manifest";
+    let module = match parse(&own) {
+        Ok(m) => m,
+        Err(mut problems) => {
+            // In naga 31+, `parse_str` type-checks the prelude's `trace_step` call to `ray_step`
+            // before `step_rules` runs. If `trace_step` failed due to a mistyped `ray_step`,
+            // re-parse with that stub call blanked out so `step_rules` reports the signature.
+            const STUB_CALL: &str = "_ = ray_step(RayCandidate(-1.0, 0u), state);";
+            if stepped(&own)
+                && problems.len() == 1
+                && problems[0].line == 0
+                && problems[0].column == 0
+                && !problems[0].message.contains("defines `struct RayState`")
+                && !problems[0].message.contains("WGSL has no recursion")
+                && let Some(pos) = own.text.find(STUB_CALL)
+            {
+                let mut stripped = own.text.clone();
+                stripped.replace_range(pos..pos + STUB_CALL.len(), &" ".repeat(STUB_CALL.len()));
+                if let Ok(m) = naga::front::wgsl::parse_str(&stripped) {
+                    let step_problems = step_rules(&m, &own);
+                    if !step_problems.is_empty() {
+                        return Err(step_problems);
+                    }
+                }
             }
+            // A motion guide name the pack didn't ask for: say how to ask.
+            let names = ["`scene_motion`", "`motion_at`", "`MotionData`", "`MOTION_"];
+            for p in problems
+                .iter_mut()
+                .filter(|_| pack.manifest.motion.is_none())
+            {
+                if kind == StageKind::Post && names.iter().any(|n| p.message.contains(n)) {
+                    p.message += "; the motion guide's names need `[motion]` in the manifest";
+                }
+            }
+            return Err(undeclared(problems, &pack.manifest, kind));
         }
-        undeclared(problems, &pack.manifest, kind)
-    })?;
+    };
     own.text.truncate(entries.1.start);
     let mut problems = signature(&module, kind, file);
     if kind == StageKind::Material && pack.manifest.displacement.is_some() {
@@ -1238,7 +1272,8 @@ fn api_rules(module: &naga::Module, kind: StageKind, own: &Composed) -> Vec<Prob
 }
 
 /// The pack's files construct none of the structs Horizon hands a stage (`Frame`, the
-/// stage inputs, the post helpers' `SurfaceData`, `RayHit`, `RayLight` and `RayCandidate`). They may gain fields, which would break a
+/// stage inputs, the post helpers' `SurfaceData`, `AlbedoData`, `RayHit`, `RayLight` and
+/// `RayCandidate`). They may gain fields, which would break a
 /// positional `PostInput(...)`; reading them and passing them along stay as they are. `Surface`,
 /// which `material` returns, is built.
 fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
@@ -1250,6 +1285,7 @@ fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
             DISPLACEMENT_INPUT.name,
             COMPUTE_INPUT.name,
             "SurfaceData",
+            "AlbedoData",
             RAY_HIT.name,
             "RayLight",
             CANDIDATE,
@@ -1735,6 +1771,7 @@ fn translate_entry_backends(
         },
         &naga::back::hlsl::PipelineOptions {
             entry_point: Some((stage, entry_point.to_owned())),
+            multisampled: false,
         },
     )
     .write(m, i, None)

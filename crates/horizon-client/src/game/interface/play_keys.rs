@@ -4,6 +4,39 @@ use super::*;
 use winit::event::MouseButton;
 
 impl Game<'_> {
+    /// Opens the player's own inventory (`Screen::Creative` in creative mode,
+    /// `Screen::Inventory` otherwise), refreshing creative tabs and saved
+    /// hotbars when creative.
+    pub(super) fn open_player_inventory(&mut self) {
+        self.open_player_inventory_inner(false);
+    }
+
+    /// Direct variant for `ScreenOpening::Vanilla(ScreenTarget::Inventory)`:
+    /// closes any open server/container menu first and applies the inventory
+    /// screen without re-firing `screen_opening`.
+    pub(super) fn open_player_inventory_direct(&mut self) {
+        self.close_container();
+        self.open_player_inventory_inner(true);
+    }
+
+    fn open_player_inventory_inner(&mut self, direct: bool) {
+        if self.creative {
+            if direct {
+                self.apply_screen_with_mod_book(Screen::Creative, None);
+            } else {
+                self.set_screen(Screen::Creative);
+            }
+            self.refresh_creative_tabs();
+            self.creative_screen.reopen();
+            self.refresh_saved_hotbars();
+        } else if direct {
+            self.apply_screen_with_mod_book(Screen::Inventory, None);
+        } else {
+            self.set_screen(Screen::Inventory);
+        }
+        self.capture(false);
+    }
+
     /// A key press while a world is open (keyboard or control socket). `key`
     /// is the vanilla default the pressed mapping translates to, `raw` the
     /// physical key as pressed (the same where the caller had no window key):
@@ -35,9 +68,8 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        if self.sort_key_press(key)
-            || horizon_client::keybinds::key_name(key)
-                .is_some_and(|name| self.hud_editor_key_press(name))
+        if horizon_client::keybinds::key_name(key)
+            .is_some_and(|name| self.hud_editor_key_press(name))
         {
             return Ok(false);
         }
@@ -49,7 +81,7 @@ impl Game<'_> {
         }
         match key {
             KeyCode::Escape => match self.screen {
-                Screen::EmoteWheel => self.close_emote_wheel(None),
+                Screen::Overlay(_) => self.overlay_escape(),
                 Screen::Options => self.options_key(KeyCode::Escape, None)?,
                 Screen::Playing => {
                     if self.replay.playing() && self.captured {
@@ -61,20 +93,16 @@ impl Game<'_> {
                     self.pause_menu = true;
                     self.capture(false);
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    self.mod_browser_closed();
-                    self.carried = None;
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Paused | Screen::Inventory => {
+                Screen::Paused | Screen::Inventory | Screen::Creative => {
                     // RecipeBookComponent.keyPressed: a narrow window's open
                     // book takes Escape to close itself, not the screen.
                     if self.screen == Screen::Inventory && self.recipe_book_escape() {
                         return Ok(false);
                     }
-                    self.close_container();
+                    // Only AbstractContainerScreen.onClose calls LocalPlayer.closeContainer.
+                    if self.screen != Screen::Paused {
+                        self.close_container();
+                    }
                     self.pause_focus = None;
                     self.set_screen(Screen::Playing);
                     self.pause_menu = true;
@@ -180,24 +208,9 @@ impl Game<'_> {
                 self.release_use_for_keybind_screen();
             }
             KeyCode::KeyL if self.screen == Screen::Advancements => self.close_advancements(),
-            // key.emote (Horizon's): the emote wheel, a tap again closes it.
-            KeyCode::KeyB if self.screen == Screen::Playing && super::cosmetics::enabled() => {
-                self.open_emote_wheel();
-            }
-            KeyCode::KeyB if self.screen == Screen::EmoteWheel => self.close_emote_wheel(None),
-            KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::Digit4
-            | KeyCode::Digit5
-            | KeyCode::Digit6
-            | KeyCode::Digit7
-            | KeyCode::Digit8
-                if self.screen == Screen::EmoteWheel =>
-            {
-                let slot = (key as u32).wrapping_sub(KeyCode::Digit1 as u32) as usize;
-                self.close_emote_wheel(Some(slot));
-            }
+            // A registered overlay screen takes its trigger key (opening it
+            // from play, its own key while open) and the digit keys while open.
+            _ if self.overlay_key(key) => {}
             // key.quickActions: only open if a datapack provides dialog actions.
             KeyCode::KeyG if self.screen == Screen::Playing => {
                 if self.has_quick_actions() {
@@ -231,26 +244,10 @@ impl Game<'_> {
                         if self.tutorial.open_inventory() {
                             self.persist_tutorial_step();
                         }
-                        if self.creative {
-                            self.set_screen(Screen::Creative);
-                            self.refresh_creative_tabs();
-                            self.creative_screen.reopen();
-                            self.refresh_saved_hotbars();
-                        } else {
-                            self.set_screen(Screen::Inventory);
-                        }
-                        self.capture(false);
+                        self.open_player_inventory();
                     }
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    if let Some(c) = self.carried.take() {
-                        let _ = self.add_stack_to_inventory(c);
-                    }
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Inventory => {
+                Screen::Creative | Screen::Inventory => {
                     self.close_container();
                     self.set_screen(Screen::Playing);
                     self.capture(true);
@@ -394,7 +391,7 @@ impl Game<'_> {
         };
         self.player_on_equip("offhand", old_off, offhand.as_ref());
         self.player_on_equip("mainhand", old_main, main.as_ref());
-        self.using = None;
+        self.stop_active_item_use();
     }
 }
 
@@ -775,6 +772,37 @@ mod global_mouse_tests {
                 game.settings.fullscreen, was,
                 "once the overlay is gone the press fires again"
             );
+        });
+    }
+
+    /// A mod that hid the overlay in `reload_overlay` (`reload_overlay_hidden`,
+    /// set on the last frame it was consulted) keeps input live while the
+    /// reload is still in flight: a mouse-bound global key fires as if the
+    /// overlay were gone, drag/button tracking included.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_fires_while_the_reload_overlay_is_hidden() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.test_pack_reload();
+            game.reload_overlay_hidden = true;
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "the press fires while a mod hid the overlay"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(6)),
+                "the press is still tracked as the drag button"
+            );
+
+            game.reload_overlay_hidden = false;
+            assert!(game.reload_overlay_shown());
         });
     }
 

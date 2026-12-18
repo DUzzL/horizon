@@ -127,9 +127,13 @@ fn ensure_idle(source: &Roots) -> Result<(), String> {
     let services = crate::servers::registered_services()
         .map_err(|e| format!("Couldn't check for background servers: {e}"))?;
     if !services.is_empty() {
-        return Err(format!(
-            "Turn off running in the background on the Servers page, or run `horizon-server --dir <server folder> service uninstall` (add --system for a system service), before moving data: {}",
-            services.join(", ")
+        // The command stays for a system-scope service, which the Servers page cannot
+        // switch off or remove: without it the move has no way on.
+        return Err(crate::i18n::trf(
+            "Turn off running in the background on the Servers page, or run \
+             `horizon-server --dir <server folder> service uninstall` (add --system for a \
+             system service), before moving data: {services}",
+            &[("services", &services.join(", "))],
         ));
     }
     #[cfg(windows)]
@@ -357,7 +361,11 @@ impl Worker {
             &source,
             target,
             |message| {
-                say(message);
+                // Step messages go to stderr; per-file updates stay on the progress channel so
+                // large trees do not incur a stderr write per file.
+                if message != data_location::progress::FILE {
+                    say(message);
+                }
                 if let Some(update) = Update::from_progress(message) {
                     (report.borrow_mut())(update);
                 }

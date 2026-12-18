@@ -21,10 +21,56 @@ use super::{
     warden::{self, Pose},
 };
 use crate::health::DamageLevel;
+use crate::sculk::Context;
 use horizon_core::{
-    geometry::Vec3,
+    geometry::{Aabb, Axis, Vec3, border::BorderGeometry},
     random::{EntityRandom, LegacyRandom, RandomSource},
 };
+
+/// `Entity.isAlliedTo`: `source` on `warden`'s team (`Team.isAlliedTo`).
+pub(crate) fn allied(teams: &super::Teams<'_>, warden: u32, source: Option<Who>) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    crate::scoreboard::teams_allied(teams.of(Who::Mob(warden)), teams.of(source))
+}
+/// `WorldBorder.isWithinBounds(BlockPos)`: the block's own x/z, no margin;
+/// no border in this world view counts as within.
+pub fn block_within_border(border: Option<&BorderGeometry>, pos: [i32; 3]) -> bool {
+    border.is_none_or(|b| b.is_within_bounds(f64::from(pos[0]), f64::from(pos[2]), 0.0))
+}
+/// `WorldBorder.isWithinBounds(AABB)`: both corners, the far one pulled in
+/// by `1.0E-5F`; no border in this world view counts as within.
+pub fn box_within_border(border: Option<&BorderGeometry>, bounds: Aabb) -> bool {
+    let Some(border) = border else { return true };
+    let inset = f64::from(1.0e-5_f32);
+    border.is_within_bounds(bounds.min(Axis::X), bounds.min(Axis::Z), 0.0)
+        && border.is_within_bounds(
+            bounds.max(Axis::X) - inset,
+            bounds.max(Axis::Z) - inset,
+            0.0,
+        )
+}
+/// A `GameEvent.Context` as this warden reads it: `canReceiveVibration`
+/// refuses a living source its `canTargetEntity` rejects, allies included.
+/// `source_in_border` is that rejection's border half
+/// (`isWithinBounds` of the source's box), by caller, which holds the
+/// source; a living source with no player or mob actor is an armor stand,
+/// which `canTargetEntity` excludes outright.
+pub fn heard_by(
+    ctx: Context,
+    teams: &super::Teams<'_>,
+    warden: u32,
+    source_in_border: bool,
+) -> Context {
+    Context {
+        targetable: ctx.targetable
+            && source_in_border
+            && !(ctx.living && ctx.source.and_then(|source| source.actor()).is_none())
+            && !allied(teams, warden, ctx.source.and_then(|source| source.actor())),
+        ..ctx
+    }
+}
 
 /// `WardenAi` timings.
 pub const EMERGE_DURATION: i32 = 134;
@@ -407,7 +453,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w);
+    tick_sensors(m, w, events);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
@@ -440,7 +486,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     for i in 0..2 {
         let fire = {
             let b = &mut m.extra.warden.as_mut().expect("a warden").brain;
@@ -454,7 +500,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
         };
         if fire {
             if i == 0 {
-                sense_players(m, w);
+                sense_players(m, w, events);
             } else {
                 sense_entities(m, w);
             }
@@ -482,30 +528,26 @@ fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         }
     }
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, range, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        true,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, range, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `WardenEntitySensor`: `NearestLivingEntitySensor`, then the nearest
 /// targetable player, else the nearest other targetable entity.
@@ -520,6 +562,7 @@ fn sense_entities(m: &mut Mob, w: &MobWorld) {
     }
     if let Some(p) = w.selected_player()
         && p.alive
+        && !p.hidden
         && p.bounds.intersects(area)
     {
         found.push((Who::Player, m.distance_sqr(p.position)));
@@ -569,9 +612,16 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m)?.visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    // By index, copying each `Who` out, instead of cloning the list (the
+    // visibility cache is filled as it goes); same order, same first match.
+    let n = mem_ref(m)?.visible_mobs.get()?.list.len();
+    for i in 0..n {
+        let who = mem_ref(m)?.visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 
 // ---- Shared warden actions ------------------------------------------------
@@ -589,8 +639,12 @@ pub(super) fn set_dig_cooldown(m: &mut Mob) {
         mm.dig_cooldown.set_ttl((), DIGGING_COOLDOWN);
     }
 }
-/// `WardenAi.setDisturbanceLocation`.
+/// `WardenAi.setDisturbanceLocation`: a disturbance outside the world
+/// border sets no memories.
 pub(super) fn set_disturbance(m: &mut Mob, w: &MobWorld, position: [i32; 3]) {
+    if !block_within_border(w.border, position) {
+        return;
+    }
     if warden::entity_angry_at(m, w).is_some() || mem(m).attack_target.present() {
         return;
     }

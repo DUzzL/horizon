@@ -8,6 +8,15 @@
 //! The pack's depth holds GL's rows (its bottom row first) and GL's depth (near 0, far 1),
 //! with the world's near plane and `Camera.depthFar` (`pack_uniforms::pack_projection`); the
 //! world's depth is reversed with the same planes (`gfx::world_projection`), so it is `1 - d`.
+//!
+//! See-through text (names behind walls, see-through text displays) is lost the same way and
+//! draws there too (#25070), over everything but the hand (`SEE_THROUGH_DEPTH`).
+
+/// The depth see-through text draws at over the pack's picture, whatever its distance. The
+/// pack's hand is scaled into `HAND_DEPTH` around the middle of the depth range
+/// (`pack_hand::projection`): this is just behind it, and in front of anything in the world more
+/// than about a tenth of a block from the eye.
+pub(super) const SEE_THROUGH_DEPTH: f32 = 0.5 - super::pack_hand::HAND_DEPTH / 2.0 - 1.0 / 1024.0;
 
 const SHADER: &str = "
 // A depth view bound as unfilterable float, as `pack_center_depth` binds it: naga's GLSL
@@ -152,6 +161,7 @@ impl PackPrimitives {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.depth = Some((texture, view));
@@ -182,6 +192,27 @@ impl PackPrimitives {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn see_through_text_is_behind_the_packs_hand_and_in_front_of_the_world() {
+        let depth = |projection: glam::Mat4, distance: f32| {
+            let clip = projection * glam::Vec4::new(0.0, 0.0, -distance, 1.0);
+            clip.z / clip.w
+        };
+        for far in [128.0, 2048.0] {
+            // The hand in GL's depth, as `depth` above turns it into the world's.
+            let hand = super::super::pack_hand::projection(70.0, 1.5, far);
+            for distance in [0.06, 0.5, 1.0, 4.0] {
+                let drawn = 1.0 - (depth(hand, distance) * 0.5 + 0.5);
+                assert!(drawn > SEE_THROUGH_DEPTH, "hand at {distance}: {drawn}");
+            }
+            let world = crate::gfx::world_projection(70.0, 1.5, far);
+            for distance in [0.125, 0.5, 6.0, 64.0] {
+                let drawn = depth(world, distance);
+                assert!(drawn < SEE_THROUGH_DEPTH, "wall at {distance}: {drawn}");
+            }
+        }
+    }
 
     /// Writes `rows` (texture row 0 first) into a one-pixel-wide Depth32Float texture, as a pack's
     /// programs would.
@@ -240,6 +271,7 @@ mod tests {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -269,16 +301,17 @@ mod tests {
     #[test]
     fn the_packs_depth_becomes_the_worlds_with_the_rows_turned() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
         // Reading the depth back copies a depth texture, which GL adapters may not do.
         let copies = wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES;
         if !adapter.get_downlevel_capabilities().flags.contains(copies) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks DEPTH_TEXTURE_AND_BUFFER_COPIES");
             return;
         }
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
         else {
             return;
         };

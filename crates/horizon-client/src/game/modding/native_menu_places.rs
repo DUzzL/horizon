@@ -18,7 +18,8 @@ use horizon_client::lan::{
 };
 use mod_api::__private::game::*;
 use mod_api::{
-    Hand, HostTransaction, ItemPlace, MenuRef, MenuSlotBackRefusal, MenuSlotPlace, ServerHost,
+    Hand, HookId, HostTransaction, ItemPlace, MenuRef, MenuSlotBackRefusal, MenuSlotChange,
+    MenuSlotContext, MenuSlotPlace, MenuSlotStorage, MenuSlotWrite, ServerHost, Transaction,
 };
 
 /// The places backing one guest's open mod menu.
@@ -27,6 +28,13 @@ pub(in crate::game) struct MenuSlotPlaces {
     window: i32,
     /// What container slot `n` shows; slots past these stay the mods' own.
     places: Vec<MenuSlotPlace>,
+    /// Whether container slot `n` is take-only (`MenuSlotPlace::Result` or `ModMenuType::results`).
+    take_only: Vec<bool>,
+    /// Last observed stacks for backed slots, used to diff non-result input changes for
+    /// `menu_slot_changed`.
+    last_stacks: Vec<Option<mod_api::ItemStack>>,
+    /// Whether `last_stacks` has been initialized from the backing storage.
+    initialized: bool,
     /// The hotbar slot holding a main-hand `HeldItem` place's stack, which takes no click.
     locked: Option<usize>,
     /// The stacks the `HeldItem` places were bound to when the slots were backed, by hand (main,
@@ -39,6 +47,26 @@ pub(in crate::game) struct MenuSlotPlaces {
     mod_bound: Vec<(&'static str, u64, mod_api::ItemStack)>,
     /// A change notice is queued; further writes queue none until it is taken.
     noticed: bool,
+}
+
+#[cfg(test)]
+impl MenuSlotPlaces {
+    /// A backing with no held or mod bindings, for snapshot tests.
+    pub(super) fn for_test(window: i32, places: Vec<MenuSlotPlace>) -> Self {
+        let take_only = places.iter().map(|p| p.is_result()).collect();
+        let last_stacks = vec![None; places.len()];
+        Self {
+            window,
+            places,
+            take_only,
+            last_stacks,
+            initialized: false,
+            locked: None,
+            held: [None, None],
+            mod_bound: Vec::new(),
+            noticed: false,
+        }
+    }
 }
 
 /// A held container's identity: the stack without the contents its `ITEM_ITEMS` handler
@@ -139,7 +167,7 @@ impl Game<'_> {
         // The stacks the held places are bound to, as they are now.
         let mut held = [None, None];
         for place in &places {
-            if let MenuSlotPlace::HeldItem { hand, .. } = *place {
+            if let MenuSlotStorage::HeldItem { hand, .. } = place.storage() {
                 let (index, stack) = if acting {
                     held_in(&self.inventory, self.offhand.as_ref(), self.selected, hand)
                 } else {
@@ -156,24 +184,17 @@ impl Game<'_> {
         let conn = self
             .native_conn(uuid)
             .ok_or(MenuSlotBackRefusal::NoPlayerOrWindow)?;
-        let (size, slots, hides_none) = self
+        let (size, slots, mod_type) = self
             .lan
             .as_ref()
             .and_then(|lan| lan.hub.guest(conn)?.menu.as_ref())
             .filter(|open| open.window == window)
-            .map(|open| (open.size, open.slots, open.hidden.is_empty()))
+            .map(|open| (open.size, open.slots, open.mod_type))
             .ok_or(MenuSlotBackRefusal::NoPlayerOrWindow)?;
         // Only a blockless mod menu's slots are the game's to show (`Slots::Native`); a block's
         // or an entity's menu reads its own storage, which a backing would not replace.
         if slots != Slots::Native {
             return Err(MenuSlotBackRefusal::UnsupportedMenu);
-        }
-        // Only a block's menu hides slots (`hide_menu_slots`), so this one hides none. Should
-        // one ever hide some, refuse it as `menu` below would, in release builds too, rather
-        // than back a menu mods could not read.
-        debug_assert!(hides_none, "a blockless mod menu hides no slots");
-        if !hides_none {
-            return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
         }
         // The menu as mods read it. During the player's turn `menu` refuses them (their state
         // is swapped out), so the record's open menu above stands for it.
@@ -198,7 +219,7 @@ impl Game<'_> {
         // The stacks the mod places are bound to, as they are now.
         let mut mod_bound = Vec::new();
         for place in &places {
-            if let MenuSlotPlace::ModItem { provider, key, .. } = *place
+            if let MenuSlotStorage::ModItem { provider, key, .. } = place.storage()
                 && !mod_bound
                     .iter()
                     .any(|(p, k, _)| (*p, *k) == (provider, key))
@@ -211,14 +232,19 @@ impl Game<'_> {
             .iter()
             .any(|place| {
                 matches!(
-                    place,
-                    MenuSlotPlace::HeldItem {
+                    place.storage(),
+                    MenuSlotStorage::HeldItem {
                         hand: Hand::Main,
                         ..
                     }
                 )
             })
             .then_some(selected);
+        let take_only: Vec<bool> = places
+            .iter()
+            .enumerate()
+            .map(|(n, place)| place.is_result() || mod_type.is_some_and(|m| m.results.contains(&n)))
+            .collect();
         let Some(lan) = self.lan.as_mut() else {
             return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
         };
@@ -235,6 +261,9 @@ impl Game<'_> {
         let new = (count > 0).then_some(MenuSlotPlaces {
             window,
             places,
+            take_only,
+            last_stacks: vec![None; count],
+            initialized: false,
             locked,
             held,
             mod_bound,
@@ -275,6 +304,148 @@ impl Game<'_> {
         let backed = self.lan.as_ref()?.menus.get(&conn)?.slot_places.as_ref()?;
         (backed.window == window).then_some(())?;
         backed.places.get(n).copied()
+    }
+
+    /// Whether `menu`'s slot `slot` is take-only in its backing: a `MenuSlotPlace::Result`
+    /// or a slot `ModMenuType::results` declares, as clicks and the slot-change diff treat
+    /// it. False when no mod backed the menu.
+    pub(super) fn menu_slot_take_only(&self, menu: MenuRef, slot: usize) -> bool {
+        let Some(conn) = self.native_conn(menu.fields().player.uuid()) else {
+            return false;
+        };
+        let Some(backed) = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.menus.get(&conn))
+            .and_then(|m| m.slot_places.as_ref())
+        else {
+            return false;
+        };
+        backed.window == menu.fields().window
+            && backed.take_only.get(slot).copied().unwrap_or(false)
+    }
+
+    /// Snapshot of `conn`'s backed places and locked hotbar slot for `window`.
+    pub(super) fn menu_places_snapshot(
+        &self,
+        conn: u32,
+        window: i32,
+    ) -> (Vec<MenuSlotPlace>, Option<usize>) {
+        self.lan
+            .as_ref()
+            .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+            .filter(|backed| backed.window == window)
+            .map_or_else(
+                || (Vec::new(), None),
+                |backed| (backed.places.clone(), backed.locked),
+            )
+    }
+
+    /// Whether the held items bound to `conn`'s backed menu places are still in place.
+    pub(super) fn menu_places_held_bound(&self, conn: u32, uuid: u128) -> bool {
+        let Some(player) = self.player(uuid) else {
+            return false;
+        };
+        self.held_places_bound(conn, player)
+    }
+
+    /// Recheck and refresh any backed places on `window` before reading or placing.
+    /// Returns false if a backed place stopped resolving or unbound (and closes the menu).
+    pub(super) fn recheck_and_refresh_menu_places(
+        &mut self,
+        conn: u32,
+        uuid: u128,
+        window: i32,
+    ) -> bool {
+        if self.menu_places_of(conn).is_none_or(|(w, ..)| w != window) {
+            return true;
+        }
+        let Some(menu) = self.menu(uuid, window) else {
+            return false;
+        };
+        self.refresh_menu_places(conn, uuid, menu)
+    }
+
+    /// Re-read physical storage after callbacks; the guest mirror can lag a change notice.
+    pub(super) fn menu_places_still_valid(
+        &mut self,
+        before: &super::native_book_scope::MenuSnapshot,
+    ) -> bool {
+        use super::api_values::TryIntoApi;
+        let Some((window, count, _)) = self.menu_places_of(before.conn) else {
+            return true;
+        };
+        if window != before.window {
+            return true;
+        }
+        let Some(menu) = self.menu(before.uuid, window) else {
+            return false;
+        };
+        let player = menu.fields().player;
+        self.places_bound(before.conn, player)
+            && (0..count).all(|slot| {
+                let Some(place) = self.native_menu_place(before.conn, window, slot) else {
+                    return false;
+                };
+                if !place.resolves(self, player) {
+                    return false;
+                }
+                if before.hidden.contains(&slot) {
+                    return true;
+                }
+                let Some(shown) = self
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(before.conn)?.native_menu.get(slot))
+                else {
+                    return false;
+                };
+                let Ok(expected) = shown.try_into_api() else {
+                    return false;
+                };
+                ItemPlace::MenuSlot { menu, slot }.stack(self) == expected
+            })
+    }
+
+    /// Write `target` through the backed `MenuSlotPlace` for `slot` of `window`, inside
+    /// a nested transaction. Returns false if the slot's backing refuses the write.
+    pub(super) fn write_menu_place_slot(
+        &mut self,
+        uuid: u128,
+        window: i32,
+        slot: usize,
+        target: Option<&ItemStack>,
+    ) -> bool {
+        use super::api_values::TryIntoApi;
+        let Some(menu) = self.menu(uuid, window) else {
+            return false;
+        };
+        let target_api = match target {
+            Some(stack) => match stack.try_into_api() {
+                Ok(api) => Some(api),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let place = ItemPlace::MenuSlot { menu, slot };
+        let host: &mut dyn ServerHost = self;
+        host.transaction(|host, tx| {
+            if let Some(here) = place.resource(host) {
+                let have = place.amount(host);
+                if have > 0 && place.extract(host, tx, &here, have) != have {
+                    return Err(());
+                }
+            }
+            if let Some(ref api) = target_api {
+                let want = api.count();
+                let resource = mod_api::ItemResource::of(api);
+                if want > 0 && place.insert(host, tx, &resource, want) != want {
+                    return Err(());
+                }
+            }
+            Ok(())
+        })
+        .is_ok()
     }
 
     /// The backing of `conn`'s menu: its window, how many slots and the locked hotbar slot.
@@ -332,15 +503,28 @@ impl Game<'_> {
     }
 
     /// Copies each place's stack into the guest's `native_menu` where it changed, which the next
-    /// container sync sends; closes the menu, as a gone block entity's, once a place stops
-    /// resolving or a held place's stack is no longer the bound one. False when it closed or was
-    /// not open.
+    /// container sync sends, and initializes the notification baseline on first fill;
+    /// closes the menu, as a gone block entity's, once a place stops resolving or a held place's
+    /// stack is no longer the bound one. False when it closed or was not open.
     fn refresh_menu_places(&mut self, conn: u32, uuid: u128, menu: MenuRef) -> bool {
         let Some((window, count, _)) = self.menu_places_of(conn) else {
             return false;
         };
         let player = menu.fields().player;
         let mut open = self.places_bound(conn, player);
+        let initialize = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+            .is_some_and(|backed| !backed.initialized);
+        let mut observed = initialize.then(|| Vec::with_capacity(count));
+        let hidden = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.hub.guest(conn)?.menu.as_ref())
+            .filter(|open| open.window == window)
+            .map(|open| open.hidden.clone())
+            .unwrap_or_default();
         for n in 0..count {
             let Some(place) = self.native_menu_place(conn, window, n) else {
                 break;
@@ -350,9 +534,29 @@ impl Game<'_> {
                 open = false;
                 break;
             }
-            let stack = ItemPlace::MenuSlot { menu, slot: n }
-                .stack(host)
+            let api_stack = ItemPlace::MenuSlot { menu, slot: n }.stack(host);
+            if hidden.contains(&n) {
+                if let Some(stacks) = &mut observed {
+                    stacks.push(api_stack);
+                }
+                if let Some(lan) = self.lan.as_mut()
+                    && let Some(index) = lan.hub.guests.connection_index(conn)
+                    && let Some(shown) = lan
+                        .hub
+                        .guests
+                        .native_menu_mut(index)
+                        .and_then(|m| m.get_mut(n))
+                {
+                    *shown = None;
+                }
+                continue;
+            }
+            let stack = api_stack
+                .as_ref()
                 .and_then(|stack| stack.try_into_engine(self.items()).ok());
+            if let Some(stacks) = &mut observed {
+                stacks.push(api_stack);
+            }
             let Some(lan) = self.lan.as_mut() else {
                 return false;
             };
@@ -369,25 +573,151 @@ impl Game<'_> {
         if !open {
             self.forget_menu_places(conn);
             self.close_menu(uuid);
+            return false;
         }
-        open
+        if let Some(backed) = self
+            .lan
+            .as_mut()
+            .and_then(|lan| lan.menus.get_mut(&conn)?.slot_places.as_mut())
+            .filter(|backed| backed.window == window)
+        {
+            if let Some(stacks) = observed {
+                backed.last_stacks = stacks;
+            }
+            backed.initialized = true;
+        }
+        true
     }
 
-    /// The storage-change notice: an `ItemPlace` write to `place`, if it is a place of a player
-    /// whose open menu a mod backed (their hand or inventory, a container held there, their
-    /// menu's slots), queues one look at that menu's places for after the write
+    /// Reads the current mod-API stacks for backed slots `0..count` of `menu`.
+    fn read_backed_stacks(
+        &mut self,
+        menu: MenuRef,
+        count: usize,
+    ) -> Vec<Option<mod_api::ItemStack>> {
+        let host: &mut dyn ServerHost = self;
+        (0..count)
+            .map(|slot| ItemPlace::MenuSlot { menu, slot }.stack(host))
+            .collect()
+    }
+
+    /// One batch per root commit, before any storage becomes final. A queued mirror
+    /// update may cover several commits, so it cannot serve as the notification boundary.
+    pub(in crate::game) fn validate_menu_changes(&mut self, tx: &Transaction) -> bool {
+        if !mod_api::__private::has_part_hook(HookId::MenuSlotChanged) {
+            return true;
+        }
+        let Some(lan) = &self.lan else {
+            return true;
+        };
+        let mut menus: Vec<_> = lan
+            .menus
+            .iter()
+            .filter_map(|(&conn, state)| {
+                let backed = state.slot_places.as_ref()?;
+                let guest = lan.hub.guest(conn)?;
+                let open = guest.menu.as_ref()?;
+                (backed.initialized
+                    && backed.window == open.window
+                    && mod_api::__private::menu_listens(HookId::MenuSlotChanged, &open.registry_id))
+                .then_some((conn, guest.uuid, open.window, open.size, backed.places.len()))
+            })
+            .collect();
+        menus.sort_unstable_by_key(|&(conn, ..)| conn);
+        let mut accepted = Vec::new();
+        for (conn, uuid, window, size, count) in menus {
+            let Some(menu) = self.menu(uuid, window) else {
+                continue;
+            };
+            if !self.places_bound(conn, menu.fields().player) {
+                continue;
+            }
+            let mut main = self.read_backed_stacks(menu, count);
+            let Some(lan) = &self.lan else {
+                return false;
+            };
+            let Some(backed) = lan.menus.get(&conn).and_then(|m| m.slot_places.as_ref()) else {
+                return false;
+            };
+            let changes = diff_input_changes(&backed.last_stacks, &main, &backed.take_only);
+            if changes.is_empty() {
+                continue;
+            }
+            main.extend((count..size).map(|slot| ItemPlace::MenuSlot { menu, slot }.stack(self)));
+            let Some(open) = self
+                .lan
+                .as_ref()
+                .and_then(|lan| lan.hub.guest(conn)?.menu.as_ref())
+            else {
+                return false;
+            };
+            let pos = open.pos.map(|(x, y, z)| [x, y, z]);
+            let context = MenuSlotContext::new(Some(uuid), pos, vec![main]);
+            let mut writes = Vec::new();
+            self.native_menu_slot_changed(mod_api::__private::MenuSlotChangedCall {
+                menu: &open.registry_id,
+                changes: &changes,
+                context: &context,
+                writes: &mut writes,
+            });
+            if !self.apply_menu_slot_writes(menu, count, tx, &writes) {
+                return false;
+            }
+            accepted.push((conn, menu, count));
+        }
+        // A later rejection rolls back earlier menus too. Acknowledge only after all
+        // listeners succeed, including any input replacements they requested.
+        for (conn, menu, count) in accepted {
+            let stacks = self.read_backed_stacks(menu, count);
+            if let Some(backed) = self
+                .lan
+                .as_mut()
+                .and_then(|lan| lan.menus.get_mut(&conn)?.slot_places.as_mut())
+            {
+                backed.last_stacks = stacks;
+            }
+            self.queue_menu_refresh(conn, menu.fields().player.uuid());
+        }
+        true
+    }
+
+    /// Validates and applies `writes` to backed slots `0..count` inside `tx`. Returns `false` if
+    /// any write targets an out-of-range slot, carries a zero-count or unconvertible stack, or is
+    /// refused/partially applied by the backing storage.
+    fn apply_menu_slot_writes(
+        &mut self,
+        menu: MenuRef,
+        count: usize,
+        tx: &Transaction,
+        writes: &[MenuSlotWrite],
+    ) -> bool {
+        for write in writes {
+            if write.slot >= count {
+                return false;
+            }
+            if let Some(ref stack) = write.stack
+                && (stack.count() == 0 || stack.try_into_engine(self.items()).is_err())
+            {
+                return false;
+            }
+            let Some(mod_api::MenuSlotBacking::Place(place)) = self.menu_slot_backing(menu, write.slot)
+            else {
+                return false;
+            };
+            if !replace_menu_storage(self, tx, menu.fields().player, place, write.stack.as_ref()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The storage-change notice: an `ItemPlace` write to `place`, if it affects an open backed
+    /// menu's storage (a player's hand, inventory, or menu slots, an entity's inventory or
+    /// equipment backing an `EntityItems` slot, or a mod place backing a `ModItem` slot), queues
+    /// one look at each affected menu's places for after the write
     /// (`NativeMenuEvent::PlacesChanged`). Any other write, and every write while no menu is
     /// backed, returns at the first checks.
     pub(super) fn notice_menu_place_write(&mut self, place: &ItemPlace) {
-        let mut root = place;
-        while let ItemPlace::Nested { parent, .. } = root {
-            root = &**parent;
-        }
-        let uuid = match root {
-            ItemPlace::PlayerHand { player, .. } | ItemPlace::PlayerSlot { player, .. } => *player,
-            ItemPlace::MenuSlot { menu, .. } => menu.fields().player.uuid(),
-            _ => return,
-        };
         if self
             .lan
             .as_ref()
@@ -395,9 +725,47 @@ impl Game<'_> {
         {
             return;
         }
-        let Some(conn) = self.native_conn(uuid) else {
-            return;
-        };
+        let root = unwrap_item_place_root(place);
+        match root {
+            ItemPlace::PlayerHand { player, .. } | ItemPlace::PlayerSlot { player, .. } => {
+                if let Some(conn) = self.native_conn(*player) {
+                    self.queue_menu_refresh(conn, *player);
+                }
+            }
+            ItemPlace::MenuSlot { menu, .. } => {
+                let uuid = menu.fields().player.uuid();
+                if let Some(conn) = self.native_conn(uuid) {
+                    self.queue_menu_refresh(conn, uuid);
+                }
+            }
+            ItemPlace::EntitySlot { .. }
+            | ItemPlace::Equipment { .. }
+            | ItemPlace::Mod { .. } => {
+                let Some(lan) = self.lan.as_ref() else {
+                    return;
+                };
+                let mut affected: Vec<(u32, u128)> = lan
+                    .menus
+                    .iter()
+                    .filter_map(|(&conn, state)| {
+                        let backed = state.slot_places.as_ref()?;
+                        if backed.noticed || !place_matches_backing(root, &backed.places) {
+                            return None;
+                        }
+                        let guest = lan.hub.guest(conn)?;
+                        Some((conn, guest.uuid))
+                    })
+                    .collect();
+                affected.sort_unstable_by_key(|&(conn, _)| conn);
+                for (conn, uuid) in affected {
+                    self.queue_menu_refresh(conn, uuid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn queue_menu_refresh(&mut self, conn: u32, uuid: u128) {
         let Some(lan) = self.lan.as_mut() else {
             return;
         };
@@ -416,13 +784,12 @@ impl Game<'_> {
             .push(NativeMenuEvent::PlacesChanged { uuid, window });
     }
 
-    /// A change notice taken (`NativeMenuEvent::PlacesChanged`): the backed menu's places looked
-    /// at again, or forgotten once that menu is no longer open.
+    /// A queued change refreshes only the client mirror, never the transaction baseline.
     pub(super) fn menu_places_changed(&mut self, uuid: u128, window: i32) {
         let Some(conn) = self.native_conn(uuid) else {
             return;
         };
-        let Some((backed_window, ..)) = self.menu_places_of(conn) else {
+        let Some((backed_window, _, _)) = self.menu_places_of(conn) else {
             return;
         };
         if let Some(backed) = self
@@ -435,12 +802,11 @@ impl Game<'_> {
         if backed_window != window {
             return;
         }
-        match self.menu(uuid, window) {
-            Some(menu) => {
-                self.refresh_menu_places(conn, uuid, menu);
-            }
-            None => self.forget_menu_places(conn),
-        }
+        let Some(menu) = self.menu(uuid, window) else {
+            self.forget_menu_places(conn);
+            return;
+        };
+        self.refresh_menu_places(conn, uuid, menu);
     }
 
     /// The menu `window` closed (`NativeMenuEvent::Closed`): its places end with it. Its
@@ -470,15 +836,18 @@ impl Game<'_> {
         let Some(conn) = self.native_conn(uuid) else {
             return false;
         };
-        let Some((backed_window, count, locked)) = self.menu_places_of(conn) else {
-            return false;
-        };
-        let Some(size) = self
+        let Some(open) = self
             .lan
             .as_ref()
-            .and_then(|lan| Some(lan.hub.guest(conn)?.menu.as_ref()?.size))
+            .and_then(|lan| lan.hub.guest(conn)?.menu.as_ref())
+            .filter(|open| open.window == window)
         else {
             return false;
+        };
+        let size = open.size;
+        let hidden = usize::try_from(slot).is_ok_and(|at| at < size && open.hidden.contains(&at));
+        let Some((backed_window, count, locked)) = self.menu_places_of(conn) else {
+            return hidden;
         };
         if backed_window != window {
             return false;
@@ -490,6 +859,11 @@ impl Game<'_> {
         let places: Vec<_> = (0..count)
             .filter_map(|n| self.native_menu_place(conn, window, n))
             .collect();
+        let take_only = self
+            .lan
+            .as_ref()
+            .and_then(|lan| lan.menus.get(&conn)?.slot_places.as_ref())
+            .map_or_else(Vec::new, |backed| backed.take_only.clone());
         if !self.places_bound(conn, player)
             || !places.into_iter().all(|place| place.resolves(self, player))
         {
@@ -500,6 +874,9 @@ impl Game<'_> {
         let Ok(at) = usize::try_from(slot) else {
             return false;
         };
+        if hidden {
+            return true;
+        }
         let pickup = mode == 0 && matches!(button, 0 | 1);
         if !(pickup || mode == 1) || (count..size).contains(&at) || at >= size + 36 {
             return false;
@@ -509,18 +886,16 @@ impl Game<'_> {
         // takes a mod place's backpack out of its place is undone, for the same reason.
         if inventory.is_none() || inventory != locked {
             let bound = self.mod_bound_of(conn);
+            let seal = self.transaction_open();
             let host: &mut dyn ServerHost = self;
-            let _ = host.transaction(|host, _| {
-                if pickup {
-                    click_pickup(host, menu, at, button == 1);
-                } else {
-                    click_quick_move(host, menu, at, size, count);
-                }
-                match mod_places_bound(host, &bound) {
-                    true => Ok(()),
-                    false => Err(()),
-                }
-            });
+            if pickup {
+                let is_result = at < count && take_only.get(at).copied().unwrap_or(false);
+                click_pickup(host, menu, at, button == 1, is_result);
+            } else {
+                click_quick_move(host, menu, at, size, count, &take_only);
+            }
+            let commit = mod_places_bound(self, &bound);
+            self.transaction_close(&seal, commit);
         }
         if self.refresh_menu_places(conn, uuid, menu)
             && let Some(lan) = self.lan.as_mut()
@@ -531,9 +906,67 @@ impl Game<'_> {
     }
 }
 
+/// Unwraps container nesting and access-mode wrappers to the underlying storage root.
+pub(super) fn unwrap_item_place_root(mut place: &ItemPlace) -> &ItemPlace {
+    loop {
+        match place {
+            ItemPlace::Nested { parent, .. }
+            | ItemPlace::Strict(parent)
+            | ItemPlace::OneByOne(parent)
+            | ItemPlace::InfiniteMaterials { inner: parent, .. } => place = &**parent,
+            _ => return place,
+        }
+    }
+}
+
+/// Whether a root `ItemPlace` write affects any of `places` via shared entity or mod storage.
+pub(super) fn place_matches_backing(root: &ItemPlace, places: &[MenuSlotPlace]) -> bool {
+    match root {
+        ItemPlace::EntitySlot { entity, .. } | ItemPlace::Equipment { entity, .. } => {
+            places.iter().any(|place| {
+                matches!(
+                    place.storage(),
+                    MenuSlotStorage::EntityItems { entity: e, .. } if e.id() == *entity
+                )
+            })
+        }
+        ItemPlace::Mod { provider, key } => places.iter().any(|place| {
+            matches!(
+                place.storage(),
+                MenuSlotStorage::ModItem { provider: p, key: k, .. }
+                    if p == *provider && k == *key
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Diffs `before` and `after` backed slots, skipping take-only result slots, in ascending slot
+/// order.
+pub(super) fn diff_input_changes(
+    before: &[Option<mod_api::ItemStack>],
+    after: &[Option<mod_api::ItemStack>],
+    take_only: &[bool],
+) -> Vec<MenuSlotChange> {
+    let mut changes = Vec::new();
+    for (slot, ((old, new), &is_result)) in before
+        .iter()
+        .zip(after.iter())
+        .zip(take_only.iter())
+        .enumerate()
+    {
+        if !is_result && old != new {
+            changes.push(MenuSlotChange::new(slot, old.clone(), new.clone()));
+        }
+    }
+    changes
+}
+
 /// `PICKUP` on menu slot `at`: an empty cursor takes all (or half, `right`) of the slot; a
-/// full one puts all (or one) in, or swaps with a slot of another item. All or nothing.
-fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool) {
+/// full one puts all (or one) in, or swaps with a slot of another item. A `take_only` result slot
+/// refuses placements and swaps, allowing only takes onto an empty or matching cursor. All or
+/// nothing.
+fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool, take_only: bool) {
     let cursor = menu.cursor();
     let at = ItemPlace::MenuSlot { menu, slot: at };
     let _ = host.transaction(|host, tx| {
@@ -549,6 +982,18 @@ fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool
                 false => Err(()),
             };
         };
+        if take_only {
+            // Take-only result slots refuse placement and swaps; taking onto a matching cursor
+            // stack is allowed when it fits, matching vanilla `AbstractContainerMenu.doClick`.
+            if at.resource(host).as_ref() == Some(&held) {
+                let have = at.amount(host);
+                let added = cursor.insert(host, tx, &held, have);
+                if added > 0 && at.extract(host, tx, &held, added) != added {
+                    return Err(());
+                }
+            }
+            return Ok(());
+        }
         let carried = cursor.amount(host);
         let put = at.insert(host, tx, &held, if right { 1 } else { carried });
         if put > 0 {
@@ -573,15 +1018,16 @@ fn click_pickup(host: &mut dyn ServerHost, menu: MenuRef, at: usize, right: bool
 }
 
 /// `QUICK_MOVE` on menu slot `at` of a menu of `size` container slots, `count` of them backed
-/// (`ChestMenu.quickMoveStack`): a container slot's stack goes to the inventory, hotbar end
-/// first; an inventory slot's into the backed slots in order. Onto matching stacks first, then
-/// into empty slots (`moveItemStackTo`), all or nothing.
+/// (`ChestMenu.quickMoveStack`): a container slot's stack (including a take-only result slot) goes
+/// to the inventory, hotbar end first; an inventory slot's into non-result backed slots in order.
+/// Onto matching stacks first, then into empty slots (`moveItemStackTo`), all or nothing.
 fn click_quick_move(
     host: &mut dyn ServerHost,
     menu: MenuRef,
     at: usize,
     size: usize,
     count: usize,
+    take_only: &[bool],
 ) {
     let from = ItemPlace::MenuSlot { menu, slot: at };
     let Some(resource) = from.resource(host) else {
@@ -603,6 +1049,9 @@ fn click_quick_move(
                 } else {
                     first + i
                 };
+                if !reverse && take_only.get(slot).copied().unwrap_or(false) {
+                    continue;
+                }
                 let to = ItemPlace::MenuSlot { menu, slot };
                 match to.resource(host) {
                     Some(here) if merge && here == resource => {}
@@ -623,8 +1072,8 @@ fn click_quick_move(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::native_entity_refs::tests::with_game as with_base_game;
+pub(super) mod tests {
+    pub(in crate::game) use super::super::native_entity_refs::tests::with_game as with_base_game;
     use super::super::native_item_places::tests::{guest, open_to_lan};
     use super::*;
     use horizon_client::items::ItemStack;
@@ -643,7 +1092,7 @@ mod tests {
 
     std::thread_local! {
         /// The box's slots, which a test shrinks (a mod's container sized by its own state).
-        static BOX_SIZE: std::cell::Cell<u32> = const { std::cell::Cell::new(27) };
+        pub(in crate::game) static BOX_SIZE: std::cell::Cell<u32> = const { std::cell::Cell::new(27) };
     }
 
     /// An accessory mod's back slots ([`ItemPlace::Mod`]): back slot `key` is kept in the
@@ -694,7 +1143,7 @@ mod tests {
 
     /// Guest 1 (UUID 123) holding a shulker box in hotbar slot 0 with 64 stone in inventory
     /// slot 9, and a 27-slot mod chest menu open: its window.
-    fn backpack_menu(game: &mut Game<'_>) -> i32 {
+    pub(in crate::game) fn backpack_menu(game: &mut Game<'_>) -> i32 {
         open_to_lan(game);
         let mut player = guest(1);
         player.selected = 0;
@@ -713,7 +1162,7 @@ mod tests {
         .unwrap()
     }
 
-    fn held_slot(n: usize) -> ItemPlace {
+    pub(in crate::game) fn held_slot(n: usize) -> ItemPlace {
         ItemPlace::Nested {
             parent: Box::new(ItemPlace::PlayerHand {
                 player: 123,
@@ -944,6 +1393,9 @@ mod tests {
             Some(MenuSlotPlaces {
                 window,
                 places: held_places(Hand::Main, 0..27),
+                take_only: vec![false; 27],
+                last_stacks: vec![None; 27],
+                initialized: false,
                 locked: Some(0),
                 held: [None, None],
                 mod_bound: Vec::new(),

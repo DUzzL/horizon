@@ -94,7 +94,7 @@ impl Game<'_> {
             .iter()
             .filter(|b| self.riding != Some(b.id) && order(b.id))
         {
-            let bb = b.bounds();
+            let bb = self.client_boat_bounds(b);
             if bounds.intersects(bb.inflate(area))
                 && super::super::boat_passengers::boat_pushes(bb, bounds, false)
                 && horizon_client::scoreboard::pushable_by(
@@ -152,7 +152,7 @@ impl Game<'_> {
         self.guardian_look_scratch = looks;
     }
     /// Humanoid held arm poses, once the tick has set equipment and use state.
-    pub(super) fn tick_remote_arm_poses_body(&mut self) {
+    pub(super) fn extract_remote_arm_poses_body(&mut self) {
         let items = world_items!(self);
         for i in 0..self.mobs.len() {
             let m = &self.mobs[i];
@@ -195,6 +195,44 @@ impl Game<'_> {
         }
     }
     pub(super) fn tick_remote_entities_body(&mut self, running: bool) {
+        // Advance each tracked entity's client-side `Entity.tickCount` before any
+        // entity/player tick hooks (`Entity.commonTick`). When the level is frozen
+        // (`!running`), only players and entities carrying a player advance
+        // (`TickRateManager.isEntityFrozen`).
+        let frozen_unfrozen: std::collections::HashSet<i32> = if running {
+            Default::default()
+        } else {
+            let mut unfrozen = std::collections::HashSet::new();
+            if let Some(r) = self.remote.as_ref() {
+                // The visited set also terminates cycles and shared vehicle chains.
+                for id in r
+                    .level_players
+                    .keys()
+                    .copied()
+                    .chain(self.riding.map(|v| v as i32))
+                {
+                    let mut current = Some(id);
+                    while let Some(id) = current {
+                        if !unfrozen.insert(id) {
+                            break;
+                        }
+                        current = r
+                            .entities
+                            .get(&id)
+                            .and_then(|t| t.vehicle)
+                            .map(|v| v as i32);
+                    }
+                }
+            }
+            unfrozen
+        };
+        if let Some(r) = self.remote.as_mut() {
+            for (&id, tracked) in r.entities.iter_mut() {
+                if running || frozen_unfrozen.contains(&id) {
+                    tracked.tick_count = tracked.tick_count.wrapping_add(1);
+                }
+            }
+        }
         if running {
             self.tick_text_displays();
             self.tick_remote_ominous_item_spawners();
@@ -255,6 +293,7 @@ impl Game<'_> {
                 let was = m.fluids.in_water;
                 let first = m.first_tick;
                 m.fluids = fluids;
+                m.clear_fluid_measure();
                 // Entity.doWaterSplashEffect on the client copy. Particles
                 // only: ClientLevel draws addParticle, and playSeededSound
                 // drops Entity.playSound (the server broadcasts that).
@@ -521,6 +560,20 @@ impl Game<'_> {
                     | horizon_client::mobs::Species::ElderGuardian
             ) {
                 horizon_client::mobs::guardian::client_tick(m);
+                // `Guardian.aiStep`'s client flop: a local sound the server
+                // never sends, made here from the synced velocity.
+                let below = horizon_core::position::BlockPos::new(
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32 - 1,
+                    m.position.z.floor() as i32,
+                );
+                let can_stand = horizon_client::collisions::projectile_can_stand_on(
+                    &self.world,
+                    self.collision,
+                    below,
+                    m.position.y,
+                );
+                horizon_client::mobs::guardian::client_flop(m, can_stand, &mut mob_fx);
             }
             // PolarBear.tick: the stand animation follows the synched flag.
             if m.species() == horizon_client::mobs::Species::PolarBear {
@@ -615,33 +668,34 @@ impl Game<'_> {
                 horizon_client::mobs::parrot::flap(m);
             }
             // LivingEntity.updatingUsingItem: the ticks the item has been
-            // used before this one. Another player's use particles; a mob's
-            // drawn bow only needs the count (its pull follows it).
+            // used before this one, for the use crumbs of every living copy
+            // (a drawn bow has no consumable crumbs; its pull follows it).
             if player {
                 // AvatarRenderer.getArmPose: the used item's use animation
                 // poses the arm.
                 m.extra.use_animation = animation;
             }
             if m.extra.using_item > 0 {
-                if player {
-                    let item = if m.extra.using_off_hand {
-                        m.extra.slot_stack(horizon_items::equipment::OFFHAND)
-                    } else {
-                        m.extra.slot_stack(horizon_items::equipment::MAINHAND)
-                    }
-                    .map(|s| s.item.clone());
-                    if let Some(item) = item {
-                        let eye = m.eye_height();
-                        let at = [m.position.x, m.position.y, m.position.z];
-                        using.push((
-                            item,
-                            m.extra.using_item as u32 - 1,
-                            at,
-                            eye,
-                            m.head_pitch,
-                            m.yaw,
-                        ));
-                    }
+                // `LivingEntity.updateUsingItem` on a client draws the use
+                // crumbs for every living copy, a wandering trader's drink
+                // included; the server's copies are host-window only.
+                let stack = if m.extra.using_off_hand {
+                    m.extra.slot_stack(horizon_items::equipment::OFFHAND)
+                } else {
+                    m.extra.slot_stack(horizon_items::equipment::MAINHAND)
+                }
+                .cloned();
+                if let Some(stack) = stack {
+                    let eye = m.eye_height();
+                    let at = [m.position.x, m.position.y, m.position.z];
+                    using.push((
+                        stack,
+                        m.extra.using_item as u32 - 1,
+                        at,
+                        eye,
+                        m.head_pitch,
+                        m.yaw,
+                    ));
                 }
                 m.extra.using_item += 1;
             }
@@ -716,12 +770,16 @@ impl Game<'_> {
             }
             let section_id = m.id;
             let section_to = m.position;
+            self.native_client_mob_size_at(i);
             if let Some(player) = player_ref {
                 self.native_player_tick_post(mod_api::__private::PlayerTickPostCall { player });
             }
             if section_from != section_to {
                 self.remote_entity_section_step(section_id, section_from, section_to);
             }
+        }
+        if running {
+            self.native_client_armor_stand_sizes();
         }
         // ExperienceOrb.tick runs on a client too (all but the merges and the
         // push out of a block, which are the server's): gravity, buoyancy,
@@ -814,8 +872,8 @@ impl Game<'_> {
             r.tick_standings = standings;
             r.tick_water_fx = mob_fx;
         }
-        for (item, ticks, at, eye, pitch, yaw) in using {
-            self.remote_player_eating(&item, ticks, at, eye, pitch, yaw);
+        for (stack, ticks, at, eye, pitch, yaw) in using {
+            self.remote_player_eating(&stack, ticks, at, eye, pitch, yaw);
         }
         // ClientLevel.tick: the sky flash fades in a frozen level too.
         self.flash = self.flash.saturating_sub(1);
@@ -882,6 +940,9 @@ impl Game<'_> {
                 },
             );
             self.tick_remote_projectiles(&mut step);
+            if let Some(r) = self.remote.as_mut() {
+                r.general_entities.tick(&mut lerps);
+            }
             // LightningBolt.tick on a client.
             self.tick_bolts();
         }

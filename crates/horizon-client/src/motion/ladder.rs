@@ -2,6 +2,7 @@
 //! that block is a ladder (`native_is_ladder`, in `motion`) and on whether the block under an open
 //! trapdoor makes it one (`native_makes_open_trapdoor_above_climbable`).
 use super::*;
+use horizon_world::living_air::ClimbMotion;
 
 /// Whether an open trapdoor above a block climbs like a ladder
 /// (`IBlockExtension.makesOpenTrapdoorAboveClimbable`, which `LivingEntity.onClimbable` asks of
@@ -150,6 +151,24 @@ impl LivingAirWorld for MotionWorld<'_, '_, '_> {
                     .cached_shapes()
                     .is_scaffolding_collision(state),
         )
+    }
+    /// Vanilla's climbing numbers, which a native mod may replace (`gameplay_knobs::climb_motion`), or
+    /// replace with the player's state in view (`gameplay_knobs::climb_motion_in`).
+    fn climb_motion(&mut self) -> Result<ClimbMotion> {
+        let p = &self.player;
+        let context = crate::gameplay_knobs::ClimbContext {
+            pitch: p.pitch,
+            velocity_y: p.velocity.y,
+            on_ground: p.ground.on_ground,
+            shift_key_down: p.shift_key_down,
+            forward_impulse: p.applied_input[1],
+            strafe_impulse: p.applied_input[0],
+            client_side: p.client_side,
+        };
+        Ok(crate::gameplay_knobs::climb_motion_in(
+            ClimbMotion::VANILLA,
+            &context,
+        ))
     }
     fn suppressing_ladder_slide(&mut self) -> Result<bool> {
         Ok(self.player.shift_key_down && !(self.player.client_side && self.player.flying))

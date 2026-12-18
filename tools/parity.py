@@ -10,9 +10,12 @@
     python3 tools/parity.py --changed-files F       # the same, for paths listed in F (a copy without Git history)
     python3 tools/parity.py --list          # what would run, without running it
     python3 tools/parity.py --status        # last result of every harness
+    python3 tools/parity.py --deep          # the deep tier only: slow, exhaustive harnesses
 
 Harnesses in parity_hosts.json's "named_only" run only when named or with --all
-(the nightly audit): no automatic selection picks them.
+(the nightly audit): no automatic selection picks them. A harness declaring
+PARITY_TIER = "deep" is the same, except that --deep runs every deep harness:
+the per-pull-request gate stays fast, and the deep tier runs nightly or on demand.
 
 Each harness runs unmodified, in parallel, under a tracer that records what it
 read: its Python modules, Java oracle sources, other repository files, and the
@@ -28,16 +31,18 @@ fresh rerun passes, the harness stops reusing oracle results next time, but
 the failure still stands. --all and --fresh never reuse them. The summary says
 what the shim did with each Java call: replayed, or run and why.
 
-A harness listed in parity_hosts.json's "known_flaky" (each with its reason)
-that fails is recorded as failed at once and runs once more from scratch as a
-diagnostic. Every diagnostic rerun is printed as a RETRIED line in the summary
-and in the CI job's summary, while the recorded result remains failed. Fix the
-cause, then take the harness off the list: nothing else gets this retry.
+A harness with a "known-flaky" entry in the differences registry
+(tools/differences/, each with its reason) that fails is recorded as failed
+at once and runs once more from scratch as a diagnostic. Every diagnostic
+rerun is printed as a RETRIED line in the summary and in the CI job's
+summary, while the recorded result remains failed. Fix the cause, then take
+the entry off: nothing else gets this retry. One that passes here without
+its retry is reported as stale.
 
-A harness or shard (datafix#2) listed in parity_hosts.json's "known_failing"
-("#issue: what differs") runs and reports as usual, but its failure, of any kind,
-doesn't fail the run: parity-main and the Nightly stop only for new failures
-(docs/parity-workflow.md).
+A harness or shard (datafix#2) with a "known-failing" registry entry
+("#issue: what differs") runs and reports as usual, but its failure, of any
+kind, doesn't fail the run: parity-main and the Nightly stop only for new
+failures (docs/parity-workflow.md). One that passes here is reported stale.
 
 Harness probes build into .local/parity-target with release optimisations but
 without LTO and with 16 codegen units (`PROFILE` below), which builds in
@@ -71,12 +76,14 @@ import threading
 import time
 
 try:
+    from . import parity_differences
     from . import parity_reach
     from . import compile_lock
     from . import fast_bins
     from . import file_lock
     from . import process_tree
 except ImportError:
+    import parity_differences
     import parity_reach
     import compile_lock
     import fast_bins
@@ -110,25 +117,27 @@ FAILURE_TAILS, FAILURE_TAIL_LINES = 10, 30  # the summary prints the end of the 
 
 
 def harness_settings(path):
-    """PARITY_SHARDS, PARITY_RUST_SCOPE and PARITY_MANUAL, read from a harness's source without running it."""
+    """PARITY_SHARDS, PARITY_RUST_SCOPE, PARITY_MANUAL and PARITY_TIER, read from a harness's source without running it."""
     import ast
     text = Path(path).read_text(encoding="utf-8")
     settings = {}
     if "PARITY_" in text:
         for node in ast.parse(text).body:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
-                    and node.targets[0].id in ("PARITY_SHARDS", "PARITY_RUST_SCOPE", "PARITY_MANUAL"):
+                    and node.targets[0].id in ("PARITY_SHARDS", "PARITY_RUST_SCOPE", "PARITY_MANUAL", "PARITY_TIER"):
                 settings[node.targets[0].id] = ast.literal_eval(node.value)
     return settings
 
 
 SHARDS = {}  # "datafix#2" -> "2/8": the share of a sharded harness each entry runs (PARITY_SHARD)
 MANUAL = {}  # "guest_close_event" -> how to run it: a proof script that needs arguments, which no run starts
+TIERS = {}  # "deep_tick" -> "deep": a harness too slow for the per-pull-request gate (PARITY_TIER)
 
 
 def harnesses():
     """Harness names and scripts. A harness declaring PARITY_SHARDS = N runs as N entries, NAME#1 to NAME#N.
-    A script declaring PARITY_MANUAL = "<how to run it>" is a proof run by hand with arguments: left out (MANUAL)."""
+    A script declaring PARITY_MANUAL = "<how to run it>" is a proof run by hand with arguments: left out (MANUAL).
+    A harness declaring PARITY_TIER = "deep" is recorded in TIERS: it runs only when named, with --deep or with --all."""
     found = {}
     for path in sorted((ROOT / "tools").glob("test_*_parity.py")):
         name = path.name[len("test_"):-len("_parity.py")]
@@ -136,6 +145,8 @@ def harnesses():
         if settings.get("PARITY_MANUAL"):
             MANUAL[name] = settings["PARITY_MANUAL"]
             continue
+        if settings.get("PARITY_TIER"):
+            TIERS[name] = settings["PARITY_TIER"]
         count = settings.get("PARITY_SHARDS", 1)
         if count > 1:
             for index in range(1, count + 1):
@@ -1759,9 +1770,9 @@ def keep_first_log(label):
 def run(selected, state, hasher, environment_digest, executors, reuse_oracles, rounds=None, known_flaky=None):
     """Run the selected harnesses on the executors. rounds: how many times each must run (default once); its runs
     must agree, and a harness that both passes and fails is reported as flaky and recorded as failing.
-    known_flaky ({name: reason}, tools/parity_hosts.json): a harness listed there that fails its single round is
-    recorded as failed at once and runs once more from scratch as a diagnostic; its record keeps `retried` and
-    `retry_status` (the first run's log is kept beside its own)."""
+    known_flaky ({name: reason}, the differences registry's known-flaky entries): such a harness that fails its
+    single round is recorded as failed at once and runs once more, from scratch, as a diagnostic; its record keeps
+    `retried` and `retry_status` (the first run's log is kept beside its own)."""
     records = state["harnesses"]
     rounds = rounds or {}
     known_flaky = known_flaky or {}
@@ -2261,18 +2272,25 @@ def platform_skips(config, host=None):
     return skips
 
 
-def known_flaky(config):
-    """Harnesses tools/parity_hosts.json lists as failing now and then for a cause not fixed yet: one that fails
-    stays failed and runs once more as a diagnostic, reported as RETRIED. {name: reason}"""
-    return dict(config.get("known_flaky", {}))
+def known_flaky(config=None):
+    """Harnesses with a known-flaky entry in the differences registry (tools/differences/) -- failing now and then
+    for a cause not fixed yet: one that fails stays failed and runs once more as a diagnostic, reported as RETRIED.
+    {name: reason}. A config still carrying the old "known_flaky" list (a caller's own, in tests) wins."""
+    if config is not None and "known_flaky" in config:
+        return dict(config["known_flaky"])
+    return parity_differences.harness_reasons("known-flaky")
 
 
-def known_failing(config):
-    """Harnesses tools/parity_hosts.json lists as failing on main until their issue is fixed ({name: "#issue: why"}):
-    they still run and report, but their failure doesn't fail the run, so main's parity-main and the Nightly it gates
-    stay held only by new failures. Without this, one regression on main kept every later parity-main red, each run
-    rechecked every merge since the last green one, and no Nightly shipped for days (2026-11-15 to 11-17)."""
-    return dict(config.get("known_failing", {}))
+def known_failing(config=None):
+    """Harnesses with a known-failing entry in the differences registry (tools/differences/) -- failing on main
+    until their issue is fixed ({name: "#issue: why"}): they still run and report, but their failure doesn't fail
+    the run, so main's parity-main and the Nightly it gates stay held only by new failures. Without this, one
+    regression on main kept every later parity-main red, each run rechecked every merge since the last green one,
+    and no Nightly shipped for days (2026-11-15 to 11-17). A config still carrying the old "known_failing" list
+    (a caller's own, in tests) wins."""
+    if config is not None and "known_failing" in config:
+        return dict(config["known_failing"])
+    return parity_differences.harness_reasons("known-failing")
 
 
 def known_entry(name, known):
@@ -2297,14 +2315,35 @@ def report_known_failing(again, passed, known):
     """Say which known failing harnesses failed again, and which passed here, here and in the CI job's summary."""
     lines = [f"KNOWN FAILING {name}: failed again, not counted ({known[known_entry(name, known)]})" for name in again]
     # A run of some shards only can pass an entry whose other shards still fail: parity-main's full run decides.
-    lines += [f"KNOWN FAILING {name} passed here: once parity-main passes it too, take it off "
-              f"tools/parity_hosts.json's known_failing ({known[name]})" for name in passed]
+    lines += [f"KNOWN FAILING {name} passed here: stale once parity-main passes it too, take its entry off "
+              f"the differences registry in tools/differences/ ({known[name]})" for name in passed]
     for line in lines:
         print(line, flush=True)
     if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Known failing harnesses (tools/parity_hosts.json)\n" +
+            summary.write("### Known failing harnesses (the differences registry)\n" +
                           "".join(f"- {line}\n" for line in lines))
+
+
+def report_flaky_passed(results, flaky):
+    """Say which known-flaky harnesses passed here without needing their retry: stale candidates, here and in
+    the CI job's summary. A flaky harness passes without a retry now and then, so one pass here is not proof:
+    the line says to take the entry off only if it keeps passing (the scorer's stale rule for the kind)."""
+    passed = sorted({base_name(name) for name, record in results.items()
+                     if record["status"] == "pass" and not record.get("retried")
+                     and base_name(name) in flaky}
+                    - {base_name(name) for name, record in results.items()
+                       if (record["status"] != "pass" or record.get("retried"))
+                       and base_name(name) in flaky})
+    lines = [f"KNOWN FLAKY {name} passed here without a retry: stale if it keeps passing, take its entry off "
+             f"the differences registry in tools/differences/ ({flaky[name]})" for name in passed]
+    for line in lines:
+        print(line, flush=True)
+    if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write("### Known flaky harnesses that passed here (the differences registry)\n" +
+                          "".join(f"- {line}\n" for line in lines))
+    return passed
 
 
 def solo_harnesses(config):
@@ -2326,6 +2365,20 @@ def named_only(config):
     """Harnesses tools/parity_hosts.json keeps out of every automatic selection (--changed, --failed, the default,
     --flake-check): they run only when named or with --all, the nightly audit. {name: reason}"""
     return dict(config.get("named_only", {}))
+
+
+def keep_deep(chosen, explicit, deep):
+    """Split a selection into what runs now and the deep-tier harnesses left out, as (kept, left).
+
+    A harness declaring PARITY_TIER = "deep" is too slow for the per-pull-request gate, so the default,
+    --changed, --failed and --flake-check selections leave it out: it runs when named (explicit), with
+    --deep (every deep harness) or with --all (the nightly audit)."""
+    if explicit or deep:
+        return chosen, []
+    kept, left = [], []
+    for name in chosen:
+        (left if TIERS.get(base_name(name)) == "deep" else kept).append(name)
+    return kept, left
 
 
 def report_retries(results, flaky):
@@ -2430,6 +2483,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("names", nargs="*", help="harness names, e.g. food or block_update")
     parser.add_argument("--all", action="store_true", help="run every harness from scratch, ignoring earlier passes")
+    parser.add_argument("--deep", action="store_true", help="run every deep-tier harness (PARITY_TIER = \"deep\" in the script), "
+                        "the slow exhaustive tests the per-pull-request gate leaves out")
     parser.add_argument("--exclude", action="append", default=[], help="exclude a harness and its shards")
     parser.add_argument("--fresh", action="store_true", help="run the vanilla oracles even if their inputs are unchanged")
     parser.add_argument("--failed", action="store_true", help="rerun the harnesses that failed last time")
@@ -2479,6 +2534,12 @@ def main():
         return 0
     if args.names:
         chosen = args.names
+    elif args.deep:
+        chosen = [name for name in found if TIERS.get(base_name(name)) == "deep"]
+        if not chosen:
+            print("No deep-tier harnesses.", flush=True)
+            finished_run([])
+            return 0
     elif args.all:
         chosen = list(found)
     elif args.failed:
@@ -2509,6 +2570,9 @@ def main():
     else:
         chosen = [name for name in found if stale(name, state, hasher, environment)]
     chosen = [name for name in chosen if base_name(name) not in args.exclude]
+    chosen, deep_left = keep_deep(chosen, explicit=bool(args.names or args.all), deep=args.deep)
+    for name in deep_left:
+        print(f"not selected (deep tier: runs with --deep, when named, and nightly): {name}", flush=True)
     skips = platform_skips(host_config())
     for name in [name for name in chosen if base_name(name) in skips and not args.names]:
         print(f"skipped on {HOST} ({sys.platform}): {name}: {skips[base_name(name)]}", flush=True)
@@ -2520,7 +2584,8 @@ def main():
     rounds = {name: args.repeat for name in chosen} if args.repeat > 1 else {}
     if args.flake_check:
         changed = {name for name in changed_harnesses(found, records, args.flake_check)
-                   if base_name(name) not in manual and base_name(name) not in args.exclude}
+                   if base_name(name) not in manual and base_name(name) not in args.exclude
+                   and TIERS.get(base_name(name)) != "deep"}
         for name in sorted(changed):
             # A pass counts for a changed harness only if it held over enough runs.
             if name not in chosen and records.get(name, {}).get("rounds", 1) < args.flake_rounds:
@@ -2604,6 +2669,7 @@ def main():
     finished_run(failed)
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed in {elapsed / 60:.1f} min.")
     report_retries(results, known_flaky(config))
+    report_flaky_passed(results, known_flaky(config))
     report_decisions(local.decisions if local else None)
     known = known_failing(config)
     blocking, again, passed = split_known_failing(results, known)

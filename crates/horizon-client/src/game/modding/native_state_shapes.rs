@@ -8,46 +8,95 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_world::{
-    collision_context::CollisionContext, entity_obstruction::shape_meets_box,
-    registry::BlockStateId,
+    block_collision::BlockCollisionRegistry, collision_context::CollisionContext,
+    entity_obstruction::shape_meets_box, registry::BlockStateId,
 };
 use mod_api::{BlockShapeKind, LevelReadError, LevelRef};
 
+pub(super) fn loaded_collision_boxes(
+    world: &World,
+    collision: &BlockCollisionRegistry<'_>,
+    pos @ [x, y, z]: [i32; 3],
+) -> Option<Vec<[f64; 6]>> {
+    world
+        .is_loaded_at(x, y, z)
+        .then(|| collision_boxes(world, collision, world.block(x, y, z), pos))
+}
+
+/// Block-local collision boxes for `state` at `pos` with an empty collision context.
+/// Shared by `LevelRef::block_shape` (collision) and `LevelHost::collision_shape`.
+pub(super) fn collision_boxes(
+    world: &World,
+    collision: &BlockCollisionRegistry<'_>,
+    state: BlockStateId,
+    pos: [i32; 3],
+) -> Vec<[f64; 6]> {
+    let mut scene = SceneCollisions {
+        world,
+        binding: collision,
+        subject: None,
+    };
+    collision
+        .collision_shape_with_context(
+            &mut scene,
+            state,
+            BlockPos::new(pos[0], pos[1], pos[2]),
+            &CollisionContext::empty(false),
+        )
+        .map(|shape| super::native_block_state_reads::voxel_shape_boxes(&shape))
+        .unwrap_or_default()
+}
+
 impl Game<'_> {
     /// The same outline traversal without allocating a box list.
-    pub(super) fn outline_boxes_iter(
-        &self,
+    pub(super) fn outline_boxes_iter<'s>(
+        &'s self,
+        world: &'s World,
         state: BlockStateId,
         anims: &horizon_client::block_entity_anim::BlockEntityAnims,
         pos: [i32; 3],
         player_context: bool,
-    ) -> impl Iterator<Item = [f64; 6]> + '_ {
-        let declared = self.collision.cached_shapes().context_outline_shape(
-            state,
-            if player_context {
-                self.outline_context_kind()
-            } else {
-                horizon_world::collision_context::EntityContextKind::Other
-            },
-        );
-        let context = declared
+    ) -> impl Iterator<Item = [f64; 6]> + 's {
+        // What its block entity published for a `shapes_from_block_entity` block comes first, as
+        // built (a box empty on an axis is no box), exactly where it was published: the template's
+        // random offset is the declared shape's, not this.
+        let published = self
+            .published_shapes_in(world, state, pos)
+            .map(|p| p.outline_shape());
+        let declared = published
             .is_none()
+            .then(|| {
+                self.collision.cached_shapes().context_outline_shape(
+                    state,
+                    if player_context {
+                        self.outline_context_kind()
+                    } else {
+                        horizon_world::collision_context::EntityContextKind::Other
+                    },
+                )
+            })
+            .flatten();
+        let context = (declared.is_none() && published.is_none())
             .then(|| self.context_outline(pos, state, player_context, anims))
             .flatten();
         let f = self.res.facts().get(state);
-        let o = perspective::outline_offset(
-            &self.pack.context.tables,
-            state,
-            pos[0],
-            pos[2],
-            f.outline_offset,
-        );
+        let o = if published.is_some() {
+            [0.0; 3]
+        } else {
+            perspective::outline_offset(
+                &self.pack.context.tables,
+                state,
+                pos[0],
+                pos[2],
+                f.outline_offset,
+            )
+        };
         let base = [
             f64::from(pos[0]) + o[0],
             f64::from(pos[1]) + o[1],
             f64::from(pos[2]) + o[2],
         ];
-        let boxes = if context.is_some() || declared.is_some() {
+        let boxes = if published.is_some() || context.is_some() || declared.is_some() {
             &[][..]
         } else {
             &f.outline[..]
@@ -58,6 +107,7 @@ impl Game<'_> {
             .chain(
                 declared
                     .into_iter()
+                    .chain(published)
                     .flat_map(|shape| shape.boxes())
                     .map(move |b| {
                         let min = b.min_position();
@@ -73,6 +123,32 @@ impl Game<'_> {
             )
     }
 
+    /// The shapes the block entity at `pos` in the active level published for `state`'s block,
+    /// when that block takes its shapes from its block entity and it published some.
+    pub(in crate::game) fn published_shapes(
+        &self,
+        state: BlockStateId,
+        pos: [i32; 3],
+    ) -> Option<&horizon_client::containers::PublishedShapes> {
+        self.published_shapes_in(&self.world, state, pos)
+    }
+
+    /// [`Self::published_shapes`] in `world`, a parked level's as well.
+    pub(in crate::game) fn published_shapes_in<'w>(
+        &self,
+        world: &'w World,
+        state: BlockStateId,
+        [x, y, z]: [i32; 3],
+    ) -> Option<&'w horizon_client::containers::PublishedShapes> {
+        if !self.collision.has_block_entity_shapes(state) {
+            return None;
+        }
+        match world.block_entities.get(&(x, y, z))? {
+            horizon_client::containers::BlockEntity::Mod(entity) => entity.shapes(),
+            _ => None,
+        }
+    }
+
     pub(super) fn state_shape_boxes(
         &self,
         world: &World,
@@ -83,24 +159,47 @@ impl Game<'_> {
     ) -> Vec<[f64; 6]> {
         match kind {
             BlockShapeKind::Outline => self
-                .outline_boxes_iter(state, anims, pos, false)
+                .outline_boxes_iter(world, state, anims, pos, false)
                 .map(|bounds| std::array::from_fn(|i| bounds[i] - f64::from(pos[i % 3])))
                 .collect(),
-            BlockShapeKind::Collision => {
-                let mut scene = SceneCollisions {
-                    world,
-                    binding: self.collision,
-                    subject: None,
-                };
-                self.collision
-                    .collision_shape_with_context(
-                        &mut scene,
-                        state,
-                        BlockPos::new(pos[0], pos[1], pos[2]),
-                        &CollisionContext::empty(false),
-                    )
-                    .map(|shape| super::native_block_state_reads::voxel_shape_boxes(&shape))
-                    .unwrap_or_default()
+            BlockShapeKind::Collision => collision_boxes(world, self.collision, state, pos),
+            BlockShapeKind::Visual => {
+                match horizon_client::mobs::visual_shape(self.res.facts(), state) {
+                    horizon_client::mobs::VisualShape::Empty => Vec::new(),
+                    horizon_client::mobs::VisualShape::Block => {
+                        vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]
+                    }
+                    // The boxes `getVisualShape` supplies, with the outline
+                    // offset: the empty-context query must not pick up an
+                    // actual-entity (`Other`) outline override the way the
+                    // Outline kind's traversal can.
+                    horizon_client::mobs::VisualShape::Outline(boxes) => {
+                        let f = self.res.facts().get(state);
+                        let o = perspective::outline_offset(
+                            &self.pack.context.tables,
+                            state,
+                            pos[0],
+                            pos[2],
+                            f.outline_offset,
+                        );
+                        boxes
+                            .iter()
+                            .map(|b| {
+                                [
+                                    b[0] + o[0],
+                                    b[1] + o[1],
+                                    b[2] + o[2],
+                                    b[3] + o[0],
+                                    b[4] + o[1],
+                                    b[5] + o[2],
+                                ]
+                            })
+                            .collect()
+                    }
+                    horizon_client::mobs::VisualShape::Collision => {
+                        self.state_shape_boxes(world, anims, state, pos, BlockShapeKind::Collision)
+                    }
+                }
             }
             _ => unreachable!("BlockShapeKind: unhandled variant"),
         }

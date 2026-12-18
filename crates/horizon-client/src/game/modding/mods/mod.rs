@@ -41,8 +41,11 @@ fn read_contents(
                         let Some((path, manifest, declared)) = requests.get(index) else {
                             return done;
                         };
-                        let content =
-                            horizon_mod_package::Content::read_declaring(path, manifest, declared);
+                        let content = if manifest.builtin && path.as_os_str().is_empty() {
+                            Ok(horizon_mod_package::Content::declared(&manifest.id))
+                        } else {
+                            horizon_mod_package::Content::read_declaring(path, manifest, declared)
+                        };
                         if declared.is_empty()
                             && let Ok(content) = &content
                         {
@@ -82,6 +85,11 @@ pub(super) struct ModsState {
         Arc<std::sync::OnceLock<Result<crate::game::load_conditions::ConditionTable, String>>>,
     pub(super) profession_declarations:
         Arc<std::sync::OnceLock<Vec<(String, mod_api::ProfessionDefinition)>>>,
+    pub(super) villager_type_declarations:
+        Arc<std::sync::OnceLock<Vec<(String, mod_api::VillagerTypeDefinition)>>>,
+    pub(super) villager_types: Arc<
+        std::sync::OnceLock<Result<Arc<horizon_client::mobs::villager_types::Registry>, String>>,
+    >,
     /// Saved switches gate the first data inventory while registration keeps
     /// its existing startup ordering. Runtime dispatch owns later switches.
     pub(super) code_switches: Option<Arc<CodeSwitches>>,
@@ -379,7 +387,7 @@ fn native_declared() -> std::borrow::Cow<'static, NativeDeclared> {
                     .ok()
             })
             .collect();
-        let mut items: Vec<horizon_mod_package::content::Item> = items
+        let items: Vec<horizon_mod_package::content::Item> = items
             .iter()
             .filter_map(|v| {
                 v.try_into_engine(&())
@@ -410,7 +418,6 @@ fn native_declared() -> std::borrow::Cow<'static, NativeDeclared> {
             .map(|draft| draft.try_into_engine(&()).unwrap())
             .collect();
         blocks.extend(fluids.iter().filter_map(|f| f.world_block()));
-        items.extend(fluids.iter().filter_map(|f| f.world_bucket()));
         NativeDeclared {
             errors,
             blocks,
@@ -887,13 +894,21 @@ pub(super) fn content_overlay(
     .map_err(|error| error.to_string())?;
     let order = resolution.order;
     // Hooks are queried on the calling thread, never from a content reader.
-    let native_items = &native_declared().items;
+    let native = native_declared();
     let requests: Vec<_> = order
         .iter()
         .map(|&index| {
             let source = &packages[index];
-            let declared =
-                super::native_content_items::owned_item_ids(source.manifest, native_items);
+            let mut declared =
+                super::native_content_items::owned_item_ids(source.manifest, &native.items);
+            declared.extend(native.fluids.iter().filter_map(|fluid| {
+                let (ns, _) = fluid.id.split_once(':')?;
+                source
+                    .manifest
+                    .owned_namespaces()
+                    .any(|owned| owned == ns)
+                    .then(|| fluid.bucket_id())?
+            }));
             (source.path, source.manifest, declared)
         })
         .collect();
@@ -951,9 +966,15 @@ pub(super) fn content_overlay(
         types,
         fluids,
         vanilla_shapes,
-    } = &*native_declared();
+    } = &*native;
     if !errors.is_empty() {
         return Err(errors.join("\n").into());
+    }
+    let mut items = std::borrow::Cow::Borrowed(items);
+    for fluid in fluids {
+        if let Some(bucket) = mod_content::native_world_bucket(&mods, fluid)? {
+            items.to_mut().push(bucket);
+        }
     }
     let declared_ids = (blocks.iter().map(|b| ("block", b.id.as_str())))
         .chain(items.iter().map(|i| ("item", i.id.as_str())))
@@ -987,7 +1008,7 @@ pub(super) fn content_overlay(
             Some(types) => types,
             None => known.insert(mod_content::known_components(root)?),
         };
-        let errors = mod_content::accept_declared(&mut mods, blocks, items, types, known);
+        let errors = mod_content::accept_declared(&mut mods, blocks, &items, types, known);
         if !errors.is_empty() {
             return Err(errors.join("\n").into());
         }
@@ -1602,15 +1623,16 @@ fn register_menu_types(
             from: l.from.into(),
             count: l.count.into(),
         });
-        (
-            m.id.clone(),
-            m.slots.into(),
-            m.data_slots.into(),
+        containers::ModMenuType {
+            id: Box::leak(m.id.clone().into_boxed_str()),
+            slots: m.slots.into(),
+            data_slots: m.data_slots.into(),
             results,
             inputs,
             crafting,
             links,
-        )
+            player_equipment: m.player_equipment,
+        }
     }));
     if !set
         && containers::mod_menu_types()
@@ -2031,16 +2053,21 @@ impl Game<'_> {
         }
     }
     /// Apply the player's switches at the canonical native and wasm dispatch boundary.
-    pub(super) fn sync_native_switches(&self) {
-        self.instance_groups
-            .borrow_mut()
-            .retire_disabled(&self.settings.mods.disabled);
-        self.toast_holds
-            .retire_disabled(&self.settings.mods.disabled);
+    pub(super) fn sync_native_switches(&mut self) {
+        let disabled = self.settings.mods.effective_disabled(&self.mods.native);
+        for owner in &disabled {
+            self.dynamic_textures.release_owner(owner);
+        }
+        self.gui
+            .atlas
+            .dynamic_sprites
+            .retain(|name, _| self.dynamic_textures.lookup(name).is_some());
+        self.instance_groups.borrow_mut().retire_disabled(&disabled);
+        self.toast_holds.retire_disabled(&disabled);
         self.prepared_world_texts
             .borrow_mut()
-            .retire_disabled(&self.settings.mods.disabled);
-        self.mods.apply_code_switches(&self.settings.mods.disabled);
+            .retire_disabled(&disabled);
+        self.mods.apply_code_switches(&disabled);
     }
 }
 
@@ -3049,6 +3076,8 @@ mod tests {
                             id: "reload_fluid:oil".into(),
                             sprite: None,
                             tint: None,
+                            bucket_item: None,
+                            light_level: 0,
                             world: Some(Default::default()),
                         },
                     ]);

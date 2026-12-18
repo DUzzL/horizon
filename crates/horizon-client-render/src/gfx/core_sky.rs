@@ -491,15 +491,7 @@ mod tests {
             void main() {\n    fragColor = ColorModulator;\n}\n";
         let program = crate::core_shader::translate_core(&vertex, fragment, &[], &include, &GLUE)
             .expect("the sky shaders translate");
-        let instance = crate::gfx::test_gpu::instance();
-        let Some((device, queue)) =
-            pollster::block_on(instance.request_adapter(&Default::default()))
-                .ok()
-                .and_then(|adapter| {
-                    pollster::block_on(adapter.request_device(&Default::default())).ok()
-                })
-        else {
-            eprintln!("no GPU: skipping");
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         const SIZE: u32 = 64;
@@ -530,6 +522,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = target(format, wgpu::TextureUsages::COPY_SRC);

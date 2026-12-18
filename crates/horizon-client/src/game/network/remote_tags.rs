@@ -31,6 +31,20 @@ impl Game<'_> {
                     r.banners = banners;
                 }
             }
+            if tags
+                .registries
+                .iter()
+                .any(|r| r.registry == "minecraft:painting_variant")
+                && let Some(r) = self.remote.as_ref()
+            {
+                let painting_variants = super::paintings::PaintingVariants::from_synced(
+                    &r.registries,
+                    &self.painting_variants,
+                );
+                if let Some(r) = self.remote.as_mut() {
+                    r.painting_variants = painting_variants;
+                }
+            }
             self.set_server_items(items);
         }
         self.refresh_server_stonecutting();
@@ -43,6 +57,7 @@ impl Game<'_> {
     /// enchant answers only after the tags, rebound parts and tag listeners are published.
     pub(super) fn install_remote_tags(&mut self) {
         if mod_api::__private::mods().is_empty() {
+            self.resolve_enchantment_answers();
             self.resolve_enchant_particles();
             return;
         }
@@ -51,8 +66,13 @@ impl Game<'_> {
         };
         if r.registries.tags.is_empty() {
             r.tags = None;
+            r.has_item_tags = false;
+            self.refresh_recipe_property_context();
+            self.resolve_enchantment_answers();
+            self.resolve_enchant_particles();
             return;
         }
+        let has_item_tags = r.registries.tags.contains_key("minecraft:item");
         let names = SyncedNames {
             builtin: &r.builtin,
             dynamic: &r.registries,
@@ -101,10 +121,13 @@ impl Game<'_> {
         self.install_parts(parts);
         if let Some(r) = self.remote.as_mut() {
             r.tags = Some(items);
+            r.has_item_tags = has_item_tags;
         }
+        self.refresh_recipe_property_context();
         self.announce_data_bound(mod_api::TagsUpdateCause::ClientPacketReceived {
             integrated_server: self.integrated.is_some(),
         });
+        self.resolve_enchantment_answers();
         self.resolve_enchant_particles();
     }
 }
@@ -395,7 +418,7 @@ mod tests {
                     anim::setup(mob, &anim::state(mob, 0.0), &mut poses, &Default::default());
                     poses.get("left_arm")[3]
                 };
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
 
                 // Replacing the tag changes an already equipped stack's pose.
@@ -408,12 +431,12 @@ mod tests {
                     )],
                 )))
                 .unwrap();
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
                 game.mobs[i]
                     .extra
                     .set_slot_id(OFFHAND, Some("minecraft:emerald".into()));
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
                 game.mobs[i].extra.set_slot_stack(
                     OFFHAND,
@@ -422,7 +445,7 @@ mod tests {
                         0,
                     )),
                 );
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
             });
         });

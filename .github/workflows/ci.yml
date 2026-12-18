@@ -2,11 +2,13 @@ name: checks
 # verify: every pull request and every push to main, its parts side by side (below). It is the check main
 # requires, so it runs in every run of this workflow, even a cancelled one: a skipped job counts as passed, and every
 # run must report a real verify (a pull request that changes no Rust skips its Rust parts or finishes them in seconds).
-# native-clippy: Windows and macOS lint the server build and OS-specific crates after Linux lint passes; documentation-only
+# native-clippy: Windows and macOS lint the server build and OS-specific crates beside Linux lint; documentation-only
 # pull requests skip it. Disposable hosted runners keep forks away from the Mac mini's release and parity data.
 # parity: the vanilla harnesses a pull request's changes can affect, on the Mac mini's runner, which holds the
 # maintainer's own Minecraft files (Horizon never downloads the game); .github/workflows/parity.yml. Only for a pull
-# request that changes a harness, oracle, probe or the runner: the rest are checked on main by parity-main. A fork's pull
+# request that changes a harness, oracle, probe or the runner: the rest are checked on main by parity-main. Automatic
+# parity queues only with SELF_HOSTED_PARITY=true (no horizon-game runner is registered now, so an automatic job
+# would wait a day for nobody, #21695); a run-parity or frame-identity label still runs it on purpose. A fork's pull
 # request runs it only when a maintainer adds the run-parity label (.github/workflows/run-parity.yml), so labels
 # never start this workflow. See docs/release-flow.md.
 on:
@@ -242,6 +244,17 @@ jobs:
       - name: Test offline research tooling
         if: steps.queued.outputs.tested != 'true'
         run: python tools/ci/unittest_parallel.py
+      - name: Record scheduler probe machine passport
+        if: steps.queued.outputs.tested != 'true'
+        continue-on-error: true
+        run: python tools/thread_probe.py inventory > thread-probe-passport.json
+      - name: Upload scheduler probe machine passport
+        if: steps.queued.outputs.tested != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thread-probe-passport
+          path: thread-probe-passport.json
       - name: Load probe
         if: always()
         continue-on-error: true
@@ -300,13 +313,15 @@ jobs:
         if: always()
         continue-on-error: true
         run: timeout -k 5 10 tools/ci/load_probe.sh || echo "The load probe did not run"
-  # Only after Linux lint passes, so a lint-broken or documentation-only pull request takes no native runner. Main and manual
-  # runs have no rust answer from verify-scope and still lint. Native SDKs avoid cross-build setup; no tests or release
-  # builds here. verify-lint skips the merge queue, so this dependent job does too; queued pull requests were already linted.
+  # Beside Linux lint, not after it: these legs lint a package set Linux lint does not reach, and verify still
+  # requires both jobs, so waiting for verify-lint only serialised them on the pull-request critical path (a
+  # lint-broken pull request now spends a native runner and fails both). Main and manual runs have no rust answer
+  # from verify-scope and still lint. Native SDKs avoid cross-build setup; no tests or release builds here.
+  # verify-lint skips the merge queue, so this job does too; queued pull requests were already linted.
   native-clippy:
     name: native clippy (${{ matrix.os }})
-    needs: verify-lint
-    if: needs.verify-lint.outputs.rust != 'false'
+    needs: verify-scope
+    if: github.event_name != 'merge_group' && needs.verify-scope.outputs.rust != 'false'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -514,17 +529,18 @@ jobs:
             cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS
             exit 0
           fi
-          cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS
+          # Keep Cargo diagnostics on stderr without printing all artifact records to the CI log.
+          cargo +stable test --locked --workspace --lib --bins --tests --no-run $TIMINGS --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-messages.json"
           # The build is done and Cargo holds no lock while tests run, so the three test phases share the 16 cores
           # (the build leaves them ~70% idle, and one binary at a time left them idle again: horizon-world's unit
           # tests alone ran 48 s with the other binaries waiting). The unit and integration binaries run 4 at a time
-          # (tools/ci/run_test_binaries.py, which lists them with the same arguments, nothing compiles); the content-root
+          # (tools/ci/run_test_binaries.py, fed the build's own message-format output above, so Cargo runs once); the content-root
           # tests (#[ignore]d: minutes each on a laptop; they need the prepared vanilla data, so without it they pass at
           # once) and the doc tests run beside them. The target selection stays identical to the build's, to avoid
           # recompiling the workspace with a different dependency graph.
           logs="$RUNNER_TEMP/test-phases"
           mkdir -p "$logs"
-          python3 tools/ci/run_test_binaries.py --jobs 4 -- cargo +stable test --locked --workspace --lib --bins --tests \
+          python3 tools/ci/run_test_binaries.py --jobs 4 --from-messages "$RUNNER_TEMP/cargo-messages.json" -- cargo +stable test --locked --workspace --lib --bins --tests \
             > "$logs/unit.log" 2>&1 &
           unit=$!
           cargo +stable test --locked --workspace --lib --bins --tests mod_content::tests:: -- --ignored \
@@ -660,22 +676,36 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          cargo build --locked --quiet -p horizon-mod-api-gen --bin horizon-stage
+          cargo build --locked --quiet -p horizon-stage --bin horizon-stage
           HORIZON_STAGE_TOOL="${CARGO_TARGET_DIR:-$PWD/target}/debug/horizon-stage" \
             WIRE_LAYOUTS_STORE="${CARGO_TARGET_DIR:-$PWD/target}/wire-layouts" python3 tools/ci/surface_report.py
       - name: Load probe
         if: always()
         continue-on-error: true
         run: timeout -k 5 10 tools/ci/load_probe.sh || echo "The load probe did not run"
-  # Exercise Windows file handles and ACLs in the cache and directory flushes in the chunk store.
+  # Exercise Windows file handles and ACLs in the cache and directory flushes in the chunk store. The two
+  # packages ran as serial cargo tests on one windows-latest runner (10.33 min in the 2026-12 sample); as
+  # parallel matrix legs each runs its own test on its own runner, and verify reads the job's one result, which
+  # passes only when both legs did. Each leg's Rust cache is a shared-key cache saved only from main's pushes,
+  # as native-clippy's is, so nothing a pull request builds is restored by another; a pull request restores
+  # main's. The legs therefore also run on main's pushes, which save the caches, and never in the merge queue
+  # or a hand-started run. On a pull request verify-scope still selects them.
   verify-windows-wasm-cache:
-    name: verify (Windows Wasm cache)
+    name: verify (Windows Wasm cache, ${{ matrix.leg }})
     needs: verify-scope
-    if: github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.verify-scope.outputs.windows_wasm_cache != 'false'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: mod-wasm
+            cache-key: windows-mod-wasm-cache
+          - leg: chunk-store
+            cache-key: windows-chunk-store-cache
     defaults:
       run:
         shell: bash
@@ -688,9 +718,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: ${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache-key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test the Windows Wasm module cache
+        if: ${{ matrix.leg == 'mod-wasm' }}
         run: cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache
       - name: Test the Windows chunk store
+        if: ${{ matrix.leg == 'chunk-store' }}
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "2"
         run: cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support
@@ -809,7 +845,7 @@ jobs:
           Write-Output "Using $($clang.Source)"
           & $clang.Source --version
       - name: Build the game for native Windows ARM64 (the official game, as game-build.yml ships it)
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: Check the game's PE machine
         run: python tools/check_pe_arch.py arm64 target/aarch64-pc-windows-msvc/release/horizon-official.exe target/aarch64-pc-windows-msvc/release/horizon-ctl.exe target/aarch64-pc-windows-msvc/release/horizon-prepare.exe target/aarch64-pc-windows-msvc/release/horizon-server.exe
       - name: Check game DLL imports
@@ -893,7 +929,7 @@ jobs:
         env:
           # The C runtime linked in, as the release's.
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+        run: cargo build --release --locked -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
       - name: The release's program folder, without the exporters
         run: |
           set -euo pipefail
@@ -942,6 +978,7 @@ jobs:
     runs-on: ${{ vars.SELF_HOSTED_CI != 'off' && fromJSON('["self-hosted", "linux", "horizon-light"]') || 'blacksmith-2vcpu-ubuntu-2404' }}
     outputs:
       run: ${{ steps.scope.outputs.run }}
+      explicit: ${{ steps.scope.outputs.explicit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -952,19 +989,39 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+          SELF_HOSTED_PARITY: ${{ vars.SELF_HOSTED_PARITY }}
         run: |
           changed=$(git diff --name-only "$(git merge-base "$BASE_SHA" HEAD)" HEAD)
-          harness=$(grep -E '^(tools/test_[a-z0-9_]+_parity\.py|tools/(parity[a-z_]*|lab)\.py|tools/parity_hosts\.json|mods/horizon/src/test/|crates/[^/]+/examples/|crates/horizon-client/src/game/[a-z_]*(fixture|harness)\.rs|\.github/workflows/parity[a-z-]*\.yml)' <<< "$changed" || true)
-          if [ -n "$harness" ] || [[ " $LABELS " == *" run-parity "* ]] || [[ " $LABELS " == *" frame-identity "* ]]; then
+          harness=$(grep -E '^(tools/test_[a-z0-9_]+_parity\.py|tools/(parity[a-z_]*|lab)\.py|tools/parity_hosts\.json|tools/differences/|mods/horizon/src/test/|crates/[^/]+/examples/|crates/horizon-client/src/game/[a-z_]*(fixture|harness)\.rs|\.github/workflows/parity[a-z-]*\.yml)' <<< "$changed" || true)
+          explicit=false
+          if [[ " $LABELS " == *" run-parity "* ]] || [[ " $LABELS " == *" frame-identity "* ]]; then
+            explicit=true
+          fi
+          if [ -n "$harness" ] || [ "$explicit" = true ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "explicit=$explicit" >> "$GITHUB_OUTPUT"
             echo "The pull request runs its harnesses: ${harness:-label run-parity}"
+            if [ "$explicit" != true ]; then
+              case "$SELF_HOSTED_PARITY" in
+                [Tt][Rr][Uu][Ee]) ;;
+                *)
+                  echo "Automatic parity is off (SELF_HOSTED_PARITY is not true and no horizon-game runner is registered, #21695): the parity job is skipped instead of waiting a day for a runner nobody runs. Add the run-parity label to run it now, or set SELF_HOSTED_PARITY=true once such a runner is registered."
+                  ;;
+              esac
+            fi
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "explicit=false" >> "$GITHUB_OUTPUT"
             echo "No harness, oracle, probe or runner change: parity-main checks this on main"
           fi
   parity:
     needs: parity-scope
-    if: needs.parity-scope.outputs.run == 'true'
+    # Automatic parity (a harness change, no label) queues only when a horizon-game runner is enabled with
+    # SELF_HOSTED_PARITY=true: no repository runner advertises that label now, so the job would wait a day and fail
+    # (#21695). A run-parity or frame-identity label queues it on purpose, as run-parity.yml does for a fork.
+    if: >-
+      needs.parity-scope.outputs.run == 'true' &&
+      (vars.SELF_HOSTED_PARITY == 'true' || needs.parity-scope.outputs.explicit == 'true')
     uses: ./.github/workflows/parity.yml
     with:
       base: ${{ github.event.pull_request.base.sha }}

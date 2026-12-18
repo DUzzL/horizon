@@ -2,6 +2,53 @@ use super::*;
 use crate::gfx::hud_coverage;
 
 #[test]
+fn dynamic_texture_repeats_without_glint_after_a_region_write() {
+    use dynamic_textures::DynamicTextureCommand;
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else {
+        eprintln!("no HUD adapter: skipped");
+        return;
+    };
+    let mut batch = HudBatch::scratch([4, 2]);
+    batch.dynamic_store = Some(Default::default());
+    let commands = [
+        DynamicTextureCommand::Create {
+            handle: 1,
+            size: [2, 1],
+            pixels: [255, 0, 0, 255].repeat(2),
+        },
+        DynamicTextureCommand::UpdateRegion {
+            handle: 1,
+            origin: [1, 0],
+            size: [1, 1],
+            pixels: vec![0, 255, 0, 255],
+        },
+    ];
+    let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    batch.dynamic_store.as_ref().unwrap().lock().unwrap().apply(
+        &gpu.device,
+        &mut uploads,
+        &mut encoder,
+        &commands,
+    );
+    uploads.finish(&encoder);
+    gpu.queue.submit([encoder.finish()]);
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 0.0, 2.25);
+    quad(
+        &mut batch,
+        Blend::DepthDynamicTexture([0, 0, 4, 2], 1, None),
+        u32::MAX,
+        2.0,
+        2.75,
+    );
+    gpu.prepare(&batch);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    assert_eq!(&pixels[8..12], &[0, 255, 0, 255]);
+}
+
+#[test]
 fn standalone_picture_draw_order_and_screen_exit_release() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(mut gpu) = Gpu::new() else { return };
@@ -79,18 +126,18 @@ impl Gpu {
     }
 
     fn with_pixels(width: u32, height: u32, pixels: &[u8]) -> Option<Self> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let adapter = crate::gfx::test_gpu::adapter()?;
         if !hud_coverage::supported(
             adapter.limits().max_color_attachments,
             adapter.get_downlevel_capabilities().flags,
             adapter.get_texture_format_features(hud_coverage::FORMAT),
         ) {
-            eprintln!("skipping HUD coverage: adapter lacks independent blending or R8 rendering");
+            crate::gfx::test_gpu::skip_or_fail(format_args!(
+                "skipping HUD coverage: adapter lacks independent blending or R8 rendering"
+            ));
             return None;
         }
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let (device, queue) = crate::gfx::test_gpu::request_device(&adapter, &Default::default())?;
         let atlas = device.create_texture_with_data(
             &queue,
             &wgpu::TextureDescriptor {
@@ -106,6 +153,7 @@ impl Gpu {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             pixels,
@@ -138,6 +186,7 @@ impl Gpu {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -490,15 +539,114 @@ fn a_pack_text_shader_without_a_colour_output_is_dropped_not_wrapped() {
 }
 
 #[test]
+fn text_modifiers_apply_without_a_post_chain_and_clear_on_menu_frames() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else { return };
+    let (dir, _) = crate::font::marker_font_atlas(true);
+    let assets = dir.path().join("assets/minecraft");
+    let modifiers = assets.join("polytone/shader_modifiers/core");
+    std::fs::create_dir_all(&modifiers).unwrap();
+    std::fs::write(modifiers.join("text.json"), r#"{"Weather":"1 - g.rain()"}"#).unwrap();
+    std::fs::write(
+        assets.join("shaders/core/text.fsh"),
+        r#"#version 330
+#include <polytone_globals.glsl>
+uniform Weather { float value; };
+#ifdef IS_GRAYSCALE
+uniform Unknown { float other; };
+#endif
+in vec2 uv;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(value, PolyDayTime / 24000.0, polyPlayerPos().y / 100.0, 1.0);
+#ifdef IS_GRAYSCALE
+    fragColor.r = other;
+#endif
+}
+"#,
+    )
+    .unwrap();
+    let root = crate::resource_source::ResourceSource::directory(dir.path().to_owned());
+    let atlas = HudAtlas::build_over(&root, &Default::default()).unwrap();
+    gpu.hud.set_text_shaders(&gpu.device, &atlas.text_shaders);
+    assert!(gpu.hud.pack_text.is_some() && gpu.hud.pack_text_grayscale.is_none());
+    let mut batch = HudBatch::scratch([4, 2]);
+    for (world, expected) in [(true, [128, 64, 191, 255]), (false, [0, 0, 0, 255])] {
+        batch.reset(
+            [4, 2],
+            GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        batch.text_styled(
+            &atlas,
+            &crate::font::marker_text("one"),
+            0.0,
+            -5.0,
+            u32::MAX,
+            false,
+        );
+        if world {
+            atlas.text_shaders.prepare_frame(
+                &mut batch,
+                &crate::environment::Frame {
+                    rain: 1.0,
+                    ..Default::default()
+                },
+                &crate::polytone_post::PolyGlobals {
+                    day_time: 6000.0,
+                    player: [0.0, 75.0, 0.0],
+                    ..Default::default()
+                },
+            );
+        }
+        gpu.hud
+            .font_pages()
+            .unwrap()
+            .upload(&gpu.device, &gpu.queue);
+        let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        gpu.hud
+            .prepare(&gpu.device, &mut uploads, &mut encoder, &batch, [4, 2]);
+        uploads.finish(&encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let (color, mask) = gpu.draw(&batch, 0.0, 0.0, true);
+        eprintln!(
+            "core/text GUI world={world} pixel={:?} coverage={}",
+            &color[..4],
+            mask[0]
+        );
+        assert_eq!(&color[..4], &expected);
+        assert_eq!(mask[0], 255);
+    }
+}
+
+#[test]
 fn translated_gui_text_uses_each_fonts_page_and_stock_needs_no_page() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(mut gpu) = Gpu::new() else { return };
 
-    for (pack, expected) in [
-        (false, [[255, 0, 0, 255], [0, 255, 0, 255]]),
-        (true, [[0, 255, 0, 255], [0, 0, 255, 255]]),
+    let native = [[255, 0, 0, 255], [0, 255, 0, 255]];
+    for (pack, refused, expected) in [
+        (false, false, native),
+        (true, false, [[0, 255, 0, 255], [0, 0, 255, 255]]),
+        (true, true, native),
     ] {
-        let (_dir, atlas) = crate::font::marker_font_atlas(pack);
+        let (dir, mut atlas) = crate::font::marker_font_atlas(pack);
+        if refused {
+            let path = dir.path().join("assets/minecraft/shaders/core/text.fsh");
+            let shader = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace(
+                    "in vec2 uv;",
+                    "in vec2 uv;\n#ifndef IS_GRAYSCALE\nuniform Unknown { float other; };\n#endif",
+                )
+                .replace("marker.brg", "marker.brg * other");
+            std::fs::write(path, shader).unwrap();
+            let source = crate::resource_source::ResourceSource::directory(dir.path().to_owned());
+            atlas = HudAtlas::build_over(&source, &Default::default()).unwrap();
+        }
         assert_eq!(atlas.text_shaders.pages.is_some(), pack);
         let image = gpu.device.create_texture_with_data(
             &gpu.queue,
@@ -515,6 +663,7 @@ fn translated_gui_text_uses_each_fonts_page_and_stock_needs_no_page() {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &atlas.pixels,
@@ -532,7 +681,7 @@ fn translated_gui_text_uses_each_fonts_page_and_stock_needs_no_page() {
         .unwrap();
         gpu.hud.set_text_shaders(&gpu.device, &atlas.text_shaders);
         gpu.hud.atlas_texture = Some(image);
-        assert_eq!(gpu.hud.pack_text.is_some(), pack);
+        assert_eq!(gpu.hud.pack_text.is_some(), pack && !refused);
 
         let mut batch = HudBatch::scratch([4, 2]);
         for (name, x) in [("one", 0.0), ("two", 2.0)] {
@@ -749,6 +898,7 @@ void main() {
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let light = texture(&gpu.device, "synthetic lightmap", [16, 16]);
     let write = |texture: &wgpu::Texture, pixels: &[u8]| {
@@ -1072,4 +1222,113 @@ fn loaded_gui_textured_blit_samples_and_rescales_the_original_inventory_texture(
             vec![255; 8]
         ),
     );
+}
+
+/// Installing a `HudAtlas` wires its pack core GUI shaders (`position_tex_color`, `gui`, `text`)
+/// alongside its sprite animations so startup menus draw with the pack's shaders before the world
+/// renderer handoff.
+#[test]
+fn installing_a_hud_atlas_enables_its_pack_core_gui_shaders() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let base = tempfile::tempdir().unwrap();
+    let bg_path = base
+        .path()
+        .join("assets/minecraft/textures/gui/menu_background.png");
+    std::fs::create_dir_all(bg_path.parent().unwrap()).unwrap();
+    let mut bg = png::Encoder::new(std::fs::File::create(&bg_path).unwrap(), 1, 1);
+    bg.set_color(png::ColorType::Rgba);
+    bg.set_depth(png::BitDepth::Eight);
+    bg.write_header()
+        .unwrap()
+        .write_image_data(&[0, 255, 0, 255])
+        .unwrap();
+    let source = crate::resource_source::ResourceSource::directory(base.path().to_owned());
+
+    let pack = tempfile::tempdir().unwrap();
+    let pack_bg_path = pack
+        .path()
+        .join("assets/minecraft/textures/gui/menu_background.png");
+    std::fs::create_dir_all(pack_bg_path.parent().unwrap()).unwrap();
+    std::fs::copy(&bg_path, &pack_bg_path).unwrap();
+    write_gui_fixture_shader(
+        pack.path(),
+        "position_tex_color",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         in vec3 Position; in vec4 Color; in vec2 UV0;\n\
+         void main() { gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
+        "#version 330\n\
+         uniform sampler2D Sampler0; out vec4 frag;\n\
+         void main() { vec4 s = texture(Sampler0, vec2(0.5)); frag = vec4(s.g, 0.0, s.a, 1.0); }\n",
+    );
+    write_gui_fixture_shader(
+        pack.path(),
+        "gui",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         in vec3 Position; in vec4 Color;\n\
+         void main() { gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
+        "#version 330\n\
+         out vec4 frag;\n\
+         void main() { frag = vec4(0.0, 0.0, 1.0, 1.0); }\n",
+    );
+    write_gui_fixture_shader(
+        pack.path(),
+        "text",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         in vec3 Position; in vec4 Color; in vec2 UV0;\n\
+         void main() { gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
+        "#version 330\n\
+         uniform sampler2D Sampler0; out vec4 frag;\n\
+         void main() { frag = texture(Sampler0, vec2(0.5)); }\n",
+    );
+
+    let atlas = HudAtlas::build_over(
+        &crate::resource_source::ResourceSource::directory(pack.path().to_owned()),
+        &source,
+    )
+    .unwrap();
+    assert!(atlas.blit_shader.is_some());
+    assert!(atlas.gui_shader.is_some());
+    assert!(atlas.text_shaders.gui.is_some());
+
+    let Some(mut gpu) = Gpu::with_pixels(atlas.width, atlas.height, &atlas.pixels()) else {
+        return;
+    };
+    gpu.hud.install_atlas(&gpu.device, &atlas);
+
+    // Menu background must use the pack's `position_tex_color` shader (magenta), not native tiles (green).
+    let mut bg_batch = HudBatch::scratch([4, 2]);
+    crate::ui::menu_background(&mut bg_batch, &atlas, 0.0, 0.0, 4.0, 2.0, false);
+    gpu.prepare(&bg_batch);
+    let (bg_pixels, _) = gpu.draw(&bg_batch, 0.0, 0.0, true);
+    assert!(
+        bg_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 0, 255, 255]),
+        "expected pack position_tex_color output, got {bg_pixels:?}"
+    );
+
+    // GUI fills must use the pack's `core/gui` shader (blue), not the native fill (red).
+    let mut fill_batch = HudBatch::scratch([4, 2]);
+    fill_batch.fill(&atlas, 0.0, 0.0, 4.0, 2.0, rgba(255, 0, 0, 255));
+    gpu.prepare(&fill_batch);
+    let (fill_pixels, _) = gpu.draw(&fill_batch, 0.0, 0.0, true);
+    assert!(
+        fill_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 255, 255]),
+        "expected pack core/gui output, got {fill_pixels:?}"
+    );
+
+    assert!(gpu.hud.pack_text.is_some());
+    assert!(gpu.hud.font_pages().is_some());
 }

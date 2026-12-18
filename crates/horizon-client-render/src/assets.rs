@@ -92,6 +92,9 @@ pub struct RenderAssets {
     pub model_gallery: Vec<Value>,
     pub animations: Vec<crate::sprites::SpriteAnimation>,
     pub sprite_layers: std::collections::BTreeMap<String, u32>,
+    /// Sprite names whose `sprite_layers` entry is the missing texture (a failed load or a
+    /// capacity drop): a fluid look naming one has no loaded sprite to draw.
+    pub missing_sprites: std::collections::HashSet<String>,
     /// OptiFine's emissive block overlays: base sprite and overlay sprite names.
     pub emissive: Vec<(String, String)>,
     pub translucent_layers: Vec<bool>,
@@ -236,43 +239,50 @@ fn invalid(message: &str) -> io::Error {
 }
 impl Assets {
     pub fn load(root: &Path) -> Result<Self> {
-        let manifest: Value = horizon_world::json_file::read(&root.join("horizon-resources.json"))?;
-        if manifest["data_version"].as_i64() != Some(i64::from(DATA_VERSION)) {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            data_version: i64,
+        }
+        let manifest: Manifest =
+            horizon_world::json_file::read(&root.join("horizon-resources.json"))?;
+        if manifest.data_version != i64::from(DATA_VERSION) {
             return Err(invalid("resources do not match Horizon's pinned data version").into());
         }
         let (registry, flags) = horizon_world::level::data::load_registry_with_flags(root)?;
-        let bundle: Value = horizon_world::json_file::read(&root.join("block-tags.json"))?;
+        // Parse the bundle straight into its string map instead of a `Value`
+        // tree that is only unwrapped back into tag texts. Tag order cannot
+        // matter here: the tags read below land in sets, and any tag left
+        // unresolved by `build` errors either way.
+        let bundle: std::collections::BTreeMap<String, String> =
+            horizon_world::json_file::read(&root.join("block-tags.json"))?;
         let mut definitions = TagDefinitions::default();
-        for (name, text) in bundle
-            .as_object()
-            .ok_or_else(|| invalid("invalid block tag bundle"))?
-        {
-            definitions.apply_json(
-                name,
-                "vanilla",
-                text.as_str()
-                    .ok_or_else(|| invalid("invalid block tag text"))?,
-            )?;
+        for (name, text) in &bundle {
+            definitions.apply_json(name, "vanilla", text)?;
         }
         let built =
             definitions.build(|name, _| registry.default_state(name).map(|_| name.to_owned()))?;
         if !built.missing.is_empty() {
             return Err(invalid("unresolved block tags").into());
         }
-        let motion: BTreeSet<_> = built
+        // Sorted name lists searched by binary search: building two
+        // `BTreeSet`s cost a node allocation per entry, and the per-state
+        // facts below only ever ask whether one name is listed.
+        let mut motion: Vec<&str> = built
             .tags
             .get("minecraft:blocks_motion_in_heightmap")
             .ok_or_else(|| invalid("missing motion tag"))?
             .iter()
             .map(String::as_str)
             .collect();
-        let no_leaves: BTreeSet<_> = built
+        motion.sort_unstable();
+        let mut no_leaves: Vec<&str> = built
             .tags
             .get("minecraft:blocks_motion_in_heightmap_no_leaves")
             .ok_or_else(|| invalid("missing no-leaves motion tag"))?
             .iter()
             .map(String::as_str)
             .collect();
+        no_leaves.sort_unstable();
         let blocks_fluid_flow = built
             .tags
             .get("minecraft:blocks_fluid_flow")
@@ -280,25 +290,34 @@ impl Assets {
             .iter()
             .cloned()
             .collect();
-        let properties = Properties(Arc::new(
-            flags
-                .iter()
-                .enumerate()
-                .map(|(i, &(air, fluid))| {
-                    let name = &registry
-                        .state(BlockStateId(i as u32))
-                        .ok_or_else(|| invalid("missing registry state"))?
-                        .name;
-                    Ok(StateFacts {
-                        air,
-                        fluid,
-                        air_block: name == "minecraft:air",
-                        motion: motion.contains(name.as_str()),
-                        no_leaves: no_leaves.contains(name.as_str()),
-                    })
-                })
-                .collect::<Result<_>>()?,
-        ));
+        // Consecutive states usually belong to one block, so the three
+        // name-derived facts are looked up once per run of equal names
+        // instead of once per state.
+        let mut facts = Vec::with_capacity(flags.len());
+        let mut last_name = "";
+        let mut last = (false, false, false);
+        for (i, &(air, fluid)) in flags.iter().enumerate() {
+            let state = registry
+                .state(BlockStateId(i as u32))
+                .ok_or_else(|| invalid("missing registry state"))?;
+            let name: &str = &state.name;
+            if name != last_name {
+                last_name = name;
+                last = (
+                    name == "minecraft:air",
+                    motion.binary_search(&name).is_ok(),
+                    no_leaves.binary_search(&name).is_ok(),
+                );
+            }
+            facts.push(StateFacts {
+                air,
+                fluid,
+                air_block: last.0,
+                motion: last.1,
+                no_leaves: last.2,
+            });
+        }
+        let properties = Properties(Arc::new(facts));
         let mut material_states = [BlockStateId(0); 6];
         for (layer, name) in MATERIALS.iter().enumerate() {
             material_states[layer] = registry
@@ -428,6 +447,14 @@ impl RenderAssets {
                 sprites.insert(name)?;
             }
         }
+        // The flat layer first: the optional look sprites below must not take the last
+        // layer it needs and leave a sprite-less fluid with the missing texture.
+        if crate::fluid_models::has_flat_look() {
+            sprites.insert_flat(crate::fluid_render::FLAT_SPRITE)?;
+        }
+        for name in crate::fluid_models::look_sprites() {
+            let _ = sprites.try_insert(&name);
+        }
         for stage in 0..10 {
             sprites.insert(&format!("minecraft:block/destroy_stage_{stage}"))?;
             sprites.insert(&format!("minecraft:block/destroy_oit_stage_{stage}"))?;
@@ -499,6 +526,7 @@ impl RenderAssets {
         }
         // `finish` grows the buffer by doubling: keep only the bytes in use.
         sprites.pixels.shrink_to_fit();
+        let missing_sprites = sprites.missing_sprites();
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         Ok(Self {
             sprite_size: sprites.size,
@@ -512,6 +540,7 @@ impl RenderAssets {
             model_gallery: models.states,
             animations: sprites.animations,
             sprite_layers: sprites.layers,
+            missing_sprites,
             emissive,
             translucent_layers: sprites.translucent,
             sprite_mips: sprites.mips,

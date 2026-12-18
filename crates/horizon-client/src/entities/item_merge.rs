@@ -12,6 +12,8 @@ pub struct ItemCells {
     next: Vec<u32>,
     cell_of: Vec<Option<(i32, i32, i32)>>,
     near_scratch: Vec<u32>,
+    max_half_width: f64,
+    max_height: f64,
 }
 impl ItemCells {
     pub fn new(items: &[ItemEntity]) -> Self {
@@ -26,6 +28,8 @@ impl ItemCells {
         self.next.clear();
         self.cell_of.clear();
         self.near_scratch.clear();
+        self.max_half_width = 0.125;
+        self.max_height = 0.25;
         if items.is_empty() {
             if self.next.capacity() > 4096 {
                 self.heads.shrink_to_fit();
@@ -38,6 +42,11 @@ impl ItemCells {
         self.next.resize(items.len(), NONE);
         self.cell_of.resize(items.len(), None);
         for (i, item) in items.iter().enumerate() {
+            if item.size_answer.is_some() {
+                let [width, height, _] = item.dims();
+                self.max_half_width = self.max_half_width.max(f64::from(width) / 2.0);
+                self.max_height = self.max_height.max(f64::from(height));
+            }
             self.add(i, item.position);
         }
     }
@@ -119,22 +128,37 @@ impl ItemCells {
     /// (vanilla lists a section's entities in the order they entered it).
     fn near(&self, area: Aabb, out: &mut Vec<u32>) {
         out.clear();
-        // An item's box reaches 0.125 sideways and 0.25 up from its position.
+        // The index stores feet, not boxes. Include the largest candidate's reach.
         let (min, max) = (area.min_position(), area.max_position());
+        let w = self.max_half_width;
         let (lo, hi) = (
-            Self::cell(Vec3::new(min.x - 0.125, min.y - 0.25, min.z - 0.125)),
-            Self::cell(Vec3::new(max.x + 0.125, max.y, max.z + 0.125)),
+            Self::cell(Vec3::new(min.x - w, min.y - self.max_height, min.z - w)),
+            Self::cell(Vec3::new(max.x + w, max.y, max.z + w)),
         );
-        for x in lo.0..=hi.0 {
-            for y in lo.1..=hi.1 {
-                for z in lo.2..=hi.2 {
-                    let Some(&head) = self.heads.get(&(x, y, z)) else {
-                        continue;
-                    };
-                    let mut cur = head;
-                    while cur != NONE {
-                        out.push(cur);
-                        cur = self.next[cur as usize];
+        let mut visit = |mut cur: u32| {
+            while cur != NONE {
+                out.push(cur);
+                cur = self.next[cur as usize];
+            }
+        };
+        // A single large item can make the query much larger than the occupied grid.
+        let volume = (hi.0 - lo.0 + 1) * (hi.1 - lo.1 + 1) * (hi.2 - lo.2 + 1);
+        if volume > 64 && volume as usize > self.heads.len() {
+            for (&(x, y, z), &head) in &self.heads {
+                if (lo.0..=hi.0).contains(&x)
+                    && (lo.1..=hi.1).contains(&y)
+                    && (lo.2..=hi.2).contains(&z)
+                {
+                    visit(head);
+                }
+            }
+        } else {
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    for z in lo.2..=hi.2 {
+                        if let Some(&head) = self.heads.get(&(x, y, z)) {
+                            visit(head);
+                        }
                     }
                 }
             }
@@ -174,17 +198,21 @@ pub fn merge_with_neighbours<I>(
     cells.near(area, &mut near);
     for &j in &near {
         let j = j as usize;
-        if j == i
-            || removed[j]
-            || !items[j].bounds().intersects(area)
-            || !items[j].mergeable(age(items.as_ref(), j), max_stack(&items[j].stack))
-        {
+        if j == i || removed[j] || !items[j].bounds().intersects(area) {
+            continue;
+        }
+        // Resolve j's limit once: the mergable check, the fit check below and
+        // (when j is the merge target) the room all read the same stack, and
+        // nothing in this iteration mutates it before the room is taken, so
+        // one `max_stack` call serves all three.
+        let other_max = max_stack(&items[j].stack);
+        if !items[j].mergeable(age(items.as_ref(), j), other_max) {
             continue;
         }
         // ItemEntity.areMergable: both fit one stack of the same item and components.
         let (this, other) = (&items[i].stack, &items[j].stack);
         if items[i].target != items[j].target
-            || this.count + other.count > max_stack(other)
+            || this.count + other.count > other_max
             || !this.same_item_same_components(other)
         {
             continue;
@@ -197,8 +225,12 @@ pub fn merge_with_neighbours<I>(
         // ItemEntity.merge(toStack, fromStack, 64).
         // A component limit above 64 permits an overstacked target. Vanilla's
         // signed room then moves the excess back into the source stack.
-        let room =
-            i64::from(max_stack(&items[to].stack).min(64)) - i64::from(items[to].stack.count);
+        let to_max = if to == j {
+            other_max
+        } else {
+            max_stack(&items[to].stack)
+        };
+        let room = i64::from(to_max.min(64)) - i64::from(items[to].stack.count);
         let moved = room.min(i64::from(items[from].stack.count));
         items[to].stack.count = (i64::from(items[to].stack.count) + moved) as u32;
         items[from].stack.count = (i64::from(items[from].stack.count) - moved) as u32;
@@ -368,6 +400,7 @@ mod tests {
             previous: at,
             velocity: Vec3::ZERO,
             on_ground: true,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age,
@@ -377,6 +410,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
 
@@ -415,6 +449,24 @@ mod tests {
                 it
             })
             .collect()
+    }
+
+    #[test]
+    fn oversized_items_merge_across_distant_position_cells() {
+        let mut items = [1.0, 8.0].map(|x| {
+            let mut item = make_item("minecraft:stone", 1, Vec3::new(x, 64.0, 0.0), 0, 0);
+            item.size_answer = Some(crate::pose::SizeAnswer {
+                pose: mod_api::Pose::Standing,
+                vanilla: item.vanilla_dims(),
+                size: Some([8.0, 0.25, 0.2]),
+            });
+            item
+        });
+        let mut cells = ItemCells::new(&items);
+        let mut removed = [false; 2];
+        merge_with_neighbours(&mut items, &mut removed, &mut cells, 0, false, &|_| 64);
+        assert_eq!(removed, [true, false]);
+        assert_eq!(items[1].stack.count, 2);
     }
 
     #[test]

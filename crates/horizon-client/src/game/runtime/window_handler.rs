@@ -85,13 +85,8 @@ impl Game<'_> {
             }
             WindowEvent::CursorMoved { position, .. } if active => {
                 // Keep the pointer current for the returning screen without moving its widgets.
-                if let Some(r) = &self.renderer {
-                    let scale = HudBatch::new(
-                        [r.config.width, r.config.height],
-                        self.settings.gui_scale_inputs(),
-                    )
-                    .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(*position);
                 }
                 true
             }
@@ -102,12 +97,17 @@ impl Game<'_> {
         }
     }
 
-    /// A run that a person's stray key, click or mouse move would spoil: a screenshot sequence, a
-    /// `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard, mouse
-    /// and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
+    /// A run that a person's stray key, click or mouse move would spoil: a benchmark, a screenshot
+    /// sequence, a `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard,
+    /// mouse and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
     /// focus stays as the run found it (`held_focus`) and its pointer grab stays inside the game
     /// (`internal_grab`).
     pub(super) fn scripted_run(&self) -> bool {
+        self.options.benchmark.is_some() || self.has_scripted_frames()
+    }
+
+    /// These runs ask for their own frames. Benchmarks use the normal redraw loop.
+    fn has_scripted_frames(&self) -> bool {
         self.export.is_some()
             || self.screenshot_sequence.is_some()
             || self.tick_script.playing()
@@ -460,6 +460,7 @@ impl Game<'_> {
         // This frame's draw has not answered yet; pacing falls back to asking (see
         // `frame_limit_answer`) only for a frame that never draws.
         self.framerate_limit_answer = None;
+        self.apply_pending_mod_link();
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -566,7 +567,7 @@ impl Game<'_> {
             if synthesizes_the_frame(
                 self.options.offscreen,
                 self.options.paced_by_split,
-                self.scripted_run(),
+                self.has_scripted_frames(),
                 self.frame_drawn,
             ) {
                 // Offscreen frames don't wait for the window to be drawn: an
@@ -655,6 +656,7 @@ impl ApplicationHandler for Game<'_> {
         drop(window_step);
         match self.new_renderer(window.clone()) {
             Ok(r) => {
+                self.dynamic_textures.set_max_side(r.max_texture_side());
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
                 self.apply_first_launch_preset();
@@ -745,6 +747,10 @@ impl ApplicationHandler for Game<'_> {
             && self.screen == Screen::Playing
             && let DeviceEvent::MouseMotion { delta: (x, y) } = event
         {
+            // winit's X11 confined grab reports every device event twice: the
+            // motion is half of what it says (`device_motion_scale`).
+            let scale = self.device_motion_scale();
+            let (x, y) = (x * scale, y * scale);
             if self.pad_radial_captures() {
                 return;
             }
@@ -924,7 +930,9 @@ mod tests {
                     .unwrap();
                 assert!(!(game as &dyn ClientHost).preview_loading_overlay(PREVIEW_MS));
                 game.render_with(|renderer, frame| {
-                    assert_eq!(frame.hud.vertices[0].color, BACKGROUND);
+                    // The reload fades in over Options, unlike the opaque preview.
+                    assert_ne!(frame.hud.vertices[0].color, BACKGROUND);
+                    assert!(frame.hud.vertices.iter().any(|v| v.color == 0x272c_732c));
                     renderer.render(frame)
                 })
                 .unwrap();
@@ -1150,6 +1158,30 @@ mod tests {
             assert!(locks_out(InputOrigin::User, true, &event), "{event:?}");
             assert!(!locks_out(InputOrigin::User, false, &event), "{event:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn benchmark_locks_local_input_without_taking_over_frame_pacing() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.options.benchmark = Some("village".into());
+            let locked = game.scripted_run();
+            for event in inputs() {
+                assert!(locks_out(InputOrigin::User, locked, &event), "{event:?}");
+                assert!(!locks_out(InputOrigin::Agent, locked, &event), "{event:?}");
+            }
+            assert!(!locks_out(
+                InputOrigin::User,
+                locked,
+                &WindowEvent::CloseRequested,
+            ));
+            assert!(synthesizes_the_frame(
+                false,
+                false,
+                game.has_scripted_frames(),
+                false,
+            ));
+        });
     }
 
     #[test]

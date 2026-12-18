@@ -36,6 +36,9 @@ impl<C: PlacementContext> PlacementContext for Queries<'_, C> {
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         self.world.biome_identity(position)
     }
+    fn biome_name(&self, biome: crate::worldgen::biome::BiomeId) -> Option<&str> {
+        self.world.biome_name(biome)
+    }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         self.top
     }
@@ -82,6 +85,12 @@ impl<C: PlacementContext> PlacementContext for Queries<'_, C> {
     }
     fn outside_build_height(&mut self, y: i32) -> Result<bool, PlacementQueryError> {
         self.world.outside_build_height(y)
+    }
+    fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+        self.world.world_seed()
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.world.dimension()
     }
 }
 

@@ -83,8 +83,10 @@
     {
       "name": "BlockShapeKind",
       "path": "crate::block::types::BlockShapeKind",
-      "hash": "14430ed2bc77c8d0",
-      "canonical_path": "crate::block::types::BlockShapeKind"
+      "hash": "26b35dc13795f0c0",
+      "canonical_path": "crate::block::types::BlockShapeKind",
+      "baseline_hash": "14430ed2bc77c8d0",
+      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "BonemealSource",
@@ -137,22 +139,16 @@
     {
       "name": "ClipBlock",
       "path": "crate::world::types::ClipBlock",
-      "hash": "7debbb35f44e1e9a",
-      "canonical_path": "crate::world::types::ClipBlock"
+      "hash": "ccf9fdc4c2ef70b5",
+      "canonical_path": "crate::world::types::ClipBlock",
+      "baseline_hash": "7debbb35f44e1e9a",
+      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "ClipFluid",
       "path": "crate::world::types::ClipFluid",
-      "hash": "93b5dfaf810e335a",
+      "hash": "3f02fc9a2b449b62",
       "canonical_path": "crate::world::types::ClipFluid"
-    },
-    {
-      "name": "CommandArgumentKind",
-      "path": "crate::command::command_argument::CommandArgumentKind",
-      "hash": "6abd3a46aebd5ef5",
-      "canonical_path": "crate::command::command_argument::CommandArgumentKind",
-      "baseline_hash": "a5907557541253ff",
-      "contract_change": "Quotable takes ordinal 2 and #22691 appends Id at ordinal 3; Word (0) and Greedy (1) remain unchanged. Hash independently mixed from the four literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "ConfigEntryKind",
@@ -697,12 +693,6 @@
       "canonical_path": "crate::world::scheduler::ScheduleError"
     },
     {
-      "name": "ScreenOpening",
-      "path": "crate::client::types::ScreenOpening",
-      "hash": "9ed3c4e52a797d6c",
-      "canonical_path": "crate::client::types::ScreenOpening"
-    },
-    {
       "name": "Sentiment",
       "path": "crate::entity::types::Sentiment",
       "hash": "464ef8a760edfcb8",
@@ -857,7 +847,7 @@
     {
       "name": "ToastKind",
       "path": "crate::client::types::ToastKind",
-      "hash": "b2ef0bed43ad3826",
+      "hash": "62483c89c21c543d",
       "canonical_path": "crate::client::types::ToastKind"
     },
     {
@@ -900,6 +890,8 @@
   "retired_identities": [
     "crate::client::keyframe_animation::AnimationTarget",
     "crate::client::keyframe_animation::Interpolation",
+    "crate::client::types::ScreenOpening",
+    "crate::command::command_argument::CommandArgumentKind",
     "crate::content::payloads::ConnectionPhase",
     "crate::content::payloads::PayloadDirection",
     "crate::content::payloads::PayloadPhase",

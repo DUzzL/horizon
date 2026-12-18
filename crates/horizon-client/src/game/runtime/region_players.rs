@@ -109,14 +109,13 @@ impl Game<'_> {
         if !set.games.iter().any(|s| s.uid == owner.id) {
             return;
         }
-        let Some(host) = self.lan.as_mut() else {
-            return;
-        };
-        let Some(kit) = host.take_player_kit(conn, dim) else {
+        let Some(kit) = self.take_player_kit(conn, dim) else {
             return;
         };
         // Their packets wait for the region from now on.
-        host.hub.away.insert(conn);
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.away.insert(conn);
+        }
         self.bind_lan_residents();
         let arrival = Arrival {
             dim,
@@ -124,9 +123,7 @@ impl Game<'_> {
             rotation: Some(rotation),
             keep_motion: false,
         };
-        self.regions
-            .tasks
-            .region(owner.id, move |w| w.adopt_player(kit, arrival));
+        self.regions.tasks.transfer_player(owner.id, kit, arrival);
         self.regions.prof.joined_into_region();
         log::info!(
             "regions: the player who joined on connection {conn} goes to region {} of {}",

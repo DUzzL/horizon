@@ -10,10 +10,14 @@
 
 use crate::nbt::Tag;
 use crate::storage::{locate, mask};
+use std::borrow::Cow;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
+
+mod warm;
+pub use warm::{WarmStats, stats as warm_stats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -151,6 +155,11 @@ fn first_bad(word: u64, count: usize, bits: usize, len: usize) -> PaletteError {
 /// Values below this are looked up in a table indexed by value once a
 /// palette outgrows the scan: every block state and biome id of 26.3.
 const DENSE_VALUES: u32 = 1 << 16;
+/// Entries added at a time when a stored palette grows under `set`: capacity
+/// slack stays under one block (16 entries, 64 bytes) instead of doubling
+/// slack up to the palette length, at one allocation per block of new
+/// distinct values. Bulk construction (`resize`, `build`) sizes exactly.
+const PALETTE_GROWTH_BLOCK: usize = 16;
 thread_local! {
     /// `palette_ids`' table: 1 + the id of each value seen, 0 for the others.
     /// Only the entries of the palette being built are set, and they are
@@ -467,7 +476,10 @@ pub struct PalettedContainer {
     strategy: Strategy,
     bits: u8,
     palette: Palette,
+    /// The stored indices; empty while they are `packed`.
     words: Vec<u64>,
+    /// The warm form of `words` ([`Self::compress_words`]), shared by clones; a write unpacks it.
+    packed: Option<Arc<warm::PackedWords>>,
     /// Which container this is, and how many writes it has had (see [`Identity`]).
     identity: Identity,
     saved_nbt: OnceLock<Saved>,
@@ -488,6 +500,7 @@ impl PalettedContainer {
             bits: 0,
             palette: Palette::Single(value),
             words: Vec::new(),
+            packed: None,
             identity: Identity::default(),
             saved_nbt: OnceLock::new(),
             packed_once: Seen::default(),
@@ -522,19 +535,92 @@ impl PalettedContainer {
     pub fn is_global(&self) -> bool {
         matches!(self.palette, Palette::Global)
     }
+    /// Stored word `at`. A warm container's are packed (its `words` are empty): the bounds check
+    /// any read makes sends it to the cold path, so a hot read costs nothing more.
+    #[inline(always)]
+    fn word(&self, at: usize) -> u64 {
+        match self.words.get(at) {
+            Some(&w) => w,
+            None => self.warm_word(at),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn warm_word(&self, at: usize) -> u64 {
+        let packed = self
+            .packed
+            .as_ref()
+            .unwrap_or_else(|| panic!("word {at} past {} stored words", self.words.len()));
+        warm::word(packed, at)
+    }
+    /// Runs `f` on the stored words, unpacked for a warm container (once per call, through this
+    /// thread's cache).
+    #[inline]
+    fn with_words<R>(&self, f: impl FnOnce(&[u64]) -> R) -> R {
+        match &self.packed {
+            None => f(&self.words),
+            Some(packed) => warm::with(packed, f),
+        }
+    }
+    /// The stored words, unpacked for a warm container.
+    fn words_cow(&self) -> Cow<'_, [u64]> {
+        match &self.packed {
+            None => Cow::Borrowed(&self.words),
+            Some(packed) => Cow::Owned(warm::with(packed, <[u64]>::to_vec)),
+        }
+    }
+    /// Packs the stored words (the warm tier: `warm.rs`) where that saves memory, and says whether
+    /// it did. The entries read the same and keep their stamp; reads decode through a per-thread
+    /// cache, and the first write unpacks the container again. Clones made after share the packed
+    /// form, as they shared the words.
+    pub fn compress_words(&mut self) -> bool {
+        if self.packed.is_some() || self.words.is_empty() {
+            return false;
+        }
+        match warm::PackedWords::pack(&self.words) {
+            Some(packed) => {
+                self.packed = Some(Arc::new(packed));
+                self.words = Vec::new();
+                // The saved form kept for the next save of an unchanged container: a warm one is
+                // seldom saved again (nothing changes it), and its budget serves the hot ones.
+                self.saved_nbt.take();
+                true
+            }
+            None => false,
+        }
+    }
+    /// Unpacks warm words in place (a write, or terrain becoming hot again); says whether it did.
+    pub fn decompress_words(&mut self) -> bool {
+        let Some(packed) = self.packed.take() else {
+            return false;
+        };
+        self.words = packed.promote();
+        true
+    }
+    /// Whether the words are packed ([`Self::compress_words`]).
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        self.packed.is_some()
+    }
     /// The stored id of entry `i`. The widths a resident section carries
     /// (block list palettes 4-8, biome list palettes 1-3, and the 15/16-bit
     /// global palette) are specialised: with `bits` and the entries per word
     /// compile-time constants the word index is a shift or a constant
     /// multiply and the mask an immediate, where [`locate`] tests the width
     /// for a power of two, loads its multiply-shift pair from a table and
-    /// shifts by a run-time mask. Other widths keep the general path.
+    /// shifts by a run-time mask. Other widths keep the general path. A warm
+    /// container's `words` are empty (packed), so it keeps the general path
+    /// through [`Self::word`], which decodes cold.
     #[inline]
     fn raw(&self, i: usize) -> usize {
         #[inline(always)]
         fn read_fixed<const BITS: u32, const PER: usize>(words: &[u64], i: usize) -> usize {
             let word = i / PER;
             ((words[word] >> ((i - word * PER) as u32 * BITS)) & ((1u64 << BITS) - 1)) as usize
+        }
+        if self.packed.is_some() {
+            let (word, shift) = locate(self.bits, i);
+            return ((self.word(word) >> shift) & mask(self.bits)) as usize;
         }
         match self.bits {
             4 => read_fixed::<4, 16>(&self.words, i),
@@ -570,7 +656,7 @@ impl PalettedContainer {
                 return;
             }
             Palette::List(list) if self.bits == 4 && out.len() == 16 && (start & 15) == 0 => {
-                let word = self.words[start >> 4];
+                let word = self.word(start >> 4);
                 for (k, cell) in out.iter_mut().enumerate() {
                     *cell = list[((word >> (k * 4)) & 15) as usize];
                 }
@@ -583,7 +669,7 @@ impl PalettedContainer {
             let per = 64 / bits;
             let slot = start % per;
             if slot + 1 < per {
-                let word = self.words[start / per] >> (slot * bits);
+                let word = self.word(start / per) >> (slot * bits);
                 let mask = mask(self.bits);
                 let a = (word & mask) as usize;
                 let b = ((word >> bits) & mask) as usize;
@@ -632,7 +718,13 @@ impl PalettedContainer {
     /// it holds the same values, found without unpacking either. (Containers
     /// stored differently can still hold the same values.)
     pub fn same_storage(&self, other: &Self) -> bool {
-        self.bits == other.bits && self.palette == other.palette && self.words == other.words
+        self.bits == other.bits
+            && self.palette == other.palette
+            && match (&self.packed, &other.packed) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+                (None, None) => self.words == other.words,
+                _ => self.words_cow() == other.words_cow(),
+            }
     }
     /// Whether all entries equal `value`.
     pub fn is_uniform(&self, value: u32) -> bool {
@@ -660,17 +752,20 @@ impl PalettedContainer {
         let pattern = (0..per).fold(0u64, |word, slot| word | id << (slot * bits));
         let entries = self.strategy.entries();
         let full = entries / per;
-        if self.words[..full].iter().any(|&w| w != pattern) {
-            return false;
-        }
-        let tail = entries - full * per;
-        tail == 0 || {
-            let used = (1u64 << (tail * bits)) - 1;
-            self.words[full] & used == pattern & used
-        }
+        self.with_words(|words| {
+            if words[..full].iter().any(|&w| w != pattern) {
+                return false;
+            }
+            let tail = entries - full * per;
+            tail == 0 || {
+                let used = (1u64 << (tail * bits)) - 1;
+                words[full] & used == pattern & used
+            }
+        })
     }
     /// `getAndSet`: stores `value` and returns the previous one.
     pub fn set(&mut self, i: usize, value: u32) -> u32 {
+        self.decompress_words();
         self.identity.edits = self.identity.edits.wrapping_add(1);
         if (self.saved_nbt.get().is_some() || self.packed_once.0.load(Ordering::Relaxed))
             && self.get(i) != value
@@ -702,6 +797,10 @@ impl PalettedContainer {
                 if let Some(id) = list.iter().position(|&v| v == value) {
                     id
                 } else if list.len() < 1 << self.bits {
+                    if list.len() == list.capacity() {
+                        let headroom = (1 << self.bits) - list.len();
+                        list.reserve_exact(headroom.min(PALETTE_GROWTH_BLOCK));
+                    }
                     list.push(value);
                     list.len() - 1
                 } else {
@@ -718,9 +817,17 @@ impl PalettedContainer {
         let config = strategy.config(bits);
         let storage_bits = strategy.storage_bits(config);
         let entries = strategy.entries();
+        // The new palette holds each distinct old value still in use plus
+        // `last`, so the old palette length (plus one) bounds its size.
+        // `resize` is reached only from single/list palettes (`id_for`).
+        let palette_capacity = match &self.palette {
+            Palette::List(list) => list.len() + 1,
+            Palette::Single(_) => 2,
+            Palette::Global => 0,
+        };
         let mut palette = match config {
             Config::Single => Palette::Single(last),
-            Config::List(_) => Palette::List(Vec::new()),
+            Config::List(_) => Palette::List(Vec::with_capacity(palette_capacity)),
             Config::Global => Palette::Global,
         };
         let mut words = vec![0u64; storage_len(storage_bits, entries)];
@@ -762,6 +869,11 @@ impl PalettedContainer {
             }
         }
         let id = id_in(&mut palette, last);
+        // Old palette entries no entry uses any more do not carry over, so
+        // the reserved bound can exceed the rebuilt palette: store it exact.
+        if let Palette::List(list) = &mut palette {
+            list.shrink_to_fit();
+        }
         self.palette = palette;
         self.bits = storage_bits;
         self.words = words;
@@ -834,19 +946,24 @@ impl PalettedContainer {
     /// All values in index order.
     pub fn unpack(&self, out: &mut [u32]) {
         assert_eq!(out.len(), self.strategy.entries());
+        let words = self.words_cow();
+        let words = &*words;
         match &self.palette {
             Palette::Single(value) => out.fill(*value),
             Palette::List(list) => match self.bits {
-                4 => horizon_simd::unpack::unpack_u4_mapped_u32(&self.words, list, out),
-                5 => Self::unpack_mapped_fixed::<5, 12, u32>(&self.words, out, list),
-                6 => Self::unpack_mapped_fixed::<6, 10, u32>(&self.words, out, list),
-                7 => Self::unpack_mapped_fixed::<7, 9, u32>(&self.words, out, list),
-                8 => Self::unpack_mapped_fixed::<8, 8, u32>(&self.words, out, list),
+                1 => Self::unpack_mapped_fixed::<1, 64, u32>(words, out, list),
+                2 => Self::unpack_mapped_fixed::<2, 32, u32>(words, out, list),
+                3 => Self::unpack_mapped_fixed::<3, 21, u32>(words, out, list),
+                4 => horizon_simd::unpack::unpack_u4_mapped_u32(words, list, out),
+                5 => Self::unpack_mapped_fixed::<5, 12, u32>(words, out, list),
+                6 => Self::unpack_mapped_fixed::<6, 10, u32>(words, out, list),
+                7 => Self::unpack_mapped_fixed::<7, 9, u32>(words, out, list),
+                8 => Self::unpack_mapped_fixed::<8, 8, u32>(words, out, list),
                 bits => {
                     let per = 64 / usize::from(bits);
                     let m = mask(bits);
                     let shift = u32::from(bits);
-                    for (chunk, &word) in out.chunks_mut(per).zip(&self.words) {
+                    for (chunk, &word) in out.chunks_mut(per).zip(words) {
                         let mut w = word;
                         for cell in chunk {
                             *cell = list[(w & m) as usize];
@@ -856,13 +973,13 @@ impl PalettedContainer {
                 }
             },
             Palette::Global => match self.bits {
-                15 => Self::unpack_global_fixed::<15, 4>(&self.words, out),
-                16 => Self::unpack_global_fixed::<16, 4>(&self.words, out),
+                15 => Self::unpack_global_fixed::<15, 4>(words, out),
+                16 => Self::unpack_global_fixed::<16, 4>(words, out),
                 bits => {
                     let per = 64 / usize::from(bits);
                     let m = mask(bits);
                     let shift = u32::from(bits);
-                    for (chunk, &word) in out.chunks_mut(per).zip(&self.words) {
+                    for (chunk, &word) in out.chunks_mut(per).zip(words) {
                         let mut w = word;
                         for cell in chunk {
                             *cell = (w & m) as u32;
@@ -879,18 +996,23 @@ impl PalettedContainer {
     /// stores no ids: `out` is left as it is.
     pub fn unpack_ids_mapped<T: Copy>(&self, out: &mut [T], map: &[T]) {
         assert_eq!(out.len(), self.strategy.entries());
+        let words = self.words_cow();
+        let words = &*words;
         match self.bits {
             0 => {}
-            4 => Self::unpack_mapped_fixed::<4, 16, T>(&self.words, out, map),
-            5 => Self::unpack_mapped_fixed::<5, 12, T>(&self.words, out, map),
-            6 => Self::unpack_mapped_fixed::<6, 10, T>(&self.words, out, map),
-            7 => Self::unpack_mapped_fixed::<7, 9, T>(&self.words, out, map),
-            8 => Self::unpack_mapped_fixed::<8, 8, T>(&self.words, out, map),
+            1 => Self::unpack_mapped_fixed::<1, 64, T>(words, out, map),
+            2 => Self::unpack_mapped_fixed::<2, 32, T>(words, out, map),
+            3 => Self::unpack_mapped_fixed::<3, 21, T>(words, out, map),
+            4 => Self::unpack_mapped_fixed::<4, 16, T>(words, out, map),
+            5 => Self::unpack_mapped_fixed::<5, 12, T>(words, out, map),
+            6 => Self::unpack_mapped_fixed::<6, 10, T>(words, out, map),
+            7 => Self::unpack_mapped_fixed::<7, 9, T>(words, out, map),
+            8 => Self::unpack_mapped_fixed::<8, 8, T>(words, out, map),
             bits => {
                 let per = 64 / usize::from(bits);
                 let m = mask(bits);
                 let shift = u32::from(bits);
-                for (chunk, &word) in out.chunks_mut(per).zip(&self.words) {
+                for (chunk, &word) in out.chunks_mut(per).zip(words) {
                     let mut w = word;
                     for cell in chunk {
                         *cell = map[(w & m) as usize];
@@ -905,7 +1027,10 @@ impl PalettedContainer {
         assert_eq!(out.len(), self.strategy.entries());
         match self.bits {
             0 => {}
-            4 => horizon_simd::unpack::unpack_u4_mapped_u32(&self.words, map, out),
+            4 => {
+                let words = self.words_cow();
+                horizon_simd::unpack::unpack_u4_mapped_u32(&words, map, out)
+            }
             _ => self.unpack_ids_mapped(out, map),
         }
     }
@@ -917,17 +1042,22 @@ impl PalettedContainer {
             return None;
         };
         assert_eq!(ids.len(), self.strategy.entries());
+        let words = self.words_cow();
+        let words = &*words;
         match self.bits {
-            4 => horizon_simd::unpack::unpack_u4_to_u16(&self.words, ids),
-            5 => Self::unpack_ids_fixed::<5, 12>(&self.words, ids),
-            6 => Self::unpack_ids_fixed::<6, 10>(&self.words, ids),
-            7 => Self::unpack_ids_fixed::<7, 9>(&self.words, ids),
-            8 => horizon_simd::unpack::unpack_u8_to_u16(&self.words, ids),
+            1 => Self::unpack_ids_fixed::<1, 64>(words, ids),
+            2 => Self::unpack_ids_fixed::<2, 32>(words, ids),
+            3 => Self::unpack_ids_fixed::<3, 21>(words, ids),
+            4 => horizon_simd::unpack::unpack_u4_to_u16(words, ids),
+            5 => Self::unpack_ids_fixed::<5, 12>(words, ids),
+            6 => Self::unpack_ids_fixed::<6, 10>(words, ids),
+            7 => Self::unpack_ids_fixed::<7, 9>(words, ids),
+            8 => horizon_simd::unpack::unpack_u8_to_u16(words, ids),
             bits => {
                 let per = 64 / usize::from(bits);
                 let m = mask(bits);
                 let shift = u32::from(bits);
-                for (chunk, &word) in ids.chunks_mut(per).zip(&self.words) {
+                for (chunk, &word) in ids.chunks_mut(per).zip(words) {
                     let mut w = word;
                     for cell in chunk {
                         *cell = (w & m) as u16;
@@ -951,21 +1081,28 @@ impl PalettedContainer {
         let config = strategy.config(ceil_log2(palette.len()));
         match config {
             Config::Single => Self::new(strategy, palette[0]),
-            Config::List(bits) => Self {
-                strategy,
-                bits,
-                words: pack_words(bits, ids.len(), ids.iter().copied()),
-                identity: Identity::default(),
-                palette: Palette::List(palette),
-                saved_nbt: OnceLock::new(),
-                packed_once: Seen::default(),
-            },
+            Config::List(bits) => {
+                // `palette_ids` grew this by pushes; a resident stores it exact.
+                let mut palette = palette;
+                palette.shrink_to_fit();
+                Self {
+                    strategy,
+                    bits,
+                    words: pack_words(bits, ids.len(), ids.iter().copied()),
+                    packed: None,
+                    identity: Identity::default(),
+                    palette: Palette::List(palette),
+                    saved_nbt: OnceLock::new(),
+                    packed_once: Seen::default(),
+                }
+            }
             Config::Global => {
                 let bits = strategy.global_bits;
                 Self {
                     strategy,
                     bits,
                     words: pack_words(bits, ids.len(), ids.iter().map(|&id| palette[id as usize])),
+                    packed: None,
                     identity: Identity::default(),
                     palette: Palette::Global,
                     saved_nbt: OnceLock::new(),
@@ -1008,6 +1145,7 @@ impl PalettedContainer {
                     bits,
                     palette: Palette::List(palette),
                     words,
+                    packed: None,
                     identity: Identity::default(),
                     saved_nbt: OnceLock::new(),
                     packed_once: Seen::default(),
@@ -1020,6 +1158,7 @@ impl PalettedContainer {
                 bits: storage_bits,
                 palette: Palette::Global,
                 words,
+                packed: None,
                 identity: Identity::default(),
                 saved_nbt: OnceLock::new(),
                 packed_once: Seen::default(),
@@ -1040,10 +1179,8 @@ impl PalettedContainer {
         };
         let len = list.len();
         debug_assert!(len >= 1);
-        debug_assert_eq!(
-            self.words.len(),
-            storage_len(self.bits, self.strategy.entries())
-        );
+        let words = self.words_cow();
+        debug_assert_eq!(words.len(), storage_len(self.bits, self.strategy.entries()));
         let bits = usize::from(self.bits);
         if len == 1 << bits {
             // Every field is a palette entry.
@@ -1057,7 +1194,7 @@ impl PalettedContainer {
         let bias = ones * ((1u64 << bits) - len as u64);
         let top = ones << (bits - 1);
         let full = entries / per;
-        let (whole, tail) = self.words.split_at(full);
+        let (whole, tail) = words.split_at(full);
         for &word in whole {
             let sum = word.wrapping_add(bias);
             if carry_out(word, bias, sum) & top != 0 {
@@ -1080,13 +1217,13 @@ impl PalettedContainer {
     }
     /// `PalettedContainer.write`: the leading bits byte, the palette entries
     /// (none for the global palette) and the raw longs, exactly as resident.
-    pub fn to_wire(&self) -> (u8, Vec<u32>, &[u64]) {
+    pub fn to_wire(&self) -> (u8, Vec<u32>, Cow<'_, [u64]>) {
         let palette = match &self.palette {
             Palette::Single(value) => vec![*value],
             Palette::List(list) => list.clone(),
             Palette::Global => Vec::new(),
         };
-        (self.bits, palette, &self.words)
+        (self.bits, palette, self.words_cow())
     }
     /// `PalettedContainer.pack`: distinct values in index order, indices
     /// re-encoded for the saved bit width.
@@ -1143,7 +1280,8 @@ impl PalettedContainer {
         let mut seen: Option<SeenTable> = None;
         let mut padding_clean = true;
         let mut remaining = entries;
-        for &word in &self.words {
+        let all = self.words_cow();
+        for &word in &*all {
             let count = remaining.min(in_per);
             let mut w = word;
             for _ in 0..count {
@@ -1208,7 +1346,7 @@ impl PalettedContainer {
         if bits == self.bits
             && padding_clean
             && palette.len() == list.len()
-            && self.words.len() == storage_len(self.bits, entries)
+            && all.len() == storage_len(self.bits, entries)
             && remap
                 .iter()
                 .enumerate()
@@ -1217,7 +1355,7 @@ impl PalettedContainer {
             return Packed {
                 palette,
                 bits,
-                data: Some(self.words.clone()),
+                data: Some(all.to_vec()),
             };
         }
         let out_bits = usize::from(bits);
@@ -1237,7 +1375,7 @@ impl PalettedContainer {
                     src_shift = 0;
                     src_left = in_per;
                 }
-                let id = ((self.words[src_word] >> src_shift) & in_mask) as usize;
+                let id = ((all[src_word] >> src_shift) & in_mask) as usize;
                 src_shift += in_bits as u32;
                 src_left -= 1;
                 word |= u64::from(remap[id]) << shift;
@@ -1341,7 +1479,8 @@ impl PalettedContainer {
     }
 
     fn words_as_i64(&self) -> Vec<i64> {
-        self.words.iter().map(|&word| word as i64).collect()
+        let words = self.words_cow();
+        words.iter().map(|&word| word as i64).collect()
     }
 
     /// Whether `palette` and `words` are exactly what [`Self::pack`] writes: a
@@ -1438,6 +1577,7 @@ impl PalettedContainer {
                 strategy,
                 bits,
                 words: data.to_vec(),
+                packed: None,
                 identity: Identity::default(),
                 palette: Palette::List(palette),
                 saved_nbt: OnceLock::new(),
@@ -1446,18 +1586,89 @@ impl PalettedContainer {
             container.check_indices()?;
             return Ok(container);
         }
-        let mut ids = Vec::with_capacity(entries);
-        for i in 0..entries {
-            let index = read(data, disc_bits, i);
-            if index as usize >= palette.len() {
-                return Err(PaletteError::BadIndex {
-                    index,
-                    palette: palette.len(),
-                });
+        // One sequential pass over the saved words: validate each index and
+        // pack its palette value straight into the resident words, instead
+        // of materialising every index through `read`/`locate` and packing
+        // the mapped values again in `build`. Indices are still checked in
+        // entry order, so the first bad one is the one named.
+        let out_bits = strategy.global_bits;
+        let in_per = 64 / usize::from(disc_bits);
+        let in_mask = mask(disc_bits);
+        if out_bits == 0 {
+            // No resident storage: `build` kept no words, but the indices
+            // were still all validated.
+            let mut word_in = 0usize;
+            let mut rest = data[word_in];
+            let mut left = in_per;
+            for _ in 0..entries {
+                if left == 0 {
+                    word_in += 1;
+                    rest = data[word_in];
+                    left = in_per;
+                }
+                let index = (rest & in_mask) as u32;
+                rest >>= disc_bits;
+                left -= 1;
+                if index as usize >= palette.len() {
+                    return Err(PaletteError::BadIndex {
+                        index,
+                        palette: palette.len(),
+                    });
+                }
             }
-            ids.push(index);
+            return Ok(Self {
+                strategy,
+                bits: out_bits,
+                words: Vec::new(),
+                packed: None,
+                identity: Identity::default(),
+                palette: Palette::Global,
+                saved_nbt: OnceLock::new(),
+                packed_once: Seen::default(),
+            });
         }
-        Ok(Self::build(strategy, palette, &ids))
+        let out_per = 64 / usize::from(out_bits);
+        let out_shift = u32::from(out_bits);
+        let mut words: Vec<u64> = Vec::with_capacity(storage_len(out_bits, entries));
+        let mut word_in = 0usize;
+        let mut rest = data[word_in];
+        let mut left_in = in_per;
+        let mut produced = 0usize;
+        while produced < entries {
+            let count = (entries - produced).min(out_per);
+            let mut word = 0u64;
+            let mut shift = 0u32;
+            for _ in 0..count {
+                if left_in == 0 {
+                    word_in += 1;
+                    rest = data[word_in];
+                    left_in = in_per;
+                }
+                let index = (rest & in_mask) as u32;
+                rest >>= disc_bits;
+                left_in -= 1;
+                if index as usize >= palette.len() {
+                    return Err(PaletteError::BadIndex {
+                        index,
+                        palette: palette.len(),
+                    });
+                }
+                word |= u64::from(palette[index as usize]) << shift;
+                shift += out_shift;
+            }
+            words.push(word);
+            produced += count;
+        }
+        Ok(Self {
+            strategy,
+            bits: out_bits,
+            words,
+            packed: None,
+            identity: Identity::default(),
+            palette: Palette::Global,
+            saved_nbt: OnceLock::new(),
+            packed_once: Seen::default(),
+        })
     }
     /// Whether any palette entry satisfies `predicate` (`maybeHas`): entries
     /// no longer used by any position still count.
@@ -1493,7 +1704,8 @@ impl PalettedContainer {
             // when some field of `v` is zero.
             let lo = (0..per).fold(0u64, |a, f| a | 1 << (f * bits));
             let hi = lo << (bits - 1);
-            let words = &self.words[..full];
+            let all = self.words_cow();
+            let words = &all[..full];
             let found = matching
                 .iter()
                 .enumerate()
@@ -1523,6 +1735,16 @@ impl PalettedContainer {
     /// Heap bytes held by the palette and the storage.
     fn storage_heap_bytes(&self) -> usize {
         self.words.capacity() * 8
+            + self.packed.as_ref().map_or(0, |packed| {
+                // Clones share the packed bytes and each counts its share, but a warm
+                // thread cache's `Arc` clones (see `warm`) are not containers holding
+                // them: dividing by the whole strong count would count the allocation
+                // less than once over the containers.
+                let owners = Arc::strong_count(packed)
+                    .saturating_sub(packed.cached_refs())
+                    .max(1);
+                packed.heap_bytes() / owners
+            })
             + match &self.palette {
                 Palette::List(list) => list.capacity() * 4,
                 _ => 0,
@@ -1543,7 +1765,7 @@ impl PartialEq for PalettedContainer {
             (Palette::Global, Palette::Global) => true,
             _ => false,
         };
-        if same_palette && self.bits == other.bits && self.words == other.words {
+        if same_palette && self.bits == other.bits && self.same_storage(other) {
             return true;
         }
         (0..entries).all(|i| self.get(i) == other.get(i))

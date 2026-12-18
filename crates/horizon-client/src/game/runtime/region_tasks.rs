@@ -127,6 +127,14 @@ pub(super) struct HandOff {
     pub respawn: bool,
 }
 
+/// A player transferred directly from one region to another within the same level.
+/// Kept separate from opaque region task closures so shutdown, spent checks, and merges can
+/// inspect or drain them without losing the player's sole live [`PlayerKit`].
+pub(super) struct PlayerTransfer {
+    pub kit: super::lan::PlayerKit,
+    pub arrival: Arrival,
+}
+
 /// A player's trip through a nether or end portal, handed from a region to the server thread.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PortalTrip {
@@ -170,6 +178,12 @@ pub(super) struct Arrival {
 #[derive(Default)]
 pub(super) struct Tasks {
     regions: Mutex<FxHashMap<RegionId, VecDeque<Task>>>,
+    /// Crossing entity parcels queued for each region (oldest first), kept separate from opaque
+    /// task closures so terminal stops, spent checks, and watchdog recovery can drain them safely.
+    parcels: Mutex<FxHashMap<RegionId, Vec<super::region_entities::Parcel>>>,
+    /// Direct same-level player transfers queued for each region (oldest first), kept separate
+    /// from opaque task closures so shutdown and spent checks never strand a player's sole live kit.
+    transfers: Mutex<FxHashMap<RegionId, Vec<PlayerTransfer>>>,
     entities: Mutex<FxHashMap<u128, VecDeque<Task>>>,
     /// Players handed off by a region's task, for the server thread to deliver at a tick boundary.
     handoffs: Mutex<Vec<HandOff>>,
@@ -262,11 +276,74 @@ impl Tasks {
         out
     }
 
+    /// Queues an entity crossing parcel for `region`.
+    pub(super) fn parcel(&self, region: RegionId, parcel: super::region_entities::Parcel) {
+        lock(&self.parcels).entry(region).or_default().push(parcel);
+    }
+
+    /// Takes every crossing parcel queued for `region`, oldest first.
+    pub(super) fn take_parcels(&self, region: RegionId) -> Vec<super::region_entities::Parcel> {
+        lock(&self.parcels).remove(&region).unwrap_or_default()
+    }
+
+    /// Whether `region` has any crossing parcel waiting in its queue.
+    pub(super) fn has_parcels(&self, region: RegionId) -> bool {
+        lock(&self.parcels)
+            .get(&region)
+            .is_some_and(|q| !q.is_empty())
+    }
+
+    /// Queues a direct same-level player transfer for `region`.
+    pub(super) fn transfer_player(
+        &self,
+        region: RegionId,
+        kit: super::lan::PlayerKit,
+        arrival: Arrival,
+    ) {
+        lock(&self.transfers)
+            .entry(region)
+            .or_default()
+            .push(PlayerTransfer { kit, arrival });
+    }
+
+    /// Takes every player transfer queued for `region`, oldest first.
+    pub(super) fn take_transfers(&self, region: RegionId) -> Vec<PlayerTransfer> {
+        lock(&self.transfers).remove(&region).unwrap_or_default()
+    }
+
+    /// Whether `region` has any player transfer waiting in its queue.
+    pub(super) fn has_transfers(&self, region: RegionId) -> bool {
+        lock(&self.transfers)
+            .get(&region)
+            .is_some_and(|q| !q.is_empty())
+    }
+
+    /// Drains every queued direct player transfer across all regions (for server shutdown).
+    pub(super) fn take_all_transfers(&self) -> Vec<(RegionId, PlayerTransfer)> {
+        let mut out = Vec::new();
+        for (region, list) in lock(&self.transfers).drain() {
+            for transfer in list {
+                out.push((region, transfer));
+            }
+        }
+        out
+    }
+
     /// The tasks of `from`, now `to`'s: the region merged into it.
     pub(super) fn merge_region(&self, from: RegionId, to: RegionId) {
         let mut regions = lock(&self.regions);
         if let Some(mut queue) = regions.remove(&from) {
             regions.entry(to).or_default().append(&mut queue);
+        }
+        drop(regions);
+        let mut parcels = lock(&self.parcels);
+        if let Some(mut queue) = parcels.remove(&from) {
+            parcels.entry(to).or_default().append(&mut queue);
+        }
+        drop(parcels);
+        let mut transfers = lock(&self.transfers);
+        if let Some(mut queue) = transfers.remove(&from) {
+            transfers.entry(to).or_default().append(&mut queue);
         }
     }
 
@@ -376,7 +453,7 @@ impl Tasks {
         let Some(shared) = maps.get(&dim) else {
             return SERVER;
         };
-        if shared.server_owns(chunk) {
+        if shared.server_owns(chunk) || shared.server_holds(chunk) {
             return SERVER;
         }
         shared.map.owner_of_chunk(chunk).map_or(SERVER, |o| o.id)
@@ -527,6 +604,12 @@ impl Game<'_> {
         for task in tasks.take_region(id) {
             (task.run)(self);
         }
+        for transfer in tasks.take_transfers(id) {
+            self.adopt_player(transfer.kit, transfer.arrival);
+        }
+        for parcel in tasks.take_parcels(id) {
+            self.adopt_parcel(parcel);
+        }
         if tasks.has_entity_tasks() {
             for task in tasks.take_entities(|uuid| self.holds_entity(uuid)) {
                 (task.run)(self);
@@ -570,6 +653,33 @@ impl Game<'_> {
     pub(super) fn owns_chunk_for_tasks(&self, dim: Dim, chunk: (i32, i32)) -> bool {
         let id = self.regions.link.as_ref().map_or(SERVER, |l| l.id);
         self.regions.tasks.owner(dim, chunk) == id
+    }
+
+    /// Owner of `chunk` in `dim` when it is not owned by this game; `None` when this game owns
+    /// `chunk` locally (including when regions are inactive for `dim`).
+    pub(super) fn foreign_chunk_owner(&self, dim: Dim, chunk: (i32, i32)) -> Option<RegionId> {
+        if let Some(link) = self.regions.link.as_ref() {
+            if self.dim != dim {
+                return Some(SERVER);
+            }
+            if link.shared.server_holds(chunk) {
+                return Some(SERVER);
+            }
+            match link.shared.map.owner_of_chunk(chunk) {
+                Some(o) if o.id == link.id => None,
+                Some(o) => Some(o.id),
+                None => Some(SERVER),
+            }
+        } else if let Some(set) = self.regions.resident.get(&dim) {
+            if set.shared.server_owns(chunk) || set.shared.server_holds(chunk) {
+                None
+            } else {
+                set.shared.map.owner_of_chunk(chunk).map(|o| o.id)
+            }
+        } else {
+            let owner = self.regions.tasks.owner(dim, chunk);
+            (owner != SERVER).then_some(owner)
+        }
     }
 
     /// Where the player `uuid` stands, when this game holds them.
@@ -708,17 +818,23 @@ impl Game<'_> {
             self.arrive_player(target, arrival);
             return;
         }
+        // Clean up source-region attachments before handing the player off: dismount any
+        // vehicle (clearing mount rider & guest.vehicle), discard any active fishing bobber,
+        // and close any open container menu (decrementing opener counts in this region).
+        self.as_guest(conn, |g| g.stop_riding());
+        if let Some(play) = self.lan.as_mut().and_then(|h| h.play.get_mut(&conn)) {
+            play.hook.discard();
+        }
+        self.guest_close_menus_and_tell(conn);
         let dim = self.dim;
-        let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+        let Some(kit) = self.take_player_kit(conn, dim) else {
             return;
         };
         self.bind_lan_residents();
         self.regions.conns_dirty = true;
         match owner {
             Some(o) if o.id != link.id => {
-                self.regions
-                    .tasks
-                    .region(o.id, move |region| region.adopt_player(kit, arrival));
+                self.regions.tasks.transfer_player(o.id, kit, arrival);
             }
             _ => self.regions.tasks.hand_off(HandOff {
                 kit,
@@ -736,12 +852,14 @@ impl Game<'_> {
         let conn = kit.guest.conn;
         let dim = self.dim;
         let on_server = self.regions.link.is_none();
-        let Some(host) = self.lan.as_mut() else {
+        if self.lan.is_none() {
             return;
-        };
-        host.give_player_kit(kit, dim);
+        }
+        self.give_player_kit(kit, dim);
         if on_server {
-            host.hub.release_away_conns(&[conn]);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.release_away_conns(&[conn]);
+            }
             self.forget_away_conn(conn);
         }
         self.bind_lan_residents();

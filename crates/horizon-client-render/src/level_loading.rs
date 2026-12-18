@@ -7,6 +7,7 @@ use crate::{
     text::Text,
 };
 use mod_api::DimensionTransitionCause;
+use std::time::{Duration, Instant};
 
 /// `Minecraft.doWorldLoad`: `max(5, 3) + ChunkLevel.RADIUS_AROUND_FULL_CHUNK + 1`.
 pub const STATUS_RADIUS: i32 = 8;
@@ -322,6 +323,11 @@ pub struct ServerLoadView {
 impl ServerLoadView {
     /// `LevelLoadListener.start`.
     pub fn start(&self, stage: Stage, total_chunks: usize) {
+        // `LoggingLevelLoadListener.start` announces the global-spawn stage
+        // in the log; the tracker ignores the stage, so progress is unmoved.
+        if stage == Stage::PrepareGlobalSpawn {
+            log::info!("Selecting global world spawn...");
+        }
         Self::lock(&self.tracker).start(stage, total_chunks);
         // `serverStage = stage`, whatever the stage.
         self.has_progress
@@ -381,21 +387,6 @@ pub const fn opaque(rgb: u32) -> u32 {
     0xFF00_0000 | (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 0xFF)
 }
 
-/// `LoadingOverlay.LOGO_BACKGROUND_COLOR` (RGB: 239, 50, 61).
-pub const LOGO_BACKGROUND_COLOR: u32 = opaque(0xEF323D);
-/// `LoadingOverlay.LOGO_BACKGROUND_COLOR_DARK` (black).
-pub const LOGO_BACKGROUND_COLOR_DARK: u32 = opaque(0x000000);
-
-/// `LoadingOverlay.BRAND_BACKGROUND`: black when `darkMojangStudiosBackground` is set,
-/// Mojang red otherwise.
-pub fn brand_background(dark: bool) -> u32 {
-    if dark {
-        LOGO_BACKGROUND_COLOR_DARK
-    } else {
-        LOGO_BACKGROUND_COLOR
-    }
-}
-
 /// `LevelLoadingScreen.extractRenderState` over its background: the text,
 /// the progress bar and the chunk map, `status(x, z)` for x and z in
 /// `0..=2 * STATUS_RADIUS` from the map's north-west corner.
@@ -441,8 +432,17 @@ pub fn draw(
     }
 }
 
-/// `LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION`, from the player's own resources.
-pub const MOJANG_STUDIOS_LOGO: &str = "gui/title/mojangstudios";
+/// One solid piece of the overlay's logo: `[x, y, width, height]` on the GUI and its
+/// ARGB color. The engine draws no logo of its own; the game supplies one.
+pub type LogoFill = ([i32; 4], u32);
+
+/// Multiply two ARGB colors channel by channel.
+fn modulate(a: u32, b: u32) -> u32 {
+    (0..4).fold(0, |out, i| {
+        let (x, y) = ((a >> (i * 8)) & 0xFF, (b >> (i * 8)) & 0xFF);
+        out | ((x * y + 127) / 255) << (i * 8)
+    })
+}
 
 /// `LoadingOverlay.extractRenderState`'s logo on a GUI `w` x `h`: the left
 /// half's corner, then each half's width and height.
@@ -468,20 +468,10 @@ fn fill_corners(batch: &mut HudBatch, atlas: &HudAtlas, [x0, y0, x1, y1]: [i32; 
     batch.fill(atlas, left as f32, top as f32, w, h, color);
 }
 
-/// Draw the branded loading overlay with its stock colors and logo.
-pub fn draw_loading_overlay(
-    batch: &mut HudBatch,
-    atlas: &HudAtlas,
-    line: &str,
-    progress: f32,
-    dark: bool,
-) {
-    draw_loading_overlay_with_style(batch, atlas, line, progress, &stock_style(dark));
-}
-
-/// The stock overlay's style, its colors in public ARGB.
-pub fn stock_style(dark: bool) -> LoadingOverlayStyle {
-    LoadingOverlayStyle::new(swap_red_blue(brand_background(dark)))
+/// The overlay's plain style: black, with no logo, in place of `LoadingOverlay`'s
+/// Mojang logo on red. Colors are public ARGB.
+pub fn stock_style() -> LoadingOverlayStyle {
+    LoadingOverlayStyle::new(0xFF00_0000)
 }
 
 /// Convert between public ARGB and the HUD vertex's little-endian RGBA.
@@ -489,53 +479,135 @@ const fn swap_red_blue(color: u32) -> u32 {
     (color & 0xFF00_FF00) | (color & 0xFF) << 16 | (color >> 16 & 0xFF)
 }
 
-/// `LoadingOverlay.extractRenderState`: background, two logo halves, the
-/// progress bar at 83.25% of the height, then the stage text above it.
+/// Startup and style previews draw immediately, without a reload's transitions:
+/// background, the `logo` fills, the progress bar at 83.25% of the height, then
+/// the stage text above it (`LoadingOverlay.extractRenderState`).
 pub fn draw_loading_overlay_with_style(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     line: &str,
     progress: f32,
     style: &LoadingOverlayStyle,
+    logo: &[LogoFill],
 ) {
-    let (w, h) = (batch.width, batch.height);
-    batch.fill(atlas, 0.0, 0.0, w, h, swap_red_blue(style.background));
-    let (x, y, half_width, logo_height) = logo_layout(w, h);
-    if !matches!(&style.logo, LoadingOverlayLogo::Hidden)
-        && let Some(r) = atlas.sprites.get(MOJANG_STUDIOS_LOGO).copied()
-    {
-        // blit(.., u, v, width, height, 120, 60, 120, 120): the left half
-        // samples the texture's top half from u = -0.0625, the right half its
-        // bottom half from u = 0.0625 (clamped, as the logo's sampler is).
-        let at = |u: f32, v: f32| {
-            let (u, v) = ((u / 120.0).clamp(0.0, 1.0), v / 120.0);
-            (r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v)
+    let half_width = draw_brand(batch, atlas, style, logo, 255, 255);
+    draw_bar(batch, atlas, half_width, progress, style, 255, line);
+}
+
+/// `LoadingOverlay` with fade-in enabled, for an in-game resource reload.
+#[derive(Default)]
+pub struct ReloadOverlay {
+    started: Option<Instant>,
+    finished: Option<Instant>,
+    progress: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReloadFrame {
+    pub progress: f32,
+    pub background_alpha: u8,
+    pub logo_alpha: u8,
+    pub bar_alpha: Option<u8>,
+}
+
+impl ReloadOverlay {
+    /// `LoadingOverlay.isReadyToFadeOut`: measured from the first draw, not worker launch.
+    pub fn ready_to_finish(&self, now: Instant) -> bool {
+        self.finished.is_none()
+            && self
+                .started
+                .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(1))
+    }
+
+    /// `LoadingOverlay.tick`: the completion callback runs before the fade starts.
+    pub fn finish(&mut self, now: Instant) {
+        self.finished = Some(now);
+    }
+
+    pub fn complete(&self, now: Instant) -> bool {
+        self.finished
+            .is_some_and(|end| now.duration_since(end) >= Duration::from_secs(2))
+    }
+
+    /// `LoadingOverlay.extractRenderState`: ease once per draw. After completion the
+    /// bar fades for one second, then the background and logo for another.
+    pub fn frame(&mut self, now: Instant, actual: f32) -> ReloadFrame {
+        let start = *self.started.get_or_insert(now);
+        let elapsed = |at| now.duration_since(at).as_millis() as f32;
+        let fade_out = self.finished.map_or(0.0, |end| elapsed(end) / 1000.0);
+        let (background_alpha, logo) = if fade_out >= 1.0 {
+            let alpha = 1.0 - (fade_out - 1.0).min(1.0);
+            ((alpha * 255.0).ceil() as u8, alpha)
+        } else {
+            let alpha = (elapsed(start) / 500.0).min(1.0);
+            ((f64::from(alpha).max(0.15) * 255.0).ceil() as u8, alpha)
         };
-        let halves = [(-0.0625, 0.0), (0.0625, 60.0)].map(|(u, v)| {
-            let (u0, v0) = at(u, v);
-            let (u1, v1) = at(u + 120.0, v + 60.0);
-            crate::hud::Rect {
-                u0,
-                v0,
-                u1,
-                v1,
-                ..r
+        self.progress = (self.progress * 0.95 + actual * (1.0 - 0.95)).clamp(0.0, 1.0);
+        ReloadFrame {
+            progress: self.progress,
+            background_alpha,
+            logo_alpha: (logo * 255.0) as u8,
+            bar_alpha: (fade_out < 1.0).then(|| ((1.0 - fade_out) * 255.0).round() as u8),
+        }
+    }
+}
+
+impl ReloadFrame {
+    pub fn draw(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        style: &LoadingOverlayStyle,
+        logo: &[LogoFill],
+    ) {
+        let half_width = draw_brand(
+            batch,
+            atlas,
+            style,
+            logo,
+            self.background_alpha,
+            self.logo_alpha,
+        );
+        if let Some(alpha) = self.bar_alpha {
+            draw_bar(batch, atlas, half_width, self.progress, style, alpha, "");
+        }
+    }
+}
+
+// Preserve the straight alpha of a mod's colors under the overlay's animation.
+fn faded(color: u32, alpha: u8) -> u32 {
+    let opacity = (color >> 24) * u32::from(alpha) / 255;
+    swap_red_blue(color & 0x00ff_ffff | opacity << 24)
+}
+
+/// `LoadingOverlay.extractRenderState`: draw the backdrop and the `logo` fills,
+/// returning the logo area's half-width for the progress bar.
+fn draw_brand(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    style: &LoadingOverlayStyle,
+    logo: &[LogoFill],
+    background_alpha: u8,
+    logo_alpha: u8,
+) -> i32 {
+    let (w, h) = (batch.width, batch.height);
+    batch.fill(
+        atlas,
+        0.0,
+        0.0,
+        w,
+        h,
+        faded(style.background, background_alpha),
+    );
+    let (_, _, half_width, _) = logo_layout(w, h);
+    if logo_alpha != 0 {
+        // Native fills record one run under `blend`; a pack's `core/gui` would add a second.
+        let mut draw_logo = |tint: u32, blend| {
+            for &([x, y, rw, rh], color) in logo {
+                let color = faded(modulate(color, tint), logo_alpha);
+                let rect = [x as f32, y as f32, rw as f32, rh as f32];
+                batch.fill_native(atlas, rect, color, blend);
             }
-        });
-        let mut draw_logo = |color, blend| {
-            let start = batch.vertices.len();
-            for (i, half) in halves.into_iter().enumerate() {
-                let left = x + i as i32 * half_width;
-                batch.rect_uv(
-                    left as f32,
-                    y as f32,
-                    half_width as f32,
-                    logo_height as f32,
-                    half,
-                    swap_red_blue(color),
-                );
-            }
-            batch.blend_since(start, blend);
         };
         match &style.logo {
             LoadingOverlayLogo::Original => draw_logo(u32::MAX, Blend::Alpha),
@@ -551,6 +623,20 @@ pub fn draw_loading_overlay_with_style(
             }
         }
     }
+    half_width
+}
+
+/// `LoadingOverlay.extractProgressBar`: the bar at 83.25% of the height.
+fn draw_bar(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    half_width: i32,
+    progress: f32,
+    style: &LoadingOverlayStyle,
+    alpha: u8,
+    line: &str,
+) {
+    let (w, h) = (batch.width, batch.height);
     let bar_y = (f64::from(h) * 0.8325) as i32;
     let x_center = (w as i32) / 2;
     let [x0, y0, x1, y1] = [
@@ -567,20 +653,23 @@ pub fn draw_loading_overlay_with_style(
             batch,
             atlas,
             [x0 + 1, y0 + 1, x1 - 1, y1 - 1],
-            swap_red_blue(background),
+            faded(background, alpha),
         );
     }
     fill_corners(
         batch,
         atlas,
         [x0 + 2, y0 + 2, x0 + filled, y1 - 2],
-        swap_red_blue(style.bar_fill),
+        faded(style.bar_fill, alpha),
     );
-    let border = swap_red_blue(style.bar_border);
+    let border = faded(style.bar_border, alpha);
     fill_corners(batch, atlas, [x0 + 1, y0, x1 - 1, y0 + 1], border);
     fill_corners(batch, atlas, [x0 + 1, y1, x1 - 1, y1 - 1], border);
     fill_corners(batch, atlas, [x0, y0, x0 + 1, y1], border);
     fill_corners(batch, atlas, [x1, y0, x1 - 1, y1], border);
+    if line.is_empty() {
+        return;
+    }
     let text = Text::literal(line);
     let tw = atlas.font.width_text(&text) as i32;
     let text_top = (y0 - 9 - 3) as f32;
@@ -597,10 +686,11 @@ pub fn draw_loading_overlay_with_style(
 #[cfg(test)]
 #[test]
 #[ignore = "requires a software Vulkan adapter"]
-fn styled_loading_overlay_blends_both_logo_halves_on_gpu() {
+fn styled_loading_overlay_blends_the_logo_fills_on_gpu() {
     use crate::{gfx::entity_pixel_test::render_hud, resource_source::ResourceSource};
     use std::fs;
 
+    // A pack that still ships Mojang's logo: the overlay must not draw it.
     let dir = tempfile::tempdir().unwrap();
     let title = dir.path().join("assets/minecraft/textures/gui/title");
     fs::create_dir_all(&title).unwrap();
@@ -614,7 +704,7 @@ fn styled_loading_overlay_blends_both_logo_halves_on_gpu() {
     writer.write_image_data(&texels).unwrap();
     writer.finish().unwrap();
     let atlas = HudAtlas::build(&ResourceSource::directory(dir.path().to_owned())).unwrap();
-    assert!(atlas.sprites.contains_key(MOJANG_STUDIOS_LOGO));
+    assert!(atlas.sprites.contains_key("gui/title/mojangstudios"));
 
     let size = [320, 240];
     let assert_pixel = |pixels: &[u8], x: usize, y: usize, expected: [u8; 4]| {
@@ -634,26 +724,50 @@ fn styled_loading_overlay_blends_both_logo_halves_on_gpu() {
         darken: 0xC0FF_80C8,
         lighten: 0x80A0_C85A,
     };
-    draw_loading_overlay_with_style(&mut styled, &atlas, "", 0.5, &style);
+    // A stem-like fill and a translucent one, in the mark's colors.
+    let logo = [
+        ([120, 75, 20, 40], 0xFFEC_EDF3),
+        ([120, 125, 20, 40], 0x5CEC_EDF3),
+    ];
+    draw_loading_overlay_with_style(&mut styled, &atlas, "", 0.5, &style, &logo);
     let pixels = render_hud(&styled, &atlas, size).expect("styled overlay software Vulkan draw");
-    // Each pass scales the color delta by texel RGB, texel alpha, and delta alpha.
-    // Red darkens to zero on both halves before the lighten pass can add to it.
-    assert_pixel(&pixels, 100, 120, [32, 101, 130, 255]);
-    assert_pixel(&pixels, 220, 120, [32, 103, 44, 255]);
+    // Each pass scales the color delta by the fill's color, its alpha, and delta alpha.
+    // On the opaque fill, red and blue darken to zero before the lighten pass adds to them.
+    assert_pixel(&pixels, 130, 95, [74, 104, 43, 255]);
     assert_pixel(&pixels, 5, 5, [24, 100, 140, 255]);
+    assert_pixel(&pixels, 60, 100, [24, 100, 140, 255]);
     assert_pixel(&pixels, 200, 199, [48, 64, 80, 255]);
     assert_pixel(&pixels, 100, 199, [160, 176, 192, 255]);
     assert_pixel(&pixels, 200, 194, [1, 2, 3, 255]);
 
-    let mut original = HudBatch::scratch(size);
-    draw_loading_overlay(&mut original, &atlas, "", 0.5, false);
-    let pixels = render_hud(&original, &atlas, size).expect("stock overlay software Vulkan draw");
-    assert_pixel(&pixels, 100, 120, [219, 75, 55, 255]);
-    assert_pixel(&pixels, 220, 120, [100, 200, 250, 255]);
-    assert_pixel(&pixels, 5, 5, [239, 50, 61, 255]);
-    assert_pixel(&pixels, 200, 199, [239, 50, 61, 255]);
+    let mut plain = HudBatch::scratch(size);
+    draw_loading_overlay_with_style(&mut plain, &atlas, "", 0.5, &stock_style(), &logo);
+    let pixels = render_hud(&plain, &atlas, size).expect("stock overlay software Vulkan draw");
+    assert_pixel(&pixels, 130, 95, [236, 237, 243, 255]);
+    assert_pixel(&pixels, 130, 145, [85, 86, 88, 255]);
+    // Where Mojang's logo was, only the background shows.
+    assert_pixel(&pixels, 60, 100, [0, 0, 0, 255]);
+    assert_pixel(&pixels, 5, 5, [0, 0, 0, 255]);
+    assert_pixel(&pixels, 200, 199, [0, 0, 0, 255]);
     assert_pixel(&pixels, 100, 199, [255; 4]);
     assert_pixel(&pixels, 200, 194, [255; 4]);
+
+    let mut overlay = ReloadOverlay::default();
+    let start = Instant::now();
+    let mut reload = HudBatch::scratch(size);
+    reload.fill(&atlas, 0.0, 0.0, 320.0, 240.0, 0xff00_0000);
+    overlay
+        .frame(start, 1.0)
+        .draw(&mut reload, &atlas, &style, &logo);
+    let pixels = render_hud(&reload, &atlas, size).expect("reload over the previous screen");
+    // First frame: 39/255 background, no logo, opaque bar eased to 5%.
+    assert_pixel(&pixels, 130, 95, [4, 15, 21, 255]);
+    assert_pixel(&pixels, 50, 199, [160, 176, 192, 255]);
+    assert_pixel(&pixels, 52, 199, [48, 64, 80, 255]);
+    let pixels = pixels.as_chunks::<4>().0;
+    for pixel in &pixels[180 * 320..194 * 320] {
+        assert_eq!(pixel, &pixels[0], "no stage text above the bar");
+    }
 }
 
 /// Mods' startup bars under the stage bar, newest first, each with its label above it, as many
@@ -909,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mojang_logo_is_a_quarter_of_the_shorter_side_and_four_times_as_wide() {
+    fn the_logo_area_is_a_quarter_of_the_shorter_side_and_four_times_as_wide() {
         // 320x240: min(240, 240) / 4 = 60 high, two halves of 120.
         assert_eq!(logo_layout(320.0, 240.0), (40, 90, 120, 60));
         // A tall frame sizes the logo by three quarters of its width.
@@ -924,14 +1038,6 @@ mod tests {
         let eased = smooth(0.0, 1.0);
         assert_eq!(eased, 0.2);
         assert!((smooth(eased, 1.0) - 0.36).abs() < 1e-6);
-    }
-
-    #[test]
-    fn brand_background_matches_dark_mojang_studios_setting() {
-        assert_eq!(brand_background(true), LOGO_BACKGROUND_COLOR_DARK);
-        assert_eq!(brand_background(false), LOGO_BACKGROUND_COLOR);
-        assert_eq!(LOGO_BACKGROUND_COLOR_DARK, 0xFF00_0000);
-        assert_eq!(LOGO_BACKGROUND_COLOR, crate::hud::rgba(239, 50, 61, 255));
     }
 
     #[test]
@@ -952,12 +1058,6 @@ mod tests {
     fn file_fixer_cancel_sits_below_the_centre() {
         assert_eq!(file_fixer_cancel(427.0, 240.0), (113.0, 220.0));
         assert_eq!(file_fixer_cancel(426.0, 241.0), (113.0, 220.0));
-    }
-
-    #[test]
-    fn the_stock_style_hands_mods_mojang_red_as_argb() {
-        assert_eq!(stock_style(false).background, 0xFFEF_323D);
-        assert_eq!(stock_style(true).background, 0xFF00_0000);
     }
 
     #[test]
@@ -1001,6 +1101,24 @@ mod tracker_tests {
         view.update(Stage::LoadPlayerChunks, 49, 49);
         view.finish(Stage::LoadPlayerChunks);
         assert_eq!(view.server_progress(), 1.0);
+    }
+
+    /// `LoggingLevelLoadListener.start` logs "Selecting global world spawn..."
+    /// for the stage the progress tracker ignores: the line is emitted and
+    /// progress does not move.
+    #[test]
+    fn starting_the_global_spawn_stage_logs_without_moving_progress() {
+        let view = ServerLoadView::default();
+        let ((), logs) = crate::test_log::capture(|| {
+            view.start(Stage::PrepareGlobalSpawn, 0);
+        });
+        assert!(
+            logs.iter()
+                .any(|line| line == "Selecting global world spawn..."),
+            "{logs:?}"
+        );
+        assert!(view.has_progress());
+        assert_eq!(view.server_progress(), 0.0);
     }
 
     #[test]

@@ -33,6 +33,8 @@ fn world_view_slot_delivers_only_drawable_requests() {
         },
         world_drawn_hooked: || true,
         hand_drawn_hooked: || false,
+        world_clouds: |_| {},
+        world_clouds_hooked: || false,
     });
     assert!(render_slots::world_drawn_hooked());
     assert!(render_slots::needs().entity_spans);
@@ -54,6 +56,7 @@ fn world_view_slot_delivers_only_drawable_requests() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target = color.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -91,6 +94,8 @@ fn world_view_slot_delivers_only_drawable_requests() {
         render_needs: |_| panic!("second provider replaced the first"),
         world_drawn_hooked: || false,
         hand_drawn_hooked: || false,
+        world_clouds: |_| panic!("second provider replaced the first"),
+        world_clouds_hooked: || false,
     });
     assert!(render_slots::world_drawn_hooked());
     assert!(render_slots::needs().world_depth);

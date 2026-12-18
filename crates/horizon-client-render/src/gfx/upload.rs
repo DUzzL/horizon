@@ -438,8 +438,9 @@ fn create_banded(
                 );
                 (offset, staged, y) = (offset + bytes, staged + bytes, y + rows);
                 if staged >= band {
-                    let index = queue.submit([]);
-                    if let Some(earlier) = previous.replace(index) {
+                    if let Some(index) = queue.submit([])
+                        && let Some(earlier) = previous.replace(index)
+                    {
                         let _ = device.poll(wgpu::PollType::Wait {
                             submission_index: Some(earlier),
                             timeout: None,
@@ -458,9 +459,7 @@ mod tests {
     use super::*;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     /// Every mip level of one layer, read back as tightly packed RGBA8.
@@ -531,6 +530,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let (expected, actual) = (texture(), texture());
@@ -716,6 +716,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             };
             let len = (0..mips)
                 .map(|l| (edge >> l) * (edge >> l) * 4)
@@ -825,6 +826,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let (expected, actual) = (make(), make());

@@ -18,7 +18,11 @@ pub(super) struct StartupMenu {
     /// The credits from Credits & Attribution, and their last frame.
     win: Option<(horizon_client::win_screen::WinScreen, Instant)>,
     root: PathBuf,
-    cursor: (f32, f32),
+    /// The merged pack source once the loader publishes it: the language list
+    /// and load read it (as the in-game screen reads its pack), falling back
+    /// to the prepared root alone before it arrives.
+    source: Option<horizon_assets::resource_source::ResourceSource>,
+    cursor: GuiPointer,
     pointer: (f64, f64),
     modifiers: ModifiersState,
     physical_keys: HashSet<KeyCode>,
@@ -105,9 +109,35 @@ impl StartupMenu {
         Ok(menu)
     }
 
+    /// The languages the menu offers: from the merged pack source once it
+    /// arrived, else from the prepared root alone.
+    fn languages(&self) -> Vec<horizon_client::lang::LanguageInfo> {
+        match &self.source {
+            Some(source) => horizon_client::lang::available(&[source]),
+            None => horizon_client::lang::available(&[&
+                horizon_assets::resource_source::ResourceSource::directory(self.root.clone()),
+            ]),
+        }
+    }
+
+    /// `settings.language` loaded the same way: a pack language selected in
+    /// this menu keeps its pack's files.
+    fn load_language(&self, code: &str) -> horizon_client::lang::Language {
+        match &self.source {
+            Some(source) => horizon_client::lang::Language::load(&[source], code),
+            None => horizon_client::lang::Language::load(
+                &[&horizon_assets::resource_source::ResourceSource::directory(
+                    self.root.clone(),
+                )],
+                code,
+            ),
+        }
+    }
+
     pub(super) fn set_root(
         &mut self,
         root: PathBuf,
+        source: horizon_assets::resource_source::ResourceSource,
         settings: &Settings,
         additional_data: Arc<[Arc<horizon_client::datapack::DataPack>]>,
         splashes: &str,
@@ -115,12 +145,8 @@ impl StartupMenu {
         horizon_client::ui::load_metadata(
             &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
         );
-        horizon_client::lang::set(horizon_client::lang::Language::load(
-            &[&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )],
-            &settings.language,
-        ));
+        self.source = Some(source);
+        horizon_client::lang::set(self.load_language(&settings.language));
         self.root = root;
         if self.title.is_none() {
             let mut title = Title::new(
@@ -130,10 +156,14 @@ impl StartupMenu {
             );
             title.last_server = settings.file.string("lastServer");
             title.skip_multiplayer_warning = settings.file.bool("skipMultiplayerWarning");
-            // Gui.addInitialScreens: the accessibility onboarding comes first.
-            if settings.file.bool("onboardAccessibility") {
+            // Gui.addInitialScreens: the accessibility onboarding comes first,
+            // and having queued it makes the initial title keep its logo
+            // through the fade-in (`new TitleScreen(true, LogoRenderer(keep))`).
+            let onboarding = settings.file.bool("onboardAccessibility");
+            if onboarding {
                 title.start_onboarding();
             }
+            title.start_title_fade(onboarding);
             self.title = Some(title);
         }
         if let Some(title) = &mut self.title {
@@ -213,12 +243,12 @@ impl StartupMenu {
             if let Some(now) = self.key_focus
                 && now.rect != focus.rect
             {
-                self.cursor = now.center();
+                self.cursor = now.center().into();
                 self.key_nudge = None;
             }
         }
         self.narration
-            .frame(gui, self.cursor, self.key_focus.map(|t| t.rect));
+            .frame(gui, self.cursor.pixel(), self.key_focus.map(|t| t.rect));
     }
 
     /// Which screen is open, as far as the keyboard's focus cares.
@@ -300,9 +330,39 @@ impl StartupMenu {
         )
     }
 
+    /// `InputWithModifiers.hasControlDownWithQuirk`, as in `Game`'s: the
+    /// edit shortcuts' modifier held on the keyboard, read from the
+    /// physical keys as well as the live modifiers word.
+    fn has_control_down_with_quirk(&self) -> bool {
+        let held = |keys: [KeyCode; 2]| keys.iter().any(|k| self.physical_keys.contains(k));
+        if cfg!(target_os = "macos") {
+            self.modifiers.super_key() || held([KeyCode::SuperLeft, KeyCode::SuperRight])
+        } else {
+            self.modifiers.control_key() || held([KeyCode::ControlLeft, KeyCode::ControlRight])
+        }
+    }
+
     /// `Screen.keyPressed` on the title screens: the action a key starts (Enter confirms, see `confirm_key` in title.rs).
     fn title_key(&mut self, event: &KeyEvent, viewport: (f32, f32)) -> Action {
         let shortcut = self.shortcut(event);
+        self.title_key_code(
+            event.physical_key,
+            event.text.as_deref(),
+            shortcut,
+            viewport,
+        )
+    }
+
+    /// `title_key`'s press on `physical_key` (`text`: what it types;
+    /// `shortcut`: the press as an edit shortcut).
+    fn title_key_code(
+        &mut self,
+        physical_key: PhysicalKey,
+        text: Option<&str>,
+        shortcut: Option<clipboard::EditShortcut>,
+        viewport: (f32, f32),
+    ) -> Action {
+        let edit_ctrl = self.has_control_down_with_quirk();
         let Some(title) = &mut self.title else {
             return Action::None;
         };
@@ -328,14 +388,14 @@ impl StartupMenu {
         } else {
             self.modifiers.control_key()
         };
-        if let PhysicalKey::Code(key) = event.physical_key
+        if let PhysicalKey::Code(key) = physical_key
             && title
                 .tab_bar_key(key, ctrl, self.modifiers.shift_key())
                 .is_some()
         {
             return Action::None;
         }
-        match event.physical_key {
+        match physical_key {
             PhysicalKey::Code(KeyCode::Escape) => title.escape(),
             PhysicalKey::Code(KeyCode::F5) => title.refresh_servers(),
             PhysicalKey::Code(key) if title.page_missing_mods(key, viewport) => {}
@@ -359,11 +419,9 @@ impl StartupMenu {
                 | KeyCode::Home
                 | KeyCode::End),
             ) if title.has_caret_field() => {
-                title.field_key(
-                    key,
-                    self.modifiers.control_key(),
-                    self.modifiers.shift_key(),
-                );
+                // `EditBox.keyPressed` on the title screens' fields: the
+                // word modifier is `hasControlDownWithQuirk`.
+                title.field_key(key, edit_ctrl, self.modifiers.shift_key());
             }
             PhysicalKey::Code(
                 key @ (KeyCode::ArrowLeft
@@ -381,11 +439,11 @@ impl StartupMenu {
                 if cleared {
                     title.search_changed();
                 }
-                if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
+                if physical_key == PhysicalKey::Code(KeyCode::Backspace) {
                     if !cleared {
                         title.backspace();
                     }
-                } else if let Some(text) = &event.text {
+                } else if let Some(text) = text {
                     title.type_text(text);
                 }
             }
@@ -417,7 +475,7 @@ pub(super) fn spawn_loader(
     let settings = settings.clone();
     let vanilla_root = vanilla_root.to_path_buf();
     let mut mod_sources = options.mods.clone();
-    mod_sources.capture_code_switches(&settings.mods.disabled);
+    mod_sources.capture_code_switches(&settings.mods.effective_disabled(&mod_sources.native));
     let world = launch_world(options).map(str::to_owned);
     let progress = progress.clone();
     let handle = horizon_guest_stack::builder()
@@ -432,7 +490,7 @@ pub(super) fn spawn_loader(
                     });
             let result = root
                 .and_then(|root| {
-                    load_resources(
+                    super::resource_load::load_resources_with_source(
                         root,
                         super::pack_finders::data_packs(&mod_sources),
                         world.as_deref(),
@@ -442,8 +500,12 @@ pub(super) fn spawn_loader(
                         true,
                         load_role,
                         &progress,
-                        &mut |gui, root| {
-                            let _ = sender.send(LoaderMsg::Ui(gui, root.to_path_buf()));
+                        &mut |gui, root, source| {
+                            let _ = sender.send(LoaderMsg::Ui(
+                                gui,
+                                root.to_path_buf(),
+                                source.clone(),
+                            ));
                         },
                     )
                 })
@@ -464,7 +526,7 @@ impl Loading {
         if self.loaded.is_none() && !self.delivered {
             loop {
                 match self.receiver.try_recv() {
-                    Ok(LoaderMsg::Ui(gui, root)) => self.set_ui(gui, root),
+                    Ok(LoaderMsg::Ui(gui, root, source)) => self.set_ui(gui, root, source),
                     Ok(LoaderMsg::Done(result)) => {
                         self.loaded = Some(result);
                         self.delivered = true;
@@ -542,11 +604,8 @@ impl Loading {
     }
 
     fn update_menu_cursor(&mut self) {
-        let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
-        self.menu.cursor = (
-            self.menu.pointer.0 as f32 / batch.scale,
-            self.menu.pointer.1 as f32 / batch.scale,
-        );
+        let metrics = Game::gui_metrics(self.menu_size(), self.settings.gui_scale_inputs());
+        self.menu.cursor = metrics.project(self.menu.pointer.into());
     }
 
     fn menu_size(&self) -> [u32; 2] {
@@ -581,9 +640,7 @@ impl Loading {
 
     fn open_menu_options(&mut self, page: Page) {
         self.menu.options.open_at(false, page);
-        self.menu.options.languages = horizon_client::lang::available(&[
-            &horizon_assets::resource_source::ResourceSource::directory(self.menu.root.clone()),
-        ]);
+        self.menu.options.languages = self.menu.languages();
         let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
             super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
         });
@@ -619,12 +676,7 @@ impl Loading {
                     self.save_menu_settings();
                 }
                 Event::Language(code) => {
-                    horizon_client::lang::set(horizon_client::lang::Language::load(
-                        &[&horizon_assets::resource_source::ResourceSource::directory(
-                            self.menu.root.clone(),
-                        )],
-                        &code,
-                    ));
+                    horizon_client::lang::set(self.menu.load_language(&code));
                     self.save_menu_settings();
                 }
                 Event::Packs(_) => {
@@ -837,8 +889,8 @@ impl Loading {
         let events = self.menu.options.click(
             &mut self.settings,
             &gui.atlas,
-            self.menu.cursor.0,
-            self.menu.cursor.1,
+            self.menu.cursor.input().0,
+            self.menu.cursor.input().1,
             (batch.width, batch.height),
             [size[0] as i32, size[1] as i32],
             drag,
@@ -913,7 +965,7 @@ impl Loading {
                     self.update_menu_cursor();
                 }
                 if *state == ElementState::Pressed && *button == MouseButton::Left {
-                    let (cx, cy) = self.menu.cursor;
+                    let (cx, cy) = self.menu.cursor.input();
                     self.menu.key_origin = self
                         .menu_key_targets()
                         .into_iter()
@@ -1001,6 +1053,8 @@ impl Loading {
             typing,
             rows_take_enter,
             gui: (batch.width, batch.height),
+            editor: false,
+            editor_editing: false,
         };
         let act = key_focus::act(nav, focus, &targets, ctx);
         if act == Act::Pass {
@@ -1067,7 +1121,7 @@ impl Loading {
         let left = self.menu.key_focus.replace(target);
         self.menu.key_nudge = None;
         self.menu.key_slider_edit = false;
-        self.menu.cursor = target.center();
+        self.menu.cursor = target.center().into();
         if left.is_some_and(|l| l.rect == target.rect) {
             return;
         }
@@ -1092,7 +1146,7 @@ impl Loading {
 
     /// A left click at `at` (GUI pixels), the pointer staying there.
     fn menu_key_click(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32)) {
-        self.menu.cursor = at;
+        self.menu.cursor = at.into();
         let was = std::mem::replace(&mut self.menu.key_synthetic, true);
         for state in [ElementState::Pressed, ElementState::Released] {
             let click = WindowEvent::MouseInput {
@@ -1134,7 +1188,11 @@ impl Loading {
         let f11 = matches!(&event, WindowEvent::KeyboardInput { event, .. }
             if event.physical_key == PhysicalKey::Code(KeyCode::F11));
         if !f11 && !synthetic {
-            super::narrator::narrate_input(&mut self.menu.narration, &event, self.menu.cursor);
+            super::narrator::narrate_input(
+                &mut self.menu.narration,
+                &event,
+                self.menu.cursor.input(),
+            );
         }
         // Screen.keyPressed: Tab, the arrows and Enter move and press the
         // focus, unless the focused widget or the screen keeps them.
@@ -1224,8 +1282,11 @@ impl Loading {
                         .as_ref()
                         .map_or([1280, 720], |r| [r.config.width, r.config.height]);
                     let b = HudBatch::new(size, self.settings.gui_scale_inputs());
-                    title.drag(self.menu.cursor, (b.width, b.height));
-                    title.drag_field(&self.gui.as_ref().unwrap().atlas, self.menu.cursor.0);
+                    title.drag(self.menu.cursor.input(), (b.width, b.height));
+                    title.drag_field(
+                        &self.gui.as_ref().unwrap().atlas,
+                        self.menu.cursor.input().0,
+                    );
                 }
             }
             WindowEvent::MouseInput { state, button, .. } if self.menu.options_open => {
@@ -1256,19 +1317,19 @@ impl Loading {
                         title.release_field();
                     } else {
                         let (action, _) = title.click(
-                            self.menu.cursor.0,
-                            self.menu.cursor.1,
+                            self.menu.cursor.input().0,
+                            self.menu.cursor.input().1,
                             (batch.width, batch.height),
                         );
                         title.press_field(
                             &gui.atlas,
-                            self.menu.cursor,
+                            self.menu.cursor.input(),
                             (batch.width, batch.height),
                             self.menu.modifiers.shift_key(),
                         );
                         title.press_rules(
                             &gui.atlas,
-                            self.menu.cursor,
+                            self.menu.cursor.input(),
                             (batch.width, batch.height),
                         );
                         self.menu_action(event_loop, action);
@@ -1285,8 +1346,8 @@ impl Loading {
                 let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
                 if let Some(title) = &mut self.menu.title {
                     title.select_world_at(
-                        self.menu.cursor.0,
-                        self.menu.cursor.1,
+                        self.menu.cursor.input().0,
+                        self.menu.cursor.input().1,
                         (batch.width, batch.height),
                     );
                 }
@@ -1307,13 +1368,17 @@ impl Loading {
                     let events = self.menu.options.wheel(
                         &mut self.settings,
                         (batch.width, batch.height),
-                        self.menu.cursor,
+                        self.menu.cursor.input(),
                         [size[0] as i32, size[1] as i32],
                         amount,
                     );
                     self.menu_option_events(events);
                 } else if let Some(title) = &mut self.menu.title {
-                    title.scroll_worlds(amount, self.menu.cursor, (batch.width, batch.height));
+                    title.scroll_worlds(
+                        amount,
+                        self.menu.cursor.input(),
+                        (batch.width, batch.height),
+                    );
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -1421,12 +1486,15 @@ impl Loading {
             self.menu
                 .options
                 .draw_background(&self.settings, output, batch, &gui.atlas);
+            self.menu.options.draw_contents(
+                &self.settings,
+                batch,
+                &gui.atlas,
+                self.menu.cursor.pixel(),
+            );
             self.menu
                 .options
-                .draw_contents(&self.settings, batch, &gui.atlas, self.menu.cursor);
-            self.menu
-                .options
-                .draw_overlays(batch, &gui.atlas, self.menu.cursor);
+                .draw_overlays(batch, &gui.atlas, self.menu.cursor.pixel());
         } else if let Some(title) = &mut self.menu.title {
             title.mods = self.settings.mods.installed.len();
             title.poll_backup();
@@ -1450,7 +1518,7 @@ impl Loading {
                 &gui.atlas,
                 items,
                 batch,
-                self.menu.cursor,
+                self.menu.cursor.pixel(),
                 self.settings.file.bool("hideSplashTexts"),
                 self.settings.file.bool("hideServerAddress"),
                 &mut |_, _| {},
@@ -1741,6 +1809,71 @@ mod tests {
         }
     }
 
+    /// The loading menu's languages come from the merged pack source once the
+    /// loader published it: a pack-only language is offered (and loadable),
+    /// as on the in-game screen.
+    #[test]
+    fn the_menu_offers_a_pack_only_language_once_the_source_arrives() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-startup-menu-languages-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vanilla = root.join("vanilla");
+        let pack = root.join("pack");
+        std::fs::create_dir_all(vanilla.join("assets/minecraft/lang")).unwrap();
+        std::fs::write(
+            vanilla.join("assets/minecraft/lang/en_us.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(pack.join("assets/minecraft/lang")).unwrap();
+        std::fs::write(pack.join("assets/minecraft/lang/xx_yy.json"), "{}").unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"pack_format":1},"language":{"xx_yy":{"name":"Xh","region":"Yland"}}}"#,
+        )
+        .unwrap();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        loading.menu.root = vanilla.clone();
+        loading.open_menu_options(Page::Language);
+        let codes = |loading: &Loading| {
+            loading
+                .menu
+                .options
+                .languages
+                .iter()
+                .map(|info| info.code.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !codes(&loading).iter().any(|code| code == "xx_yy"),
+            "before the source arrives only the prepared root speaks: {:?}",
+            codes(&loading)
+        );
+        // As the loader composes it: the merged source over the vanilla root,
+        // not the pack folder alone.
+        let pack_obj = horizon_client::packs::Pack::mod_layer(
+            "file/Pack".into(),
+            horizon_client::packs::Source::Dir(pack.clone()),
+        );
+        loading.menu.source = Some(
+            horizon_client::packs::resources(
+                horizon_assets::resource_source::ResourceSource::directory(vanilla.clone()),
+                &[pack_obj],
+            )
+            .unwrap(),
+        );
+        loading.open_menu_options(Page::Language);
+        assert!(
+            codes(&loading).iter().any(|code| code == "xx_yy"),
+            "the pack language is offered: {:?}",
+            codes(&loading)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn loading(receiver: Receiver<LoaderMsg>) -> Loading {
         Loading {
             window: None,
@@ -1863,7 +1996,7 @@ mod tests {
         first.menu.pointer = (400.0, 200.0);
         first.apply_menu_settings();
         assert_eq!(view(&first), (4.0, 240.0, 180.0));
-        assert_eq!(first.menu.cursor, (100.0, 50.0));
+        assert_eq!(first.menu.cursor.input(), (100.0, 50.0));
     }
 
     #[test]
@@ -2022,7 +2155,7 @@ mod tests {
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
             sender
-                .send(LoaderMsg::Ui(gui(&worker_root), worker_root))
+                .send(LoaderMsg::Ui(gui(&worker_root), worker_root.clone(), horizon_assets::resource_source::ResourceSource::directory(worker_root)))
                 .unwrap();
             published.send(()).unwrap();
             wait.recv().unwrap();
@@ -2047,7 +2180,7 @@ mod tests {
             options: Default::default(),
         };
         title.type_text("My world");
-        loading.set_ui(gui(&root), root);
+        loading.set_ui(gui(&root), root.clone(), horizon_assets::resource_source::ResourceSource::directory(root));
         let action = loading.menu.title.as_ref().unwrap().create_action();
         loading.menu.queue_entry(action, "Player".into());
         assert!(
@@ -2136,5 +2269,74 @@ mod tests {
             loading.poll_menu_resources().unwrap_err().to_string(),
             "resource loader stopped before finishing: no loader thread was running"
         );
+    }
+}
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::*;
+    use horizon_core::nbt::Tag;
+
+    /// `EditBox.keyPressed` on the title screens' fields word-steps on
+    /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
+    /// modifiers word bit) deletes the word from the world search box,
+    /// where plain Ctrl would delete one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_title_search() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-editbox-quirk-{}",
+            std::process::id()
+        ));
+        let saves = root.join("saves");
+        std::fs::create_dir_all(saves.join("World")).unwrap();
+        crate::save::write_dat(
+            &saves.join("World").join("level.dat"),
+            Tag::compound([(
+                "Data",
+                Tag::compound([
+                    ("LevelName", Tag::String("World".into())),
+                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                    ("GameType", Tag::Int(1)),
+                    ("allowCommands", Tag::Byte(1)),
+                    (
+                        "WorldGenSettings",
+                        Tag::compound([("seed", Tag::Long(123456))]),
+                    ),
+                    (
+                        "Version",
+                        Tag::compound([("Name", Tag::String("26.3".into()))]),
+                    ),
+                    ("UnmodeledData", Tag::Long(987654321)),
+                ]),
+            )]),
+        )
+        .unwrap();
+        let mut title = Title::new(saves, &root, "");
+        title.enter_singleplayer();
+        title.click(240.0, 30.0, (480.0, 262.0));
+        title.type_text("hello world");
+        let mut menu = StartupMenu {
+            title: Some(title),
+            ..Default::default()
+        };
+        // Only the platform edit modifier (Cmd on macOS, Control
+        // elsewhere), so an inverted platform choice fails this test.
+        if cfg!(target_os = "macos") {
+            menu.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            menu.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        menu.title_key_code(
+            winit::keyboard::PhysicalKey::Code(KeyCode::Backspace),
+            None,
+            None,
+            (480.0, 262.0),
+        );
+        assert_eq!(
+            menu.title.as_ref().unwrap().search_text(),
+            "hello ",
+            "the word modifier deleted one character, not the word"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -17,7 +17,12 @@ impl Game<'_> {
         self.amethyst_projectile_hit(pos);
         // The level is built only for a big dripleaf.
         if self.with_level_at_class(pos, Class::BigDripleaf, |blocks, level, ticks| {
-            blocks.big_dripleaf_projectile_hit(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
+            blocks.big_dripleaf_projectile_hit(
+                level,
+                ticks,
+                BlockPos::new(pos[0], pos[1], pos[2]),
+                projectile.id,
+            )
         }) {
             self.process_level_events()?;
         }
@@ -26,10 +31,13 @@ impl Game<'_> {
 
     /// `TargetBlock.onProjectileHit`: a target block takes its power from
     /// where the projectile landed and resets after 20 ticks for an arrow, 8
-    /// for any other projectile. A player's shot counts as a target hit.
+    /// for any other projectile. A player's shot counts as a target hit;
+    /// `source` is the projectile itself, for the predicate's `nbt` (none for
+    /// a fishing bobber, which keeps no compound here).
     pub(super) fn target_block_hit(
         &mut self,
         p: &ProjectileHitter,
+        source: Option<&horizon_client::projectiles::Projectile>,
         pos: [i32; 3],
         at: Vec3,
         face: [i32; 3],
@@ -46,11 +54,9 @@ impl Game<'_> {
             self.native_target_hit(self.dim.id(), pos, strength);
             if p.owner == Some(Who::Player) && (p.guest.is_none() || p.guest == self.lan_acting) {
                 self.award_custom_stat("target_hit", 1);
-                let projectile = horizon_client::advancements::EntityView {
-                    kind: p.kind.to_owned(),
-                    position: [p.position.x, p.position.y, p.position.z],
-                    ..Default::default()
-                };
+                let projectile = self.projectile_view(p.kind, p.position, |g| {
+                    source.and_then(|s| g.projectile_nbt(s))
+                });
                 self.trigger_target_hit(&projectile, strength);
             }
         }

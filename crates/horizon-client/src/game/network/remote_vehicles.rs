@@ -16,9 +16,11 @@
 use super::{Game, Keys, ray_box};
 use crate::Result;
 use horizon_client::mobs::{Mob, MobEvent, equine, happy_ghast};
-use horizon_client::{keybinds, text::Text};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Serverbound as S};
+
+#[path = "remote_vehicles/passengers.rs"]
+mod passengers;
 
 /// An object under the crosshair: its entity id, how far along the view it
 /// was hit, and where (`EntityHitResult.getLocation` minus the entity's
@@ -50,6 +52,19 @@ pub(super) struct EntityPick {
     pub distance: f64,
     pub location: [f64; 3],
     pub kind: PickKind,
+}
+
+fn knot_box(block: [i32; 3]) -> (Vec3, Aabb) {
+    let knot = horizon_client::mobs::leash::knot_state(block);
+    let p = knot.position;
+    let half = knot.width / 2.0;
+    (
+        p,
+        Aabb::new(
+            Vec3::new(p.x - half, p.y, p.z - half),
+            Vec3::new(p.x + half, p.y + knot.height, p.z + half),
+        ),
+    )
 }
 
 impl EntityPick {
@@ -104,8 +119,16 @@ impl Game<'_> {
     /// the server for every entity a vanilla client's would, and never passes through one
     /// to what is behind. `attacking` keeps the special cases of each turn's own hit tests.
     pub(super) fn crosshair_entity(&self, attacking: bool) -> Option<EntityPick> {
+        self.crosshair_entity_with_mob(attacking, || self.mob_hit())
+    }
+
+    pub(super) fn crosshair_entity_with_mob(
+        &self,
+        attacking: bool,
+        mob: impl FnOnce() -> Option<(usize, f64, [f64; 3])>,
+    ) -> Option<EntityPick> {
         let (eye, dir) = self.aim()?;
-        let reach = self.entity_reach;
+        let reach = self.entity_interaction_range();
         let at = |d: f64, origin: Vec3| {
             [
                 eye[0] + dir[0] * d - origin.x,
@@ -146,10 +169,7 @@ impl Game<'_> {
                 .filter(|c| c.id != 0 && !self.same_camera_vehicle_chain(c.id))
             {
                 let p = c.position;
-                let bounds = Aabb::new(
-                    Vec3::new(p.x - 1.0, p.y, p.z - 1.0),
-                    Vec3::new(p.x + 1.0, p.y + 2.0, p.z + 1.0),
-                );
+                let bounds = self.client_crystal_bounds(c);
                 if let Some(d) = ray_box(eye, dir, reach, bounds) {
                     offer(EntityPick {
                         id: c.id as i32,
@@ -168,7 +188,7 @@ impl Game<'_> {
                 });
             }
         }
-        if let Some((i, d, location)) = self.mob_hit() {
+        if let Some((i, d, location)) = mob() {
             offer(EntityPick {
                 id: self.mobs[i].id as i32,
                 distance: d,
@@ -203,17 +223,96 @@ impl Game<'_> {
             .iter()
             .filter(|&(&id, _)| !self.same_camera_vehicle_chain(id))
             .filter_map(|(&id, &block)| {
-                let knot = horizon_client::mobs::leash::knot_state(block);
-                let p = knot.position;
-                let half = knot.width / 2.0;
-                let bounds = Aabb::new(
-                    Vec3::new(p.x - half, p.y, p.z - half),
-                    Vec3::new(p.x + half, p.y + knot.height, p.z + half),
-                );
-                ray_box(eye, dir, self.entity_reach, bounds)
+                let (p, bounds) = knot_box(block);
+                ray_box(eye, dir, self.entity_interaction_range(), bounds)
                     .map(|d| (id as i32, d, [p.x, p.y, p.z]))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Non-mob candidates from `EntitySelector.CAN_BE_PICKED`. The ordinary
+    /// pick measures from the eye. This one starts at the minimum reach and
+    /// can graze an entity by the item's margin, so it needs the boxes.
+    pub(super) fn camera_object_boxes(&self, boxes: &mut Vec<(usize, Aabb)>) {
+        let mut offer = |id: u32, bounds: Aabb| {
+            if !self.same_camera_vehicle_chain(id) {
+                boxes.push((id as usize, bounds));
+            }
+        };
+        for stand in self.armor_stands.iter().filter(|a| !a.marker) {
+            offer(stand.id, self.client_armor_stand_bounds(stand));
+        }
+        for t in self.tnts.iter().filter(|t| t.id != 0) {
+            offer(
+                t.id,
+                self.client_copy_box(t.id, t.position, [0.98, 0.98, 0.15], t.bounds()),
+            );
+        }
+        for f in self.falling.iter().filter(|f| f.id != 0) {
+            offer(f.id, self.client_falling_block_bounds(f));
+        }
+        for b in &self.boats {
+            offer(b.id, self.client_boat_bounds(b));
+        }
+        for c in &self.carts {
+            offer(c.id, self.client_cart_bounds(c));
+        }
+        for (&id, i) in &self.interactions {
+            offer(id as u32, self.client_interaction_bounds(id as u32, i));
+        }
+        for c in self.crystals.iter().filter(|c| c.id != 0) {
+            offer(c.id, self.client_crystal_bounds(c));
+        }
+        if let Some(d) = self.dragon.as_ref().filter(|d| d.alive() && d.id != 0) {
+            for i in 0..8 {
+                offer(d.id + 1 + i as u32, d.part_geometry(i).1);
+            }
+        }
+        for (&id, &block) in &self.remote_knots {
+            offer(id, knot_box(block).1);
+        }
+        for p in self
+            .creatures
+            .projectiles
+            .iter()
+            .filter(|p| p.id != 0 && self.attackable_projectile(p))
+        {
+            offer(p.id, self.client_projectile_bounds(p));
+        }
+        let extents = |(lo, hi): ([f64; 3], [f64; 3])| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+        };
+        for c in &self.cushions {
+            offer(c.id, extents(c.bounds()));
+        }
+        let paintings = self
+            .paintings
+            .iter()
+            .map(|p| (p.id, "painting", p.bounds()));
+        let frames = self.item_frames.iter().map(|f| {
+            (
+                f.id,
+                if f.glow {
+                    "glow_item_frame"
+                } else {
+                    "item_frame"
+                },
+                f.bounds(),
+            )
+        });
+        for (id, kind, b) in paintings.chain(frames) {
+            if self.same_camera_vehicle_chain(id) {
+                continue;
+            }
+            let mut canceled = false;
+            self.native_client_targeting(kind, id as i32, &mut canceled);
+            if !canceled {
+                boxes.push((id as usize, extents(b)));
+            }
+        }
     }
 
     /// Whether a use starts on an entity: the crosshair's `EntityHitResult`.
@@ -269,22 +368,23 @@ impl Game<'_> {
             let p = self.carts[i].position;
             hits.push((self.carts[i].id as i32, d, [p.x, p.y, p.z]));
         }
-        if let Some((tnt, distance)) = self.primed_tnt_hit(self.entity_reach) {
+        if let Some((tnt, distance)) = self.primed_tnt_hit(self.entity_interaction_range()) {
             let p = tnt.position;
             hits.push((tnt.id as i32, distance, [p.x, p.y, p.z]));
         }
-        if let Some((falling, distance)) = self.falling_block_hit(self.entity_reach) {
+        if let Some((falling, distance)) = self.falling_block_hit(self.entity_interaction_range()) {
             let p = falling.position;
             hits.push((falling.id as i32, distance, [p.x, p.y, p.z]));
         }
         // Interaction.isPickable: an invisible box the server clicks through
         // to its scripts, for both uses and attacks.
-        let reach = self.entity_reach;
+        let reach = self.entity_interaction_range();
         for (&id, i) in &self.interactions {
             if self.same_camera_vehicle_chain(id as u32) {
                 continue;
             }
-            if let Some(d) = ray_box(eye, dir, reach, i.bounds()) {
+            let bounds = self.client_interaction_bounds(id as u32, i);
+            if let Some(d) = ray_box(eye, dir, reach, bounds) {
                 let p = i.position;
                 hits.push((id, d, [p.x, p.y, p.z]));
             }
@@ -296,17 +396,14 @@ impl Game<'_> {
             // EndCrystal.isPickable: its 2 x 2 box, with the server's entity
             // id, not special_targets' local projectile target id.
             // Entity.interact passes on a crystal, so right clicks use the item.
-            let reach = self.entity_reach;
+            let reach = self.entity_interaction_range();
             for c in self
                 .crystals
                 .iter()
                 .filter(|c| c.id != 0 && !self.same_camera_vehicle_chain(c.id))
             {
                 let p = c.position;
-                let bounds = Aabb::new(
-                    Vec3::new(p.x - 1.0, p.y, p.z - 1.0),
-                    Vec3::new(p.x + 1.0, p.y + 2.0, p.z + 1.0),
-                );
+                let bounds = self.client_crystal_bounds(c);
                 if let Some(d) = ray_box(eye, dir, reach, bounds) {
                     hits.push((c.id as i32, d, [p.x, p.y, p.z]));
                 }
@@ -438,177 +535,6 @@ impl Game<'_> {
         for interaction in self.interactions.values_mut() {
             if interaction.vehicle == Some(old_u32) {
                 interaction.vehicle = None;
-            }
-        }
-    }
-
-    /// `ClientPacketListener.handleSetEntityPassengersPacket`: who rides
-    /// `vehicle` now. The local player gets in or out; mobs and other
-    /// players sit where the server keeps them.
-    pub(super) fn remote_set_passengers(&mut self, vehicle: i32, passengers: &[i32]) {
-        let Some(me) = self.remote.as_ref().map(|r| r.entity_id) else {
-            return;
-        };
-        // An unknown vehicle, dragon part, marker or ominous item spawner
-        // cannot accept passengers and leaves existing rides alone.
-        if !self.client_packet_entity_exists(vehicle)
-            || !self.client_vehicle_accepts_passengers(vehicle)
-        {
-            return;
-        }
-        let vehicle_id = vehicle as u32;
-        // Who rode it before, from the riders-only map, so seating the new
-        // list looks up just them and the listed ids instead of scanning
-        // every tracked entity (thousands of falling blocks included).
-        let previous: Vec<i32> = self
-            .remote
-            .as_ref()
-            .map(|r| {
-                r.passenger_vehicles
-                    .iter()
-                    .filter(|(_, seat)| seat.vehicle == vehicle_id)
-                    .map(|(passenger, _)| *passenger as i32)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(r) = self.remote.as_mut() {
-            r.passenger_vehicles
-                .retain(|_, seat| seat.vehicle != vehicle_id);
-        }
-        let mut accepted: Vec<i32> = Vec::with_capacity(passengers.len());
-        let mut riders = std::collections::HashSet::with_capacity(passengers.len());
-        for &passenger in passengers {
-            if !self.client_packet_entity_exists(passenger) || !riders.insert(passenger) {
-                continue;
-            }
-            let passenger_id = passenger as u32;
-            let cyclic = self.remote.as_ref().is_none_or(|r| {
-                would_form_client_cycle(&r.passenger_vehicles, vehicle_id, passenger_id)
-            });
-            if cyclic {
-                riders.remove(&passenger);
-                continue;
-            }
-            let index = accepted.len();
-            accepted.push(passenger);
-            if let Some(r) = self.remote.as_mut() {
-                r.passenger_vehicles.insert(
-                    passenger_id,
-                    super::remote::PassengerSeat {
-                        vehicle: vehicle_id,
-                        index,
-                    },
-                );
-            }
-        }
-        self.remote_seat_passengers(vehicle_id, &accepted, &previous);
-        let player_controls = accepted.first().is_some_and(|&id| {
-            self.remote
-                .as_ref()
-                .is_some_and(|r| r.level_player(id).is_some())
-        });
-        let listed: Vec<u32> = accepted.iter().map(|&p| p as u32).collect();
-        if let Some(i) = self.boats.iter().position(|b| b.id == vehicle_id) {
-            self.boats.update(i, |boat| {
-                boat.paddle_controller = player_controls;
-                // AbstractBoat.positionRider seats each by its place in this list.
-                boat.listed_passengers = listed;
-            });
-        }
-
-        for m in &mut self.mobs {
-            // `Entity.isVehicle` (the saddle reins of a ridden horse): the
-            // server sends no rider on the mob itself, only this list.
-            if m.id == vehicle_id {
-                m.extra.rider = accepted.first().map(|&p| p as u32);
-            }
-            if m.extra.mount == Some(vehicle_id) && !riders.contains(&(m.id as i32)) {
-                m.extra.mount = None;
-                m.extra.passenger = false;
-            } else if riders.contains(&(m.id as i32)) {
-                m.extra.mount = Some(vehicle_id);
-                m.extra.passenger = true;
-            }
-        }
-        for (id, display) in &mut self.text_displays {
-            if riders.contains(id) {
-                display.vehicle = Some(vehicle_id);
-            } else if display.vehicle == Some(vehicle_id) {
-                display.vehicle = None;
-            }
-        }
-        for a in &mut self.armor_stands {
-            if riders.contains(&(a.id as i32)) {
-                a.vehicle = Some(vehicle_id);
-            } else if a.vehicle == Some(vehicle_id) {
-                a.vehicle = None;
-            }
-        }
-        for (&id, i) in &mut self.interactions {
-            if riders.contains(&id) {
-                i.vehicle = Some(vehicle_id);
-            } else if i.vehicle == Some(vehicle_id) {
-                i.vehicle = None;
-            }
-        }
-        let aboard = riders.contains(&me);
-        if aboard && let Some(r) = self.remote.as_mut() {
-            r.first_passenger = accepted.first() == Some(&me);
-            r.passenger_index = accepted.iter().position(|&p| p == me).unwrap_or(0);
-        }
-        if aboard {
-            if self.riding != Some(vehicle_id) {
-                self.riding = Some(vehicle_id);
-                // ClientPacketListener.handleSetEntityPassengersPacket: getting
-                // into a boat (any wood, chest boat or raft) turns the view to
-                // its heading: `yRotO`, `yRot` and `yHeadRot` take its yaw.
-                if let Some(boat) = self.boats.iter().find(|b| b.id == vehicle_id) {
-                    let yaw = boat.yaw;
-                    self.yaw = yaw;
-                    self.rope_rot_old.0 = yaw;
-                    if let Some(m) = self.player_model.as_mut() {
-                        m.previous_yaw = yaw;
-                        m.yaw = yaw;
-                        m.head_yaw = yaw;
-                    }
-                }
-                // ClientPacketListener.handleSetEntityPassengersPacket: boarding says how to get off,
-                // on the overlay and to the narrator.
-                let key = if self.cushions.iter().any(|c| c.id == vehicle_id) {
-                    "mount.sit"
-                } else {
-                    "mount.onboard"
-                };
-                let message = Text::translate(
-                    key,
-                    &[keybinds::display_name(self.settings.keys.get("key.sneak"))],
-                );
-                self.say_system_now(&message);
-                self.titles.set_overlay(message, false);
-                if let Some(i) = self.carts.iter().position(|c| c.id == vehicle_id) {
-                    self.carts.update(i, |c| c.passenger_yaw_delta = 0.0);
-                }
-                if let Some(p) = self.player.as_mut() {
-                    p.velocity = Vec3::ZERO;
-                    p.fall_distance = 0.0;
-                }
-            }
-        } else if self.riding == Some(vehicle_id) {
-            // The server takes the player out, then teleports it.
-            self.riding = None;
-            if let Some(m) = self.mob_index.get_mut(&mut self.mobs, vehicle_id) {
-                m.rider = None;
-            }
-            // HappyGhast.removePassenger: a still timeout of 10 (the server's
-            // STAYS_STILL confirms it), and the rider lands on top of the ghast
-            // (`place_ghast_under`).
-            if let Some(m) = self.mobs.iter_mut().find(|m| {
-                m.id == vehicle_id && m.species() == horizon_client::mobs::Species::HappyGhast
-            }) {
-                m.extra.counter = 10;
-                if let Some(r) = self.remote.as_mut() {
-                    r.ghast_dismount = Some(vehicle_id);
-                }
             }
         }
     }
@@ -873,6 +799,75 @@ impl Game<'_> {
         ]
     }
 
+    /// `Entity.getRootVehicle` of this player: the vehicles from the one
+    /// it rides (`self.riding`) up to the root, direct vehicle first. A
+    /// mob's vehicle is its mount; any tracked kind's is the vehicle
+    /// `SetPassengers` seated it on.
+    fn riding_chain(&self) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut next = self.riding;
+        while let Some(id) = next {
+            if chain.contains(&id) {
+                break;
+            }
+            chain.push(id);
+            next = self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.extra.mount)
+                .or_else(|| {
+                    self.remote
+                        .as_ref()
+                        .and_then(|r| r.entities.get(&(id as i32)))
+                        .and_then(|t| t.vehicle)
+                });
+        }
+        chain
+    }
+
+    /// `Entity.isLocalInstanceAuthoritative` of the root of `chain`
+    /// (direct vehicle first), as the controlling-passenger recursion
+    /// resolves it (`Entity.isLocalClientAuthoritative`): each vehicle's
+    /// controller is the player (the direct vehicle: its mount or boat
+    /// checks) or the vehicle below it. Above the direct vehicle a mob's
+    /// controller is the mob below it when the fallback
+    /// `Mob.getControllingPassenger` gives one — it is this vehicle's
+    /// first passenger (`extra.rider`, from `SetPassengers`), this vehicle
+    /// not NoAI, the rider a mob not tagged `#non_controlling_rider` —
+    /// while a boat takes only a player as controller, so nothing above a
+    /// boat (or a boat above anything) qualifies.
+    fn root_vehicle_authoritative(&self, chain: &[u32]) -> bool {
+        let mut authoritative = true;
+        for (i, &id) in chain.iter().enumerate() {
+            let controller_is_player = i == 0;
+            if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
+                authoritative = if controller_is_player {
+                    self.drives(m)
+                } else {
+                    let rider = chain[i - 1];
+                    authoritative
+                        && !m.no_ai
+                        && m.extra.rider == Some(rider)
+                        && self.mobs.iter().find(|r| r.id == rider).is_some_and(|r| {
+                            !self
+                                .res
+                                .mob_data()
+                                .entity_has("minecraft:non_controlling_rider", &r.kind.id)
+                        })
+                };
+            } else if self.boats.iter().any(|b| b.id == id) {
+                authoritative = controller_is_player && self.controls_boat(id);
+            } else {
+                authoritative = false;
+            }
+            if !authoritative {
+                return false;
+            }
+        }
+        authoritative
+    }
+
     /// `ClientPacketListener.handleMoveVehicle`: the server put the boat or
     /// the mount the player drives back. The vehicle is snapped there
     /// (`absSnapTo`, which keeps its motion) unless it is already within
@@ -880,7 +875,18 @@ impl Game<'_> {
     /// is (`ServerboundMoveVehiclePacket.fromEntity`), outside its tick's own.
     pub(super) fn remote_move_vehicle(&mut self, position: [f64; 3], yaw: f32, pitch: f32) {
         let at = Vec3::new(position[0], position[1], position[2]);
-        let reply = if let Some(id) = self.driven_mount().map(|m| m.id) {
+        // `player.getRootVehicle()`: the correction names the root of the
+        // player's stack, and only answers when that root is this client's
+        // to move (`isLocalInstanceAuthoritative`).
+        let chain = self.riding_chain();
+        let Some(&root) = chain.last() else {
+            return;
+        };
+        if !self.root_vehicle_authoritative(&chain) {
+            return;
+        }
+        let reply = if self.mobs.iter().any(|m| m.id == root) {
+            let id = root;
             let i = self.mobs.iter().position(|m| m.id == id).unwrap();
             if self.correct_vehicle(id, self.mobs[i].position, at) {
                 let m = &mut self.mobs[i];
@@ -893,11 +899,7 @@ impl Game<'_> {
             let m = &self.mobs[i];
             self.vehicle_move(id, mount_move(m))
         } else {
-            let Some(i) = self
-                .riding
-                .filter(|&id| self.controls_boat(id))
-                .and_then(|id| self.boats.iter().position(|b| b.id == id))
-            else {
+            let Some(i) = self.boats.iter().position(|b| b.id == root) else {
                 return;
             };
             let b = &self.boats[i];
@@ -1006,6 +1008,52 @@ impl Game<'_> {
         }
     }
 
+    /// `Entity.getKnownMovement` for a camera pick. The server's motion is
+    /// independent of the client's interpolation between position updates.
+    pub(super) fn camera_pick_movement(&self, id: u32) -> Vec3 {
+        use super::entity::{Entity as _, EntityHandle, with_entity};
+
+        let Some(handle) = self.native_walk_entity(id) else {
+            return Vec3::ZERO;
+        };
+        let velocity = with_entity!(self, handle, e => e.velocity());
+        let rider = match handle {
+            EntityHandle::Cart(_) => return super::vehicle_teleport::cart_known_movement(velocity),
+            EntityHandle::Mob(i) => self.mobs[i].extra.rider,
+            EntityHandle::Boat(i) => self.boats[i].listed_passengers.first().copied(),
+            _ => None,
+        };
+        let Some(rider) = rider else { return velocity };
+        let Some(remote) = &self.remote else {
+            return velocity;
+        };
+        if rider == remote.entity_id as u32 {
+            if matches!(handle, EntityHandle::Boat(_))
+                || self.driven_mount().is_some_and(|m| m.id == id)
+            {
+                return self.player.as_ref().map_or(velocity, |p| p.velocity);
+            }
+            return velocity;
+        }
+        if remote.player_uuid(rider).is_some()
+            && let Some(player) = self.mobs.iter().find(|m| m.id == rider)
+        {
+            if let EntityHandle::Mob(i) = handle {
+                let m = &self.mobs[i];
+                let steer = super::mounts::steering_item(
+                    m.species(),
+                    player.extra.main_hand_id(),
+                    player.extra.off_hand_id(),
+                );
+                if !client_moves(m, true, steer) {
+                    return velocity;
+                }
+            }
+            return player.velocity;
+        }
+        velocity
+    }
+
     /// Whether this client moves `m`, the mount the player rides: as its
     /// first passenger (`AbstractHorse.getControllingPassenger`), on its
     /// saddle (`isLocalInstanceAuthoritative`).
@@ -1042,6 +1090,7 @@ impl Game<'_> {
     /// `onPlayerJump`, for the mount's next tick. Moving on this tick's keys
     /// put every ridden move a tick ahead of the server's view of the input.
     fn drive_mount(&mut self, i: usize, keys: Keys, jump: f32) {
+        self.native_client_mob_size_at(i);
         let steer = self.steers_mount(&self.mobs[i]);
         let (yaw, pitch) = (self.yaw, self.pitch);
         // The first ridden tick reads what the player's last walking tick applied.

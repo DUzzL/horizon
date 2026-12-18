@@ -263,11 +263,9 @@ fn a_pack_reads_eight_resources_in_its_material_entities_and_sky() {
             }
         );
     }
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     for (name, file, body) in [("entity", "e.wgsl", &e), ("sky", "s.wgsl", &s)] {
         let manifest = format!("{kept}{}", stage(name, file));
         let files = [("w.wgsl", writes.as_str()), (file, body)];
@@ -286,7 +284,7 @@ fn a_pack_reads_eight_resources_in_its_material_entities_and_sky() {
 #[test]
 fn the_entity_and_sky_stages_make_their_kept_groups_once() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let Some((instance, device, queue)) = device() else {
+    let Some((_instance, device, queue)) = device() else {
         return;
     };
     let manifest = |reads: &str| {
@@ -296,13 +294,14 @@ fn the_entity_and_sky_stages_make_their_kept_groups_once() {
         )
     };
     let count = || {
-        let hub = instance.generate_report()?.hub;
+        device.as_core()?;
+        let hal = device.get_internal_counters().hal;
         let counts = [
-            hub.bind_group_layouts,
-            hub.bind_groups,
-            hub.render_pipelines,
+            &hal.bind_group_layouts,
+            &hal.bind_groups,
+            &hal.render_pipelines,
         ];
-        Some(counts.map(|c| c.num_allocated))
+        Some(counts.map(|c| c.read() as usize))
     };
     let mirror = (device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -317,6 +316,7 @@ fn the_entity_and_sky_stages_make_their_kept_groups_once() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }))
     .create_view(&Default::default());
     let mut held = Vec::new();
@@ -353,6 +353,7 @@ fn the_entity_and_sky_stages_make_their_kept_groups_once() {
     );
     // Without a report (a backend outside wgpu-core) there is nothing to count.
     let Some((with, with_frame_s)) = made(reads, (&entity, &sky)) else {
+        crate::gfx::test_gpu::skip_or_fail("backend provides no instance report");
         return;
     };
     assert!(!with_frame_s);
@@ -394,9 +395,9 @@ fn the_entity_and_sky_stages_make_their_kept_groups_once() {
             steady
         ]
     );
-    // Building: the entities' and the sky's kept layouts are the two layouts more, their
-    // pipelines as many.
-    assert_eq!(with[0][0], without[0][0] + 2);
+    // Building: `HalCounters::bind_group_layouts` counts 3 extra HAL layouts (vs 2 in removed
+    // `hub.bind_group_layouts` due to wgpu-core BGL deduplication), their pipelines as many.
+    assert_eq!(with[0][0], without[0][0] + 3);
     assert_eq!(with[0][2], without[0][2]);
 }
 

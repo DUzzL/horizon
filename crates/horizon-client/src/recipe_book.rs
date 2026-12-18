@@ -278,6 +278,67 @@ impl Entry {
     }
 }
 
+/// What a rebuilt book keeps of a recipe: its recipe id, and its display id among the entries
+/// that share the id. Its index in the book can move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeKey {
+    pub id: String,
+    pub display: i32,
+}
+
+/// The recipe book as the pad reads it: its entries by stable key, what each makes, and what the
+/// open menu can make of them. A snapshot of one moment, so the pad reads nothing of the game.
+pub struct RecipeBookView<'a> {
+    book: Option<&'a Book>,
+    /// The menu's stock, for `craftable`; none when only the entries are read.
+    stock: Option<crate::menu::place::Stacked>,
+}
+
+impl<'a> RecipeBookView<'a> {
+    pub fn new(book: Option<&'a Book>) -> Self {
+        Self { book, stock: None }
+    }
+
+    /// Counts the menu's stock too, so `craftable` can answer.
+    pub fn with_stock(mut self, stock: crate::menu::place::Stacked) -> Self {
+        self.stock = Some(stock);
+        self
+    }
+
+    /// The entry's key, by what a rebuilt book keeps of it.
+    pub fn key(&self, index: usize) -> Option<RecipeKey> {
+        let entry = self.book?.entries.get(index)?;
+        Some(RecipeKey {
+            id: entry.id.clone(),
+            display: entry.display_id,
+        })
+    }
+
+    /// Where the book holds the recipe now: none once it has it no more.
+    pub fn index_of(&self, key: &RecipeKey) -> Option<usize> {
+        self.book?
+            .entries
+            .iter()
+            .position(|e| e.id == key.id && e.display_id == key.display)
+    }
+
+    /// Whether the entry can be made from the stock, none when no stock was counted.
+    pub fn craftable(&self, index: usize) -> Option<bool> {
+        let stock = self.stock.as_ref()?;
+        let book = self.book?;
+        let entry = book.entries.get(index)?;
+        Some(book.can_craft(entry, stock))
+    }
+
+    /// What the entry makes: none when the book has no such entry.
+    pub fn results(&self, index: usize) -> &'a [ItemStack] {
+        match self.book.and_then(|book| book.entries.get(index)) {
+            Some(entry) => entry.results(),
+            None => &[],
+        }
+    }
+}
+
 /// `PlaceRecipeHelper.placeRecipe`: the grid index each entry goes to; a
 /// recipe smaller than half the grid is centred.
 pub fn place_cells<T: Clone>(
@@ -843,9 +904,20 @@ impl PacketNames<'_> {
             SlotDisplay::Tag(set) => {
                 out.extend(self.holder_set(set).iter().map(|n| ItemStack::new(n, 1)))
             }
-            SlotDisplay::WithAnyPotion(source) | SlotDisplay::OnlyWithComponent(source, _) => {
-                self.stacks(source, out)
+            SlotDisplay::WithAnyPotion(source) => {
+                let mut base = Vec::new();
+                self.stacks(source, &mut base);
+                for stack in base {
+                    for potion in crate::brewing::POTIONS {
+                        out.push(
+                            stack
+                                .clone()
+                                .with_potion(&format!("minecraft:{}", potion.id)),
+                        );
+                    }
+                }
             }
+            SlotDisplay::OnlyWithComponent(source, _) => self.stacks(source, out),
             SlotDisplay::Dyed { dye, target } => {
                 let mut targets = Vec::new();
                 let mut dyes = Vec::new();
@@ -1005,12 +1077,32 @@ fn sorted_sets(e: &Entry) -> Vec<Vec<&str>> {
     sets.sort_unstable();
     sets
 }
+/// Whether two recipe results have the same item and components (ignoring count,
+/// because `SlotDisplay::Item` carries no count, and ignoring cached `wire` bytes).
+fn same_result_stack(own: &ItemStack, server: &ItemStack) -> bool {
+    own.item == server.item
+        && own.damage == server.damage
+        && match (own.data(), server.data()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => *a == crate::item_data::StackData::default(),
+            (None, Some(b)) => *b == crate::item_data::StackData::default(),
+        }
+}
 /// Whether the book's own entry is the recipe a server's entry describes: the
-/// same result, category and display. A shaped recipe must have the same size
-/// and each cell, empty ones included, accepting the same items; a shapeless or
-/// smelting one, the same ingredients in any order.
+/// same result (including components), category and display. A shaped recipe
+/// must have the same size and each cell, empty ones included, accepting the
+/// same items; a shapeless or smelting one, the same ingredients in any order.
 fn same_recipe(own: &Entry, server: &Entry) -> bool {
-    if own.category != server.category || own.result.item != server.result.item {
+    if own.category != server.category
+        || !same_result_stack(&own.result, &server.result)
+        || own.variants.len() != server.variants.len()
+        || !own
+            .variants
+            .iter()
+            .zip(&server.variants)
+            .all(|(a, b)| same_result_stack(a, b))
+    {
         return false;
     }
     match (&own.display, &server.display) {
@@ -1235,7 +1327,7 @@ impl RecipeIndex {
         let mut recipes = std::collections::BTreeMap::new();
         let mut insert = |id: String, v: &serde_json::Value| {
             let kind = v["type"].as_str().unwrap_or_default();
-            let special = mod_api::__private::parts_installation::crafting_recipe(kind).is_some()
+            let special = mod_api::__private::parts_installation::recipe_owner(kind).is_some_and(|(ty, _)| ty == "minecraft:crafting")
                 || kind.starts_with("minecraft:crafting_special_")
                 || kind == "minecraft:crafting_decorated_pot"
                 // A brewing recipe has no recipe book display of its own

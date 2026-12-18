@@ -94,31 +94,33 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         t1 = corner(1, "uv"),
         t2 = corner(2, "uv"),
     );
-    let attributes = [
-        ("at_tangent", "hz_tangent"),
-        ("mc_midTexCoord", "vec4(hz_mid, 0.0, 1.0)"),
-        ("vaPosition", "hz_Vertex.xyz"),
-        ("vaUV0", "hz_v_uv"),
-        ("vaUV1", "ivec2(0, 10)"),
-        ("vaUV2", "ivec2(hz_MultiTexCoord1.xy)"),
-        ("vaColor", "hz_Color"),
-        ("vaNormal", "hz_Normal"),
+    let attributes = vec![
+        ("at_tangent", "vec4", "hz_tangent"),
+        ("mc_midTexCoord", "vec2", "vec4(hz_mid, 0.0, 1.0)"),
+        ("vaPosition", "vec3", "hz_Vertex.xyz"),
+        ("vaUV0", "vec2", "hz_v_uv"),
+        ("vaUV1", "ivec2", "ivec2(0, 10)"),
+        ("vaUV2", "ivec2", "ivec2(hz_MultiTexCoord1.xy)"),
+        ("vaColor", "vec4", "hz_Color"),
+        ("vaNormal", "vec3", "hz_Normal"),
         (
             "at_velocity",
+            "vec3",
             "hz_velocity(gbufferModelView, gbufferPreviousModelView)",
         ),
         // Horizon's own, as for terrain: the HDR tier of a light-giving item, particle or glowing
         // text (`mesher::hdr_tier`, the overlay's high bits), 0 for none, 1 to 4 for low to very
         // bright.
-        ("horizonTier", "float((hz_v_overlay >> 16u) & 255u)"),
+        (
+            "horizonTier",
+            "float",
+            "float((hz_v_overlay >> 16u) & 255u)",
+        ),
     ];
     horizon_shaders::GbuffersInputs {
         declarations,
         body,
-        attributes: attributes
-            .iter()
-            .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-            .collect(),
+        attributes,
         after: String::new(),
         // Cutout, as vanilla's entity types mostly are (OQ-23): the loader's test at 0.1.
         alpha_test: Some(horizon_shaders::AlphaTest {
@@ -177,20 +179,17 @@ pub fn cloud_inputs() -> horizon_shaders::GbuffersInputs {
          hz_Color = hz_cloud_colors[min(hz_v_light.x, 3u)];\n    \
          hz_Normal = dot(hz_v_normal.xyz, hz_v_normal.xyz) > 0.01 ? normalize(hz_v_normal.xyz) : vec3(0.0, 1.0, 0.0);\n"
         .to_owned();
-    let attributes = [
-        ("vaPosition", "hz_Vertex.xyz"),
-        ("vaUV0", "hz_v_uv"),
-        ("vaUV2", "ivec2(240, 240)"),
-        ("vaColor", "hz_Color"),
-        ("vaNormal", "hz_Normal"),
+    let attributes = vec![
+        ("vaPosition", "vec3", "hz_Vertex.xyz"),
+        ("vaUV0", "vec2", "hz_v_uv"),
+        ("vaUV2", "ivec2", "ivec2(240, 240)"),
+        ("vaColor", "vec4", "hz_Color"),
+        ("vaNormal", "vec3", "hz_Normal"),
     ];
     horizon_shaders::GbuffersInputs {
         declarations,
         body,
-        attributes: attributes
-            .iter()
-            .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-            .collect(),
+        attributes,
         after: String::new(),
         alpha_test: None,
         parts: None,
@@ -241,6 +240,7 @@ pub(super) struct Draw {
     /// (`RenderTypes.bannerPattern`) after the flags, which that pipeline of `gbuffers_block` also
     /// blends.
     pub no_depth_write: bool,
+    pub text_offset: bool,
 }
 
 /// Which entity runs a pack's shadow pass draws (2.4, 3.2).
@@ -485,13 +485,14 @@ impl PackEntities {
             // A native fluid carries sprite-array UVs, not shared-atlas UVs.
             // Keep it in its own material even when a shader pack draws the
             // model in the same block-entity run. Do not corrupt either UV space.
-            let whole: &[Vertex] = if whole
-                .chunks(4)
-                .any(|q| super::is_native_terrain(q[0].layer))
-            {
+            let whole: &[Vertex] = if whole.chunks(4).any(|q| {
+                super::is_native_terrain(q[0].layer) || super::is_dynamic_overlay(q[0].layer)
+            }) {
                 without_fluids.clear();
                 for quad in whole.chunks(4) {
-                    if super::is_native_terrain(quad[0].layer) {
+                    if super::is_native_terrain(quad[0].layer)
+                        || super::is_dynamic_overlay(quad[0].layer)
+                    {
                         if !span.hidden {
                             rest.extend_from_slice(quad);
                         }
@@ -611,7 +612,7 @@ impl PackEntities {
                     as_portal_texture(&mut self.scratch[start as usize..]);
                 }
                 let vertices = self.scratch.len() as u32 - start;
-                let overlay = self.scratch[start as usize].layer & 0xffff;
+                let overlay = self.scratch[start as usize].layer;
                 self.push_draw(
                     span,
                     posed + start,
@@ -718,6 +719,7 @@ impl PackEntities {
             portal: part == Part::Portal,
             water_mask: part == Part::WaterMask,
             no_depth_write: matches!(part, Part::BeamGlow | Part::Pattern),
+            text_offset: program == BLOCK && text_offset(overlay),
         });
     }
 }
@@ -741,9 +743,20 @@ pub(super) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::Buffer {
 /// celestial body, cloud, beam, End portal, crack or energy swirl (overlay codes Horizon's entity
 /// shader draws in its own way; entity.wgsl).
 fn plain(run: &[Vertex]) -> bool {
-    run.iter()
-        .step_by(4)
-        .all(|v| !matches!(v.layer & 0xffff, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 34))
+    run.iter().step_by(4).all(|v| {
+        !matches!(
+            v.layer & 0xffff,
+            2 | 4
+                | 6
+                | 9
+                | 10
+                | 11
+                | 12
+                | 34
+                | super::entity_batch::DYNAMIC_OPAQUE_OVERLAY
+                | super::entity_batch::DYNAMIC_TRANSLUCENT_OVERLAY
+        )
+    })
 }
 
 /// What part of a block entity's run goes to which program (`prepare`).
@@ -872,7 +885,9 @@ fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> O
                     || layer & super::BANNER_PATTERN != 0
                     || matches!(
                         layer & 0xffff,
-                        super::TRANSLUCENT_ITEM_OVERLAY | super::TRANSLUCENT_GLINT_ITEM_OVERLAY
+                        super::TRANSLUCENT_ITEM_OVERLAY
+                            | super::TRANSLUCENT_GLINT_ITEM_OVERLAY
+                            | super::FADED_GLINT_ITEM_OVERLAY
                     )) =>
         {
             BLOCK_TRANSLUCENT
@@ -887,6 +902,11 @@ fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> O
     })
 }
 
+fn text_offset(layer: u32) -> bool {
+    layer & crate::block_entity_render::SIGN_OFFSET != 0
+        || layer & 0xffff == super::WORLD_TEXT_POLYGON_OFFSET_OVERLAY
+}
+
 /// Split only where an available variant changes a quad's program. Keep contiguous runs,
 /// their vertex order and the original single draw when no material variant is usable.
 fn material_runs<'a>(
@@ -896,7 +916,7 @@ fn material_runs<'a>(
 ) -> impl Iterator<Item = (EntitySpan, Range<usize>, Option<usize>)> + 'a {
     runs(vertices.len(), spans).flat_map(move |(span, range)| {
         let split = match program_of(&span) {
-            Some(BLOCK) => drawn[BLOCK_TRANSLUCENT],
+            Some(BLOCK) => drawn[BLOCK_TRANSLUCENT] || drawn[BLOCK],
             Some(PARTICLE) => drawn[PARTICLE_TRANSLUCENT],
             _ => false,
         };
@@ -910,7 +930,12 @@ fn material_runs<'a>(
                 (start..range.end)
                     .step_by(4)
                     .skip(1)
-                    .find(|&i| material_program(&span, vertices[i].layer, drawn) != program)
+                    .find(|&i| {
+                        material_program(&span, vertices[i].layer, drawn) != program
+                            || (program == Some(BLOCK)
+                                && text_offset(vertices[i].layer)
+                                    != text_offset(vertices[start].layer))
+                    })
                     .unwrap_or(range.end)
             } else {
                 range.end
@@ -1318,10 +1343,9 @@ mod gpu_span_tests {
     #[ignore = "daily"]
     fn native_fluid_stays_native_while_model_uses_pack() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
         let mut geometry = PackEntities::new(&device, &layout.layout);
         for overlay in [
@@ -1329,6 +1353,7 @@ mod gpu_span_tests {
             super::super::TERRAIN_MODEL_SOLID_OVERLAY,
             super::super::TERRAIN_MODEL_CUTOUT_OVERLAY,
             super::super::TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY,
+            super::super::TERRAIN_MODEL_TRANSLUCENT_OVERLAY,
         ] {
             let mut mixed = vec![
                 Vertex {
@@ -1466,12 +1491,7 @@ mod gpu_span_tests {
     #[test]
     fn end_portal_faces_reach_the_shadow_pass_with_their_block_entity() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
@@ -1521,12 +1541,7 @@ mod gpu_span_tests {
     #[test]
     fn a_boats_water_patch_draws_depth_only() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
@@ -1595,12 +1610,7 @@ mod gpu_span_tests {
     #[test]
     fn a_beams_glow_is_a_draw_of_its_own() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
@@ -1651,12 +1661,7 @@ mod gpu_span_tests {
     #[test]
     fn banner_patterns_blend_after_the_flag() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
@@ -1722,12 +1727,7 @@ mod gpu_span_tests {
     #[test]
     fn posed_and_cpu_draws_keep_offsets_uniforms_and_special_fallbacks() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
-        else {
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
             return;
         };
         let layout = super::super::pack_draw::DrawUniforms::new(&device);
@@ -2013,7 +2013,7 @@ mod tier_translate_tests {
             ("entities", super::inputs()),
             ("hand", super::super::pack_hand::inputs()),
         ] {
-            let attribute = inputs.attributes.iter().find(|(n, _)| n == "horizonTier");
+            let attribute = inputs.attributes.iter().find(|a| a.0 == "horizonTier");
             assert!(attribute.is_some(), "{who}");
             horizon_shaders::translate_gbuffers(
                 &vsh,

@@ -19,12 +19,11 @@ pub(super) fn ray_device() -> Option<(wgpu::Instance, wgpu::Device, wgpu::Queue)
 fn ray_device_with_storage_limit(
     storage_buffers: u32,
 ) -> Option<(wgpu::Instance, wgpu::Device, wgpu::Queue)> {
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    let (instance, adapter) = crate::gfx::test_gpu::instance_and_adapter()?;
     let features = adapter.features() & wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     let backend = adapter.get_info().backend;
     if features.is_empty() {
-        eprintln!("no ray queries on {backend:?}: nothing traced");
+        crate::gfx::test_gpu::skip_or_fail(format_args!("no ray queries on {backend:?}"));
         return None;
     }
     let mut limits = adapter.limits();
@@ -37,8 +36,7 @@ fn ray_device_with_storage_limit(
         experimental_features: horizon_hdr::experimental_features(),
         ..Default::default()
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&desc))
-        .unwrap_or_else(|error| panic!("ray-query test device creation on {backend:?}: {error}"));
+    let (device, queue) = crate::gfx::test_gpu::request_device(&adapter, &desc)?;
     eprintln!("tracing on {backend:?}");
     Some((instance, device, queue))
 }
@@ -110,7 +108,14 @@ impl Scene {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 1));
+        tlas[0] = Some(wgpu::TlasInstance::new(
+            &blas,
+            identity,
+            0,
+            1,
+            0,
+            wgpu::AccelerationStructureInstanceFlags::empty(),
+        ));
         let mut encoder = device.create_command_encoder(&Default::default());
         let entry = wgpu::BlasBuildEntry {
             blas: &blas,
@@ -142,6 +147,7 @@ impl Scene {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -207,12 +213,18 @@ fn pack_with(
         sprite_views: &scene.sprites,
         ..crate::gfx::native_pack::tests::terrain_shape(&globals, &empty)
     };
+    let constants: Vec<_> = report
+        .manifest
+        .options
+        .iter()
+        .map(|o| (o.id.clone(), o.kind.default_constant()))
+        .collect();
     let (mut pack, _) = NativePack::new(
         device,
         queue,
         &terrain,
         report,
-        &[],
+        &constants,
         (Default::default(), sources),
     )
     .unwrap();
@@ -244,6 +256,7 @@ impl World {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         use wgpu::TextureUsages as T;
@@ -284,7 +297,12 @@ fn frame(
     pack.bind_terrain(device, scene);
     let screen = &world.screen;
     let view = screen.create_view(&Default::default());
-    let world = (&world.color, &world.depth, &pack.frame.surface_view);
+    let world = (
+        &world.color,
+        &world.depth,
+        &pack.frame.surface_view,
+        &pack.frame.albedo_view,
+    );
     pack.post
         .run(device, &mut encoder, world, &view, [4, 4], None, scene);
     let buffer = crate::gfx::copy_frame(device, &mut encoder, screen, [4, 4]);
@@ -350,6 +368,29 @@ fn traces(manifest: &str, files: &[(&str, &str)], shown: impl Fn(Option<f32>) ->
     }
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "{error:?}");
+}
+
+#[test]
+fn a_disabled_raster_pass_leaves_the_active_traced_module_in_order() {
+    let manifest = "[ray_tracing]\n\
+                    [[options]]\nid = \"extra\"\nname = \"Extra\"\ntype = \"bool\"\ndefault = false\n\
+                    [[resource]]\nname = \"unused_data\"\nbuffer = 16\nelement = \"f32\"\nkeep = \"view\"\noption = \"extra\"\n\
+                    [[resource]]\nname = \"active_data\"\nbuffer = 16\nelement = \"f32\"\nkeep = \"view\"\n\
+                    [[post]]\nfile = \"extra.wgsl\"\noption = \"extra\"\nreads = [\"unused_data\"]\n\
+                    [[post]]\nfile = \"last.wgsl\"\nreads = [\"active_data\"]\n";
+    let extra = "fn post(input: PostInput) -> vec4<f32> {
+        return vec4<f32>(unused_data[0], 0.0, 1.0, 1.0);
+    }";
+    let last = "fn post(input: PostInput) -> vec4<f32> {
+        let d = trace(vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), 8.0).distance;
+        return vec4<f32>(select(0.25, d / 8.0, d >= 0.0) + active_data[0],
+                         f32(frame.has_ray_tracing), 0.0, 1.0);
+    }";
+    traces(
+        manifest,
+        &[("extra.wgsl", extra), ("last.wgsl", last)],
+        hit_shown,
+    );
 }
 
 /// A compute `[[post]]` pass traces the scene and writes the hit's distance into a kept buffer
@@ -427,7 +468,7 @@ fn a_kept_post_pass_reads_its_previous_and_traces() {
 /// and its groups for both parities once, then once for the other scene. Nothing else, ever.
 #[test]
 fn a_traced_pack_makes_its_layouts_and_groups_once() {
-    let Some((instance, device, queue)) = ray_device() else {
+    let Some((_instance, device, queue)) = ray_device() else {
         return;
     };
     let scene = Scene::new(&device, &queue, 4.0, 1);
@@ -435,14 +476,15 @@ fn a_traced_pack_makes_its_layouts_and_groups_once() {
     let (traced, regrown) = (scene.traced(), other.traced());
     let world = World::new(&device);
     let count = || {
-        let hub = instance.generate_report()?.hub;
+        device.as_core()?;
+        let hal = device.get_internal_counters().hal;
         let counts = [
-            hub.bind_group_layouts,
-            hub.bind_groups,
-            hub.render_pipelines,
-            hub.compute_pipelines,
+            &hal.bind_group_layouts,
+            &hal.bind_groups,
+            &hal.render_pipelines,
+            &hal.compute_pipelines,
         ];
-        Some(counts.map(|c| c.num_allocated))
+        Some(counts.map(|c| c.read() as usize))
     };
     // The counts are of live objects: every frame's groups are held to the end, so a group
     // remade counts as made rather than netting to nothing.
@@ -478,6 +520,7 @@ fn a_traced_pack_makes_its_layouts_and_groups_once() {
     let plain = "[ray_tracing]\n[[post]]\nfile = \"a.wgsl\"\n[[post]]\nfile = \"b.wgsl\"\n";
     // Without a report (a backend outside wgpu-core) there is nothing to count.
     let Some(plain) = made(plain, &[("a.wgsl", post), ("b.wgsl", post)]) else {
+        crate::gfx::test_gpu::skip_or_fail("backend provides no instance report");
         return;
     };
     eprintln!("traced chain: {plain:?}");
@@ -638,6 +681,7 @@ impl EntityLayer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self {
             vertices,

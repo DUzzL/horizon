@@ -55,12 +55,14 @@ impl Game<'_> {
             horizon_client::block_entity_render::diffuse_lights(self.dim == Dim::Nether),
             std::mem::take(out),
         )
-        .animated(self.animation_time());
+        .animated(self.animation_time())
+        .for_hand();
         let mut canceled = false;
         self.native_render_hand(render, &mut draw, &mut canceled);
         *out = draw.into_vertices();
         if out.len() > start {
             runs.push((start as u32, 0));
+            self.mark_hand_material(start, None);
         }
         canceled
     }

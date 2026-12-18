@@ -7,7 +7,6 @@
 //! their chat.
 use super::{Game, Target};
 use horizon_client::{command::args::Selector, lan::guest::Guest, text::Text};
-use horizon_protocol::packets::play::{self, Clientbound as C};
 
 impl Target {
     /// A player, in place or not (`instanceof ServerPlayer`).
@@ -97,6 +96,36 @@ impl Game<'_> {
         Text::literal(if self.rcon_source { "Rcon" } else { "Server" })
     }
 
+    /// The `source` command block's own name (`BaseCommandBlock.getName`):
+    /// the name captured when its source was created, so a command that
+    /// destroys or renames the block before acting (a function whose first
+    /// line is `setblock ~ ~ ~ minecraft:air` at its own position) still
+    /// names the issuer. A source built without a capture falls back to a
+    /// lookup in the level the block issued the command from
+    /// (`origin_dimension`): `execute in` puts another level in place
+    /// (`with_source`) while keeping the block and its origin, so the block
+    /// at those coordinates in the level now in place is not the issuer.
+    pub(in crate::game) fn source_block_name(
+        &self,
+        source: &super::execute::Source,
+    ) -> Option<Text> {
+        if let Some(id) = source.block_name {
+            return super::execute::captured_block_name(id);
+        }
+        let pos = source.block?;
+        let world = if source.origin_dimension == self.dim {
+            Some(&self.world)
+        } else {
+            self.levels.parked_world(source.origin_dimension)
+        }?;
+        match world.block_entities.get(&pos) {
+            Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
+                Some(block.name())
+            }
+            _ => None,
+        }
+    }
+
     /// `CommandSourceStack.getDisplayName`: the executing entity's name, the
     /// command block's or minecart's own name when the source has no entity,
     /// or the server's.
@@ -108,14 +137,8 @@ impl Game<'_> {
                 None if self.regions.remote_source.is_some() => self
                     .remote_source_name()
                     .unwrap_or_else(|| self.server_name()),
-                None => source
-                    .block
-                    .and_then(|pos| match self.world.block_entities.get(&pos) {
-                        Some(horizon_client::containers::BlockEntity::CommandBlock(block)) => {
-                            Some(block.name())
-                        }
-                        _ => None,
-                    })
+                None => self
+                    .source_block_name(&source)
                     .or_else(|| {
                         source.cart.and_then(|id| {
                             self.carts
@@ -301,47 +324,10 @@ impl Game<'_> {
             Target::Guest(conn) => conn,
             _ => return None,
         };
-        let back = self.dim;
-        let theirs = self
-            .lan
-            .as_ref()?
-            .hub
-            .guest(conn)
-            .map(|g| super::super::Dim::from_name(g.dimension));
-        if let Some(dim) = theirs.filter(|d| *d != back)
-            && let Err(e) = self.enter_level(dim)
-        {
-            log::error!("could not open {}: {e}", dim.id());
-        }
-        let Some(swap) = self.enter_guest_in_dimension(conn, back) else {
-            if self.dim != back
-                && let Err(e) = self.enter_level(back)
-            {
-                log::error!("could not reopen {}: {e}", back.id());
-            }
-            return None;
-        };
-        let source = self.chat_capture.replace(Vec::new());
-        let (out, told) = self.in_entered_turn(swap, |game| {
-            let out = f(game);
-            let told = std::mem::replace(&mut game.chat_capture, source).unwrap_or_default();
-            (out, told)
-        });
-        for line in told {
-            self.lan.as_ref()?.hub.send_to(
-                conn,
-                &C::SystemChat(play::SystemChat {
-                    content: horizon_client::lan::data::component_nbt(&line.component()),
-                    overlay: false,
-                }),
-            );
-        }
-        if self.dim != back
-            && let Err(e) = self.enter_level(back)
-        {
-            log::error!("could not reopen {}: {e}", back.id());
-        }
-        Some(out)
+        let dimension = self.lan.as_ref()?.hub.guest(conn)?.dimension;
+        self.in_guest_level(dimension, |game, back| {
+            game.as_guest_messaged_from(conn, back, f)
+        })
     }
 }
 

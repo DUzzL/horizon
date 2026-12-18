@@ -119,6 +119,7 @@ impl ObjectMotion {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         });
@@ -240,6 +241,7 @@ impl ObjectMotion {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.target = Some((size, texture.create_view(&Default::default())));
         }
@@ -322,16 +324,19 @@ fn translucent(layer: u32) -> bool {
         layer,
         super::super::entity_batch::TRANSLUCENT_ITEM_OVERLAY
             | super::super::entity_batch::TRANSLUCENT_GLINT_ITEM_OVERLAY
+            | super::super::entity_batch::FADED_GLINT_ITEM_OVERLAY
     )
 }
 
 /// Drawn without depth writes, so `depth` can't say where it shows: breaking cracks (11,
 /// 12), shadows and energy swirls.
 fn writes_depth(layer: u32) -> bool {
-    use super::super::entity_batch::{ENERGY_SWIRL_OVERLAY, SHADOW_OVERLAY};
+    use super::super::entity_batch::{
+        ARMOR_GLINT_ONLY_OVERLAY, ENERGY_SWIRL_OVERLAY, SHADOW_OVERLAY,
+    };
     !matches!(
         layer & 0xffff,
-        11 | 12 | SHADOW_OVERLAY | ENERGY_SWIRL_OVERLAY
+        11 | 12 | SHADOW_OVERLAY | ENERGY_SWIRL_OVERLAY | ARMOR_GLINT_ONLY_OVERLAY
     )
 }
 
@@ -489,6 +494,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());

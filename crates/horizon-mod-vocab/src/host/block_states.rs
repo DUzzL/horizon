@@ -32,6 +32,24 @@ pub trait BlockStatesHost {
     #[access(Metadata)]
     fn block_state_string(&self, state: BlockState) -> Option<String>;
     /// Side: both.
+    /// The NBT a block state is saved as (`NbtUtils.writeBlockState`): `Name`, the
+    /// block's id, and `Properties`, each property's serialized value, for a state with
+    /// properties (air has none). This is the shape a structure or schematic file stores
+    /// and the one `upgrade_block_state_nbt` takes. None for an unknown key or local
+    /// ordinal.
+    #[access(Metadata)]
+    fn block_state_nbt(&self, state: BlockState) -> Option<Compound>;
+    /// Side: both.
+    /// The state saved block state NBT names (`NbtUtils.readBlockState`): `Name` with
+    /// `Properties`, as `block_state_nbt` writes them, or the modern `id` with
+    /// `properties` a chunk's palette holds. Read tolerantly, as vanilla's reader is: a
+    /// missing property keeps its default, an unknown property is ignored, and a value the
+    /// block does not accept keeps that property's default. None without a block name, or
+    /// for a block this build does not know. A bare block name (a string palette entry) is
+    /// [`block_state_id`](Self::block_state_id)'s.
+    #[access(Metadata)]
+    fn block_state_from_nbt(&self, nbt: &Compound) -> Option<BlockState>;
+    /// Side: both.
     /// The default state of the resolved `block` key:
     /// `Block.defaultBlockState`, the one a block takes when nothing else
     /// says. None for an unknown block.
@@ -182,6 +200,35 @@ pub trait BlockStatesBackend {
     #[access(Metadata)]
     fn block_state_definition(&self, block: BlockKey) -> Option<Vec<StateProperty>>;
     /// Side: both.
+    /// `state` turned by `rotation` about the vertical axis, as a structure template turns each
+    /// state it places at `pos` (`BlockState.rotate`; NeoForge's `IBlockExtension.rotate` with
+    /// the position): each block answers for its own properties, so facings and axes turn, stair
+    /// and rail shapes and a sign's or banner's 16-step `rotation` remap, and fences and walls
+    /// swap their sides. A mod block whose parts answer the `rotate` hook is asked, with `pos`;
+    /// any other mod block turns as the vanilla block it was declared from does (its states copy
+    /// that template's rows), and keeps its state only where that row leaves it unchanged. None
+    /// for an unknown state or a rotation this game doesn't know.
+    #[access(Metadata)]
+    fn block_state_rotated(
+        &self,
+        state: BlockState,
+        pos: [i32; 3],
+        rotation: StructureRotation,
+    ) -> Option<BlockState>;
+    /// Side: both.
+    /// `state` mirrored by `mirror`, as a structure template mirrors each state it places
+    /// at `pos` (`BlockState.mirror`): the game's own blocks swap their facings, shapes and
+    /// sides; a mod block's `mirror` parts are asked, and a mod block without them mirrors as the
+    /// vanilla block it was declared from does (its states copy that template's rows). None for
+    /// an unknown state or a mirror this game doesn't know.
+    #[access(Metadata)]
+    fn block_state_mirrored(
+        &self,
+        state: BlockState,
+        pos: [i32; 3],
+        mirror: StructureMirror,
+    ) -> Option<BlockState>;
+    /// Side: both.
     /// Match against the existing command registry definitions without allocating on the call.
     #[access(Metadata)]
     fn block_state_matches(
@@ -308,6 +355,48 @@ pub trait BlockStatesBackend {
         stack: &ItemStack,
     ) -> Option<bool>;
     /// Side: both.
+    /// `BlockState.getLightDampening()`: how many light levels `state` stops, 0 to 15 (stone 15,
+    /// water and leaves 1, glass and air 0). None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_light_dampening(&self, state: BlockState) -> Option<u8>;
+    /// Side: both.
+    /// `BlockState.isSuffocating` for the state alone (without a level position): stone and mud
+    /// yes, glass, leaves, moving pistons and extended pistons no, retracted pistons yes. Reads
+    /// the level's suffocation rules (the world's `#minecraft:causes_suffocation` on the server).
+    /// None for an unknown state and when the answer needs a position or a block entity (a
+    /// shulker box or a dynamic collision shape); use [`LevelRef::state_is_suffocating`] there.
+    #[access(Metadata)]
+    fn block_state_is_suffocating(&self, state: BlockState) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.isValidSpawn` for `state` and `entity_type` (`minecraft:zombie`,
+    /// `minecraft:parrot`, `minecraft:polar_bear`): whether a mob of that type may spawn on top
+    /// of `state`. None for an unknown state or an entity type with no spawn species.
+    #[access(Metadata)]
+    fn block_state_is_valid_spawn(&self, state: BlockState, entity_type: &str) -> Option<bool>;
+    /// Side: both.
+    /// `BlockState.isSuffocating(level, pos)` for a supplied `state` at `pos`, which need not be
+    /// the block stored there, so a camouflaged block can ask about the state it shows. Runs the
+    /// level's suffocation rules over its block entities: a shulker box suffocates unless the
+    /// shulker box block entity at `pos` is not closed (no block entity there counts as closed);
+    /// a dynamic collision shape is tested at `pos`. Reads active and parked server levels and
+    /// the client's current or viewed level, never loads chunks. On a viewed level, whose
+    /// shulker animation state is not maintained, an answer that needs a position or block
+    /// entity is None rather than a guessed closed box; constant answers still read. None for
+    /// an unloaded or out-of-height position, a stale handle, an unknown state, or a collision
+    /// query error.
+    #[access(WorldOnly)]
+    fn level_state_is_suffocating(
+        &self,
+        level: LevelRef,
+        state: BlockState,
+        pos: [i32; 3],
+    ) -> Option<bool>;
+    /// Side: both.
+    /// Whether `state`'s block belongs to `class` (`block instanceof ...`), read from the game's
+    /// exported block-behaviour tables (including mod blocks inheriting a vanilla template).
+    /// None for an unknown state.
+    #[access(Metadata)]
+    fn block_state_block_class(&self, state: BlockState, class: BlockClass) -> Option<bool>;
     /// `PoiTypes.forState(state)`: the point-of-interest type identifier `state` belongs to
     /// (`minecraft:home` for a bed head, `minecraft:meeting` for a bell, `minecraft:librarian`
     /// for a lectern), including states mods added via `extend_poi_types`. None for a state
@@ -328,4 +417,21 @@ pub trait BlockStatesBackend {
     /// or while an `enchant_power_bonus` provider is active.
     #[access(Metadata)]
     fn block_state_enchant_power_bonus(&self, state: BlockState) -> Option<f32>;
+    /// Side: server.
+    /// Whether `state` would survive at `pos` (`BlockState.canSurvive(level, pos)`),
+    /// using the same gameplay support, light (sky and block) and `BlockPart`
+    /// (`can_survive`, `can_sustain_plant`, `may_place_on`, `fire_odds`) rules as
+    /// placement and shape updates. Read-only: changes nothing and loads no chunks.
+    /// Reads active and parked server levels. Returns `Err(LevelReadError::Stale)`
+    /// for a stale or closed level handle, and `Err(LevelReadError::Unavailable)` on
+    /// a client, for an unloaded or out-of-height position, an unloaded dependency,
+    /// an unknown state, or when recursion prevents a complete Part evaluation.
+    #[access(WorldOnly)]
+    #[game_method(level_can_survive_read)]
+    fn level_can_survive(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Result<bool, LevelReadError>;
 }

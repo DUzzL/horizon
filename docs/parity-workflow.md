@@ -120,6 +120,19 @@ A harness can declare, at the top level of its script:
 - `PARITY_RUST_SCOPE = [...]`: the Rust sources its probes can reach, as path prefixes. Cargo's dep-info names every file of every crate a probe links, so without it a probe of `horizon-world` depends on all 350 of its files. The runner keeps only the scope's files if the scope is closed: nothing in it names a module, crate-root re-export or macro outside it (`crate::`, `super::`, other workspace crates; comments and strings ignored), declares a module it doesn't cover, or includes source, and nothing outside it implements anything for a type it defines. Crate roots then count without their declarations of other modules, so adding a module elsewhere doesn't rerun the harness. If the scope isn't closed the runner says why and keeps every file. `datafix` depends on 41 files this way, not 354.
 - `PARITY_MANUAL = "<how to run it>"`: the script is a proof someone runs by hand with arguments (a Java side, then a native side against its reference), not a harness. `parity.py` leaves it out of every run, `--changed` and parity-main included, and names that text when it is asked for it by name.
 
+### The deep tier
+
+A harness declaring `PARITY_TIER = 'deep'` is a slow, exhaustive test: long
+tick-path runs that keep real block, fluid, redstone and piston work ticking for
+hundreds of game ticks and compare a state digest with vanilla, or soak tests
+that only diverge after a long warm-up (`tools/test_deep_tick_parity.py` is the
+first). The per-pull-request gate never runs them: the default, `--changed`,
+`--failed` and `--flake-check` selections leave them out. `tools/parity.py
+--deep` runs every one of them; naming one on the command line, or `--all` (the
+nightly audit), runs it too. Keep them deterministic and give them their own
+budget: the deep tier is meant for a nightly or weekly machine, not for a runner
+beside a pull request.
+
 ### Which harnesses a change affects
 
 `--changed` and `--changed-files` narrow each harness's Rust sources to those its probes can reach (`tools/parity_reach.py`), so a change to one module of `horizon-client` no longer reruns every harness whose probe links the crate. The narrowing works on items, not files: from the probe modules a harness ran (or the binary it built), a free item (fn, type, const, static) is reached when a reached item names it in its own module, through a path or an import of a module that is named, or through a glob import; an inherent impl's methods count one by one once their type is reached and their name is mentioned; a trait impl counts once its trait and its type are reached (std's traits and types always are); a macro counts once invoked. Names match by spelling, so the result only over-approximates. A reached file's parent modules count through their `mod` declarations of it, compared with the merge base; Rust files a change adds take part, a dependency that was deleted counts as changed, code under `#[cfg(test)]` never counts, and a harness whose probe can't be found keeps every source. Parses are cached by content in `reach-cache.json` of the shared parity folder (beside `passes/`), so a new worktree starts warm; a harness's search stops as soon as it reaches a changed file, and after `PARITY_REACH_BUDGET` seconds (default 180) the remaining harnesses count every source their probes link, so choosing never holds a slow machine for long. `--by-crate` turns the narrowing off. With `--changed`, `Cargo.lock` and `Cargo.toml` changes that only add, remove or move workspace crates (a crate split: no registry or git package, version, feature, dependency or build setting changed across them, compared with the merge base) don't count: the moved code counts through its sources. A workspace crate's feature that such a change defines or turns on is allowed only where every source naming it changed too (the new crate's own files). #2160's split went from 352 harnesses to 123 this way (its own changes to the runner still select them all). On the last 20 pull requests merged on 2026-10-25, the harnesses picked went from 2255 to 1061 (2384 to 1592 harness-minutes; game-binary harnesses, which link all of `game/`, set the floor), and every harness a CI parity run failed in the week before was still picked; every source file a sample of probes executed (LLVM `-C instrument-coverage`) is among those kept. Building the graph takes 15 s cold, under a second warm, and up to a minute and a half on a change that reaches many harnesses.
@@ -204,6 +217,17 @@ A build with `--features state-digest` and `HORIZON_STATE_DIGEST=<file>` appends
 - When the first differing field is a random state, the [RNG tape](rng-tape.md) separates RNG drift from logic: `tools/rng_tape.py run --binary …` derives a tape from the vanilla dump (per-source primitive draw counts per tick) and replays it into Horizon (`rng-tape-load`), resyncing each source at every tick boundary and naming the first divergent draw index, source and tick. `tools/rng_tape.py check TAPE DUMP` verifies a dump against a tape offline.
 - Keep the measured window free of chunk loading, generation and lighting, and of trial spawners, ominous item spawners and `/item modify` (clock-seeded UUIDs and loot random).
 
+### Vanilla repeatability
+
+`tools/parity_repeatability.py` measures vanilla against itself: the same seeded scenario run twice on vanilla, diffed. Cases that differ are non-repeatable vanilla behavior and belong in the differences registry (`tools/differences/`) as `quarantine` entries instead of being chased as Horizon bugs; the checker scores its outcome through the registry (`tools/parity_differences.py`) and names the entry covering a difference, or reports a new case to record. A quarantined case that ever repeats cleanly is reported stale.
+
+```sh
+python3 tools/parity_repeatability.py check RUN1 RUN2 [--case ID]   # two artifacts: identical, or the first differing tick/line and field
+python3 tools/parity_repeatability.py vanilla --scenario chunk_promotion [--runs N] [--prepromoted]
+```
+
+`check` takes per-tick dump JSONL (aligned by tick), any other JSON (compared recursively), or plain text (by line). The built-in `chunk_promotion` scenario is the known case: an item summoned into a fresh chunk of a frozen flat world (seed 12345) only starts ticking once the chunk's asynchronous promotion to FULL completes on background executors, so the step it first ticks at is wall-clock dependent (16-26 steps out across identical runs at server-speed stepping; converging to the first steps when stepping slowly, so the count is machine- and pacing-dependent); `--prepromoted` is the control, which waits for the promotion to settle while frozen and first ticks at the same step every run. Exit code is 0 only when the runs are identical.
+
 ### Fuzzing scenarios
 
 `tools/parity_fuzz.py` runs small generated scenarios in vanilla and Horizon and reports each divergence once, shrunk, with a reproduction (#12498). A batch of scenarios runs as one command-exec script (`test_command_exec_parity.py --groups-file`). It is a tool to run by hand, not a harness: `parity.py` never selects it.
@@ -226,7 +250,7 @@ python3 tools/parity_fuzz.py --corpus                                           
 
 - **Scenarios.** A scenario is a seed and steps: summon (with NBT), place a block (with NBT), a command, ticks, a dispenser activation, an unload and reload, and reads (`/data get`). Each gets a chunk of its own far from the player (x 4096 and up, y 300, on a stone floor), forceloaded, and syncs both engines' randoms first ("Randoms that repeat"). A reload removes the forced ticket, ticks until both engines saved and dropped the chunk (a guard checks vanilla did), and loads it back: a real save and load through each engine's chunk and entity storage. Summoned entities get fixed UUIDs, so reads find them without selectors.
 - **Families** (`tools/parity_fuzz_scenarios.py`). `persist` summons an entity or places a block entity with changed fields, maybe beside other blocks, and reads it before and after a reload. `spawn` makes an entity one way (summon, dispenser, dispenser on a redstone signal, a block broken, an explosion, a piston) and reads it before its first tick and after each of a few. Field names are vanilla's own: the first run summons every entity type and places every block entity bare and caches what vanilla saves for each in the work directory (`defaults.json`); mutations change those fields' values and keep their NBT types. `shulker` puts 2 to 6 shulkers close together, hits one with a live shulker bullet or uses a bullet as the source in `/damage ... by <bullet>` and counts shulkers after each tick, or teleports the player beside one shulker with its AI and reads its bullets and lid; a `{uN}` in a command and `{iuN}` in a summon's NBT stand for the UUID of the entity summoned as `n=N`. `items` (`tools/parity_fuzz_data.py`) builds one stack with a component patch (entries equal to the item's prototype, different from it, or removals), by `/item replace ... with`, `/item modify`, an inline loot table, a container's NBT, `/data merge` or an item entity; reads it, tests it with item predicates (`/execute if items`), and then copies it, lets a hopper move it, drops it, edits it or reloads it. The items, their prototypes and half of the values come from the prepared `items.json` (every item, and for each component every value some item's prototype gives it), so its seeds mean the same scenarios only for the same prepared resources; a report's scenarios replay anywhere. `blockdata` places one block entity with fields `persist` never sets (text, locks, loot tables, nested stacks, stored components, values out of range or of another type), by `/setblock` or `/data merge`. `retype` takes one or two of the fields vanilla saves for an entity or block entity and gives them back as another NBT tag: the same number in another type, the type's limits, a string for a number. `commands` (`tools/parity_fuzz_commands.py`) walks the prepared `commands.json` (vanilla's command tree) from a root to a node that runs and fills each argument by its parser: positions and entities are the scenario's own fixture (a barrel, a chest, a block, an armor stand, a pig, an item entity), names come from the prepared registries, stacks and predicates from `items`. Roots that change the world beyond the scenario's chunk or the player are left out, as are arguments that name players. Each command's feedback and results are compared, then every fixture is read. A run of 60 scenarios takes a few minutes; shrinking adds one or two batches per round.
-- **Comparison.** A `/data get` read is parsed as SNBT and compared field by field, so a difference names its field. Key order is not compared, nor the order of `attributes` (vanilla's own order changes run to run). Other commands compare like the harness (feedback, styles, results). `ALLOWED` in the script lists the differences that are not bugs, each with its reason.
+- **Comparison.** A `/data get` read is parsed as SNBT and compared field by field, so a difference names its field. Key order is not compared, nor the order of `attributes` (vanilla's own order changes run to run). Other commands compare like the harness (feedback, styles, results). The differences registry's `deliberate` entries (`tools/differences/`) list the differences that are not bugs, each with its reason.
 - **Grouping and shrinking.** Each diverging read is grouped by family, subject type, whether the read came after a reload, and first differing field. Each group's smallest scenario is shrunk (steps and NBT keys dropped, tick counts halved) while that group's divergence stays, trying all edits of a round in one batch. `report.json` in the work directory lists the groups, largest first, each with its seeds, its shrunk scenario as commands, and its differences.
 - **Labels and refusals.** A family can label a step (`subject`), which replaces the subject type in the group's name: `items` names the route (`with`, `loot>reload`) and the kind of predicate. A step marked `setup` that vanilla refuses is counted ("vanilla refused the setup of N"), not hidden: a setup Horizon accepts and vanilla refuses is still a difference. `found.json` lists every group with its seeds and each seed's first differing command before shrinking starts.
 - **On hosted runners.** `parity-hosted.yml` runs harnesses by name and keeps only the log of one that did not pass, so the fuzzer runs there as a probe: on a `parity-probe/*` branch (never main), add `tools/test_fuzz_probe_parity.py` with one slice per shard, and start the workflow with the shards' names (`gh workflow run parity-hosted.yml --ref parity-probe/<name> -f harnesses="fuzz_probe#1 fuzz_probe#2"`). Each shard prints the fuzzer's output, `found.json` and `report.json` into its log (the `parity-hosted-logs-<n>` artifact) and fails on purpose. A runner takes 8 shards at a time. Measured on 16 vCPU (2026-11-23): a batch of 25 scenarios takes about 100 seconds, so a shard that only searches (`--shrink-rounds 0`) fits about 200 scenarios in its 1,800 seconds, and one that also shrinks one round about 50; 16 shards of 50 with one shrink round took 33 to 63 runner-minutes. Search wide without shrinking, then shrink one seed per cluster in a second run. `--ordinary` keeps `items`, `blockdata` and `commands` to what a command or a played world gives (no wrong tag types, unknown ids or hand-written saved stacks), whose differences otherwise lead every round. `python3 tools/parity_fuzz_probe.py merge LOGS...` joins the shards' downloaded logs into clusters (family, step, field without ids and indices, how it differs).
@@ -285,24 +309,33 @@ when named and in the nightly audit (`--all`). LAN writes `results.json`
 with the host mode and each result beside its screenshots and logs. A skipped
 case is recorded explicitly and does not count as passing coverage.
 
-`known_flaky` in `tools/parity_hosts.json` lists harnesses that fail now and then for a
-cause not fixed yet, each with its reason. One that fails is recorded as failed at once
-and runs once more from scratch as a diagnostic. `parity.py` prints a `RETRIED` line for
-it in its summary and in the CI job's summary (PR parity and parity-main), while the
-recorded result stays failed. No other harness gets this retry. Fix the cause, then take
-the harness off the list.
+The differences registry (`tools/differences/`, scored by
+`tools/parity_differences.py`) holds one file per excused case: its harness or
+field pattern, its kind, the reason it is excused, and the CONTRIBUTING clause
+that settles it (or none, for the temporary excuses below). An entry whose
+matched cases all pass in a run is reported stale (`python3
+tools/parity_differences.py --results FILE` lists every entry, its matches and
+the stale ones), so it comes off with the fix instead of excusing silently.
 
-`known_failing` in `tools/parity_hosts.json` lists harnesses, or single shards
-(`datafix#2`), that fail on main until an open issue is fixed, each as `"#issue:
+A `known-flaky` registry entry lists a harness that fails now and then for a
+cause not fixed yet, each with its reason. One that fails is recorded as
+failed at once and runs once more from scratch as a diagnostic. `parity.py`
+prints a `RETRIED` line for it in its summary and in the CI job's summary (PR
+parity and parity-main), while the recorded result stays failed, so the flake
+stays visible. No other harness gets this retry. Fix the cause, then take the
+entry off. One that passes without its retry gets a stale line saying so.
+
+A `known-failing` registry entry lists a harness, or a single shard
+(`datafix#2`), that fails on main until an open issue is fixed, each as `"#issue:
 what differs"`. They still run and report (a `KNOWN FAILING` line in the summary
 and the CI job's summary), but their failure doesn't fail the run, so
 parity-main, and the Nightly it gates, stop only for new failures, and
-parity-main's bisect leaves them out. Without the list, one regression kept
+parity-main's bisect leaves them out. Without the entries, one regression kept
 every later parity-main red: each run rechecked every merge since the last green
 one, and no Nightly could ship (2026-11-15 to 11-17). An entry covers any
-failure of what it names, in pull requests' parity too, a new one included: list
+failure of what it names, in pull requests' parity too, a new one included: name
 the failing shard rather than the whole harness, and take the entry off with the
-fix. A listed harness that passes gets a line saying so. Add a harness only with
+fix. A listed harness that passes gets a line saying so. Add an entry only with
 its issue and only when the difference doesn't harm players (crashes, saves,
 multiplayer): those block.
 

@@ -250,9 +250,18 @@ fn trace(
         identity,
         0,
         RAY_SOLID as u8,
+        0,
+        wgpu::AccelerationStructureInstanceFlags::empty(),
     ));
     let glass = RAY_TRANSLUCENT as u8;
-    tlas[1] = Some(wgpu::TlasInstance::new(&glass_blas, identity, solid, glass));
+    tlas[1] = Some(wgpu::TlasInstance::new(
+        &glass_blas,
+        identity,
+        solid,
+        glass,
+        0,
+        wgpu::AccelerationStructureInstanceFlags::empty(),
+    ));
     encoder.build_acceleration_structures(builds.iter(), std::iter::once(&tlas));
     let traced = Traced {
         tlas: &tlas,
@@ -464,7 +473,7 @@ fn a_terrain_hit_has_the_material_s_looks_at_its_point() {
         }
     }
     if traced == 0 {
-        eprintln!("no GPU with ray queries: skipped");
+        crate::gfx::test_gpu::skip_or_fail("no GPU with ray queries");
     }
 }
 

@@ -1,7 +1,7 @@
 //! The collision part of `ServerGamePacketListenerImpl.handlePlayerPositionChange`, through the
 //! guest's collision exclusions (arismoko/horizon#3717): a mod's boxes in which the level's blocks don't stop the
 //! player are the same boxes its client moves it through.
-use super::{Guest, Hub, TickCtx};
+use super::{BlockCollisionRegistry, Guest, Hub, TickCtx, World};
 use crate::collisions::{EntityCollisions, SceneCollisions};
 use crate::lan::pullback::Cause;
 use horizon_core::geometry::{Aabb, Axis, COLLISION_EPSILON, ShapeOp, Vec3, VoxelShape};
@@ -17,28 +17,51 @@ use horizon_world::{
 };
 use std::io;
 
+pub(super) struct MoveCheck {
+    pub(super) wrongly: bool,
+    pub(super) refusal: Option<Cause>,
+    pub(super) stands: bool,
+    pub(super) vertical_collision: Option<(bool, bool)>,
+}
+
 impl Hub {
     /// The collision part of handlePlayerPositionChange: whether the move
     /// counts as moved wrongly (logged), and what refused it, if anything (the
     /// player is sent back where they were), and whether it came down onto something.
+    #[cfg(test)]
     pub(super) fn collide(
         &self,
         i: usize,
         to: [f64; 3],
         ctx: &TickCtx,
     ) -> (bool, Option<Cause>, bool) {
+        let check = self.collide_move(i, to, ctx);
+        (check.wrongly, check.refusal, check.stands)
+    }
+
+    pub(super) fn collide_move(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> MoveCheck {
         let g = &self.guests[i];
         // noPhysics (spectators) and sleepers move freely.
         let Some(binding) = ctx.collision else {
-            return (false, None, false);
+            return MoveCheck {
+                wrongly: false,
+                refusal: None,
+                stands: false,
+                vertical_collision: None,
+            };
         };
         if g.spectator() || g.sleeping {
-            return (false, None, false);
+            return MoveCheck {
+                wrongly: false,
+                refusal: None,
+                stands: false,
+                vertical_collision: g.spectator().then_some((false, false)),
+            };
         }
         // Entity.collide: the level's blocks, the entities that `canBeCollidedWith` the
         // player and the world border's walls (`CollisionGetter.borderCollision`, at the
         // player's x and z before the move).
-        let mut scene = EntityCollisions {
+        let scene = EntityCollisions {
             blocks: SceneCollisions {
                 world: ctx.world,
                 binding,
@@ -74,23 +97,7 @@ impl Hub {
             !owner
                 && crate::move_gate::move_check_allowed(&self.loop_context, g.uuid, &g.name, reason)
         };
-        // A move with no exclusions pays this one check.
-        if g.collision_exclusions.is_empty() {
-            return check_move(g, to, requested, movement, overridden, &allow, &mut scene);
-        }
-        let boxes = g.collision_exclusions.boxes();
-        check_move(
-            g,
-            to,
-            requested,
-            movement,
-            overridden,
-            &allow,
-            &mut Excluding {
-                world: &mut scene,
-                boxes,
-            },
-        )
+        check_scene_move(g, to, requested, movement, overridden, &allow, scene)
     }
 
     /// Whether guest `i`'s box at `at` rests on something: the same collision as a move's,
@@ -120,6 +127,146 @@ impl Hub {
             },
         )
     }
+
+    /// A relative teleport by `delta` to `to`, keeping the player's rotation and motion
+    /// (`Relative.ALL`: X, Y, Z, Y_ROT, X_ROT, DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA).
+    /// Used by `EntityRef::displace` so the client adds `delta` to its own position without
+    /// snapping back over recent client-side movement or losing its look or velocity.
+    pub fn displace_guest(&mut self, i: usize, to: [f64; 3], delta: [f64; 3]) {
+        use horizon_protocol::packets::play::relative::{
+            DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X, X_ROT, Y, Y_ROT, Z,
+        };
+        self.reset_flying_ticks(i);
+        let relatives = X | Y | Z | Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
+        self.teleport_offset(i, Some(to), relatives, delta);
+    }
+
+    /// `ServerGamePacketListenerImpl.teleport`: store the absolute destination
+    /// for confirmation, but send `offset` on relative position axes.
+    pub(super) fn teleport_offset(
+        &mut self,
+        i: usize,
+        position: Option<[f64; 3]>,
+        relatives: i32,
+        offset: [f64; 3],
+    ) {
+        use horizon_protocol::packets::play::{self, Clientbound as C};
+        let ticks = self.ticks;
+        self.guests.update(i, |g| {
+            g.teleport_tick = ticks;
+            g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
+            g.pending_move = None;
+            g.movement_boundary = None;
+            g.clear_player_displacements();
+            if let Some(p) = position {
+                g.position = p;
+                (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
+            }
+            g.last_reported = (g.position, [g.yaw, g.pitch]);
+            // A launch's path starts where its release found the player: after a teleport the
+            // hub has none to follow (the replay judges what is left of the spin).
+            g.riptide_launch = None;
+            g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
+            let id = g.teleport_counter;
+            g.awaiting_teleport = Some((id, g.position));
+            use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
+            g.awaiting_keeps_motion = relatives & (DELTA_X | DELTA_Y | DELTA_Z) != 0;
+            let turn = relatives & (play::relative::Y_ROT | play::relative::X_ROT) != 0;
+            let at =
+                std::array::from_fn(|k| [g.position[k], offset[k]][(relatives >> k & 1) as usize]);
+            g.send(&C::PlayerPosition(play::PlayerPosition {
+                teleport: id,
+                position: at,
+                delta: [0.0; 3],
+                yaw: if turn { 0.0 } else { g.yaw },
+                pitch: if turn { 0.0 } else { g.pitch },
+                relatives,
+            }));
+        });
+    }
+
+    /// A mod displaced the player while their already-validated walking report
+    /// was in the move hook. Validate its translated remainder in the new scene
+    /// without firing that hook or the movement gate a second time.
+    pub fn recheck_displaced_report(
+        &mut self,
+        conn: u32,
+        world: &World,
+        binding: &BlockCollisionRegistry<'_>,
+        border: &horizon_core::geometry::border::BorderGeometry,
+    ) {
+        let Some(i) = self.guests.connection_index(conn) else {
+            return;
+        };
+        let g = &self.guests[i];
+        let Some(pending) = g.pending_move.as_ref() else {
+            return;
+        };
+        let to = pending.report.to;
+        let [x, y, z] = g.position;
+        let requested = Vec3::new(to[0] - x, to[1] - y, to[2] - z);
+        if g.spectator() {
+            return;
+        }
+        let scene = EntityCollisions {
+            blocks: SceneCollisions {
+                world,
+                binding,
+                subject: None,
+            },
+            entities: &self.entity_colliders,
+            border: Some((border, [x, z])),
+        };
+        let check = check_scene_move(g, to, requested, requested, false, &|_| false, scene);
+        self.guests.update(i, |g| {
+            if let Some(pending) = g.pending_move.as_mut() {
+                if check.refusal.is_some() {
+                    // Keep any look change. Walking cannot be written through
+                    // a block just because it was valid before the displacement.
+                    pending.report.to = g.position;
+                    g.last_reported.0 = g.position;
+                    pending.report.flags = (pending.report.flags & !3)
+                        | u8::from(g.on_ground)
+                        | (u8::from(g.horizontal_collision) << 1);
+                    pending.report.stands = g.rests_on_ground;
+                    pending.report.vertical_collision = None;
+                    pending.report.floating = false;
+                    pending.report.on_ground = g.on_ground;
+                    pending.report.glide_support = g.rests_on_ground;
+                } else {
+                    pending.report.stands = check.stands;
+                    pending.report.vertical_collision = check.vertical_collision;
+                    pending.report.floating &= !check.stands;
+                }
+            }
+        });
+    }
+}
+
+fn check_scene_move(
+    g: &Guest,
+    to: [f64; 3],
+    requested: Vec3,
+    movement: Vec3,
+    overridden: bool,
+    allow: &dyn Fn(mod_api::MoveFail) -> bool,
+    mut scene: impl BlockCollisionWorld<Error = io::Error> + EntityMovementWorld<Error = io::Error>,
+) -> MoveCheck {
+    if g.collision_exclusions.is_empty() {
+        return check_move(g, to, requested, movement, overridden, allow, &mut scene);
+    }
+    check_move(
+        g,
+        to,
+        requested,
+        movement,
+        overridden,
+        allow,
+        &mut Excluding {
+            world: &mut scene,
+            boxes: g.collision_exclusions.boxes(),
+        },
+    )
 }
 
 /// [`Hub::supported`] against `world`'s blocks.
@@ -160,7 +307,7 @@ fn check_move<W>(
     overridden: bool,
     allow: &dyn Fn(mod_api::MoveFail) -> bool,
     world: &mut W,
-) -> (bool, Option<Cause>, bool)
+) -> MoveCheck
 where
     W: BlockCollisionWorld<Error = io::Error> + EntityMovementWorld<Error = io::Error>,
 {
@@ -218,6 +365,18 @@ where
     let fail = overridden || moved_wrongly;
     // Entity.move: verticalCollisionBelow, the player "stands on something".
     let stands = done.is_some_and(|done| movement.y < 0.0 && done.y != movement.y);
+    let vertical_collision = done.and_then(|done| {
+        (movement.y.abs() > 0.0).then(|| {
+            let vertical = done.y != movement.y;
+            (vertical, vertical && movement.y < 0.0)
+        })
+    });
+    let result = |refusal| MoveCheck {
+        wrongly: fail,
+        refusal,
+        stands,
+        vertical_collision,
+    };
     if fail {
         let unobstructed = no_world_collision(
             world,
@@ -238,7 +397,7 @@ where
             } else {
                 Cause::MovedWrongly
             };
-            return (true, Some(cause), stands);
+            return result(Some(cause));
         }
     }
     // `ServerGamePacketListenerImpl.isEntityCollidingWithAnythingNew`: an entity or a block
@@ -252,31 +411,31 @@ where
     // it always had — before either query below — via a check that builds nothing
     // (`from_box_would_err`); the shape itself is built on the first shape actually tested.
     if from_box_would_err(old_box) {
-        return (fail, None, stands);
+        return result(None);
     }
     let mut old_shape: Option<VoxelShape> = None;
     let Ok(entities) = world.entity_collisions(EntityIdentity(0), new.deflate(shrink)) else {
-        return (fail, None, stands);
+        return result(None);
     };
     for shape in entities {
         let Some(old_shape) = old_shape_cached(&mut old_shape, old_box) else {
-            return (fail, None, stands);
+            return result(None);
         };
         if !shape
             .join_is_not_empty(old_shape, ShapeOp::AND)
             .unwrap_or(true)
         {
-            return (fail, Some(Cause::Entity), stands);
+            return result(Some(Cause::Entity));
         }
     }
     let Ok(scan) = BlockCollisionScan::new(world, context, new.deflate(shrink), false, 1 << 20)
     else {
-        return (fail, None, stands);
+        return result(None);
     };
     for hit in scan {
         let Ok(hit) = hit else { break };
         let Some(old_shape) = old_shape_cached(&mut old_shape, old_box) else {
-            return (fail, None, stands);
+            return result(None);
         };
         if !hit
             .shape
@@ -287,10 +446,10 @@ where
             if !overridden && allow(mod_api::MoveFail::ClippedIntoBlock) {
                 break;
             }
-            return (fail, Some(Cause::Block), stands);
+            return result(Some(Cause::Block));
         }
     }
-    (fail, None, stands)
+    result(None)
 }
 
 impl Hub {

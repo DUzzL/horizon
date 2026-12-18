@@ -92,12 +92,9 @@ fn scene(
         let i = chunk_index(x, z)?;
         let s = ((y - MIN_Y) >> 4) as usize;
         let section = Arc::make_mut(&mut chunks[i].sections[s]);
-        if let Light::Uniform(v) = section.light {
-            section.light = Light::Full(Box::new([v; 4096]));
-        }
-        if let Light::Full(values) = &mut section.light {
-            values[index(x, y, z)] = packed(int(&cell[3])?, int(&cell[4])?);
-        }
+        let mut values = section.light.to_array();
+        values[index(x, y, z)] = packed(int(&cell[3])?, int(&cell[4])?);
+        section.light = Light::full(&values);
     }
     let (mut zoom, mut blend_radius) = (BiomeZoom::new(0), 2);
     let smooth_lighting = row["smooth"].as_bool().unwrap_or(true);
@@ -146,6 +143,7 @@ fn scene(
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
     };
     let section_y = int(&row["section_y"])?;
     let started = Instant::now();

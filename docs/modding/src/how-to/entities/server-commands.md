@@ -61,15 +61,19 @@ as vanilla's parser so `~`, `^` and the dimension list complete as in a vanilla 
 |---|---|---|
 | `vec3` | `minecraft:vec3`, whole `x` and `z` centred on the block | `Vec3([f64; 3])` |
 | `vec3_uncentered` | `minecraft:vec3`, coordinates as written | `Vec3([f64; 3])` |
+| `vec2` | `minecraft:vec2`, absolute `x` and `z` written without a decimal point are centred on the block (`5` becomes `5.5`; `5.0` and `~5` are unchanged) | `Vec2([f64; 2])` |
+| `vec2_uncentered` | `minecraft:vec2`, coordinates as written | `Vec2([f64; 2])` |
 | `column_pos` | `minecraft:column_pos` | `ColumnPos([i32; 2])`, floored |
 | `rotation` | `minecraft:rotation` | `Rotation([f32; 2])`, yaw then pitch |
 | `dimension` | `minecraft:dimension` | `Dimension(LevelRef)` |
 | `nbt` | `minecraft:nbt_compound_tag` | `Nbt(Compound)` |
 | `player_name` | `minecraft:game_profile`, completed from the online players | `String` (the typed name, online or not; a selector is refused) |
 
-`~` and `^` resolve against the command source's position and rotation, as `block_pos` does. A
+`~` resolves against the command source's position for every positional kind; `^` also resolves
+against its rotation for `block_pos`, `vec3` and `vec3_uncentered`, while `vec2`, `vec2_uncentered`
+and `column_pos` accept only `~`. A
 `dimension` the world has not loaded is refused with `argument.dimension.invalid` before a
-listener runs. A `vec3` and a `vec3_uncentered` cannot share a position in one command's
+listener runs. A `vec3` and a `vec3_uncentered` (or `vec2` and `vec2_uncentered`) cannot share a position in one command's
 usages, as they look the same to a client.
 A player's source is their position and rotation. The console has no source
 entity and uses the Overworld spawn's block corner with zero rotation, so `@s`
@@ -238,6 +242,38 @@ against the local player's permission level (singleplayer owner level on a local
 world, server-sent permission elsewhere): usages above that level are withheld from
 both completion and execution.
 
+A client command runs in the `command` hook, on the client. Its arguments are already parsed by
+the chat box's tree, and `host.client_session().client_command_invocation(event.command)` gives
+them back as a `CommandInvocation` with the same named, typed values a server command gets:
+the literal path, the arguments, the player's dimension, position and rotation, and the local
+player. It returns `None` unless the line is an executable client mod command, and for an
+argument the client cannot resolve: an entity selector that does not select the local player,
+a dimension other than the one shown, or a kind no client command uses.
+
+```rust,ignore
+fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+    let Some(invocation) = host.client_session().client_command_invocation(event.command) else {
+        return Flow::Continue;
+    };
+    if invocation.literals.first().map(String::as_str) != Some("marker") {
+        return Flow::Continue;
+    }
+    // The client's own copy of the level: reads only, no chunk is loaded for them.
+    let dimension = host.dimension();
+    if let Some(level) = host.level(dimension) {
+        let _state = level.block_state(host, [0, 64, 0]);
+    }
+    Flow::Cancel
+}
+```
+
+The client does not own the world, so it never writes blocks directly, in single player too:
+the world runs on a server thread. Change it through the server (`host.send_chat("/setblock ...")`,
+or a command your mod registered with `register_commands`) or by acting as the player
+(`host.click_mapping("key.use")` after `host.set_local_rotation` and `host.select_hotbar_slot`,
+`host.set_mapping_down`, or a click on the local menu's handle). The server checks reach,
+permissions and the block rules as it does for the player's own clicks.
+
 ### Completing one token of a greedy text
 
 A `Greedy` argument holds free text, and the tokens in it are yours to split. A completion
@@ -294,6 +330,20 @@ shown when that player still types the command. The first usage of a root that s
 answers for the whole root; each usage's own level still decides who may run it, and a player who may run
 some usage but not the one typed gets vanilla's answer. The text is
 not styled and is not translated. Paper's `messages.no-permission` is the nearest equivalent.
+
+`Command::alias("t")` registers the usage's words under a further root word too, the way
+`plugin.yml` lists `aliases`. The alias runs, completes and is listed as any root is, and
+`host.commands().command_info("t")` answers as the command, with `aliases` naming `t`. An alias a
+vanilla command, another mod's root or an earlier alias already uses is left out with a warning.
+
+`Command::secret_input()` marks a usage whose arguments are secret (an API key). A console,
+remote console or control line of that root that fails is answered with a fixed line instead
+of the parser's context, which would echo what was typed. Chat and player commands reach the mods
+(`server_chat`, `player_command`) before the server logs, relays or records them, so a mod that
+cancels the event keeps the text out of the log; what the mod itself logs or replies is its own.
+
+`host.commands().run_console_command(line)` runs a line as the dedicated console does, including its own
+commands (`restart`, `say`, `ban-ip`...), and returns the feedback as `run_command_with_output` does.
 
 ## Custom selector tokens
 

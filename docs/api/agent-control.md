@@ -12,14 +12,14 @@ serves the same commands as MCP tools. The launcher's MCP server offers them too
 
 | | Count |
 | --- | --- |
-| `horizon-ctl` commands | 118, in 8 groups (session, observe, move and look, act, screens and chat, multiplayer, world and cheats, scripting and benchmarks) |
-| MCP tools | 106 (12 commands are CLI only) |
+| `horizon-ctl` commands | 119, in 8 groups (session, observe, move and look, act, screens and chat, multiplayer, world and cheats, scripting and benchmarks) |
+| MCP tools | 107 (12 commands are CLI only) |
 | Destructive commands (need `--confirm`) | 3 |
 | Command names the game's socket answers | about 160, test hooks included (`horizon-ctl help --game`) |
 
 ## Guide
 
-1. Build `horizon-ctl` (`cargo build --profile fast -p horizon-client-lib --bin horizon-ctl`), then
+1. Build `horizon-ctl` (`cargo build --profile fast -p horizon-ctl --bin horizon-ctl`), then
    `horizon-ctl --socket $PWD/ctl.sock launch --world W --creative --wait --resources <prepared files>`.
 2. `horizon-ctl --socket … state`, `keys`, `turn`, `command`, `screenshot`, `quit`.
 3. For an agent: `horizon-ctl mcp`, or the launcher's `horizon-launcher mcp` with `agent-config` to connect a client
@@ -62,7 +62,7 @@ size limit (the most data a 44-byte header can size), finalizing the frames that
 ## Reference
 
 [horizon-ctl-commands.md](../horizon-ctl-commands.md), generated from the command table in
-`crates/horizon-client/src/bin/horizon-ctl/commands.rs`: every command, its MCP tool and its arguments.
+`crates/horizon-ctl/src/commands.rs`: every command, its MCP tool and its arguments.
 
 ## Examples
 
@@ -86,6 +86,8 @@ API offers; the other commands the game's socket answers are test hooks and expe
 
 ## Changelog
 
+- 0.1.4 adds optional `--roll` and `--fov` values to `camera pose` and `camera path add`, `camera path play`
+  and `camera path clear` for view-only spline camera paths.
 - 0.1.3 adds the `audio` command group (`audio status`, `audio record start|stop|status`), capturing the
   final output mix to a float WAV for video alignment, and the `audio` feature in `hello`.
 - 0.1.2 adds `camera pose`, `camera off` and `camera status` for a view-only rendered camera that does

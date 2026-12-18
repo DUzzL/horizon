@@ -45,8 +45,6 @@ fn the_crosshair_picks_only_visible_in_reach_primed_tnt() {
     mod_platform::testing::with_mods(mods, || {
         with_interaction_game(true, |game| {
             game.set_mode_id(0);
-            game.entity_reach = 3.0;
-            game.block_reach = 4.5;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
@@ -138,8 +136,6 @@ fn print_use_clicks() {
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         game.inventory[game.selected] = Some(ItemStack::new("minecraft:stick", 1));
         game.offhand = None;
-        game.entity_reach = 3.0;
-        game.block_reach = 4.5;
         game.yaw = 0.0;
         game.pitch = 0.0;
         game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
@@ -337,8 +333,6 @@ fn check_projectile_order(game: &mut Game<'_>, spy: &ClickSpy) {
 
 fn check_spectator_crosshair(game: &mut Game<'_>) {
     game.set_mode_id(3);
-    game.entity_reach = 3.0;
-    game.block_reach = 4.5;
     game.carts.push(Minecart::new(
         700,
         CartKind::Chest,
@@ -364,7 +358,10 @@ fn check_spectator_crosshair(game: &mut Game<'_>) {
     // LocalPlayer.pick sees the closer entity within block reach and
     // returns a miss after applying the shorter entity reach.
     game.tnts[0].position.z = 7.1;
-    assert!(game.primed_tnt_hit(game.entity_reach).is_none());
+    assert!(
+        game.primed_tnt_hit(game.entity_interaction_range())
+            .is_none()
+    );
     assert!(
         !game.spectator_crosshair(),
         "the reach-filtered pick misses"
@@ -511,6 +508,7 @@ fn spawn_test_falling_block(
 ) {
     game.falling.push(crate::game::FallingBlock {
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -532,6 +530,7 @@ fn spawn_test_falling_block(
         stuck: Vec3::ZERO,
         damage: Default::default(),
         saved: None,
+        size_answer: None,
     });
 }
 
@@ -548,7 +547,11 @@ fn track_test_entity(game: &mut Game<'_>, id: u32, kind: &str, position: [f64; 3
                 position,
                 codec_base: position,
                 silent: false,
+                spawn_data: 0,
                 vehicle: None,
+                pose: mod_api::Pose::Standing,
+                size_answer: None,
+                tick_count: 0,
             },
         );
     }
@@ -571,8 +574,6 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                 r.entity_id = 7;
             }
             game.set_mode_id(0);
-            game.entity_reach = 3.0;
-            game.block_reach = 4.5;
             game.yaw = 0.0;
             game.pitch = 0.0;
 
@@ -682,7 +683,7 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
             game.carts.clear();
             game.world.set(0, 65, 7, barrel).unwrap();
             game.falling.update(0, |f| f.position.z = 7.1);
-            assert!(game.falling_block_hit(game.entity_reach).is_none());
+            assert!(game.falling_block_hit(game.entity_interaction_range()).is_none());
             assert!(
                 !game.spectator_crosshair(),
                 "out-of-entity-reach falling block still hides barrel behind it"
@@ -789,5 +790,51 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                     .is_some()
             );
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_host_crosshair_living_gates_on_client_window_title_and_player() {
+    use crate::game::execution_role::ExecutionRole;
+    use mod_api::prelude::ClientViewClientHost;
+
+    with_interaction_game(true, |game| {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Setup);
+        game.set_mode_id(0);
+        game.yaw = 0.0;
+        game.pitch = 0.0;
+
+        // Empty crosshair: false.
+        assert!(!ClientViewClientHost::crosshair_living(game));
+
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        game.mobs.push(horizon_client::mobs::Mob::new(
+            950,
+            cow,
+            Vec3::new(0.5, 65.0, 4.5),
+            0.0,
+        ));
+        assert_eq!(game.crosshair_living(), Some(true));
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // Server execution role: host API is false while internal HUD path stays unchanged.
+        game.options.execution_role = ExecutionRole::IntegratedServer;
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        assert_eq!(game.crosshair_living(), Some(true));
+        game.options.execution_role = ExecutionRole::Client;
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // Title screen: host API is false.
+        game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        game.title = None;
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // No local player: host API is false.
+        let saved_player = game.player.take();
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        game.player = saved_player;
+        assert!(ClientViewClientHost::crosshair_living(game));
     });
 }

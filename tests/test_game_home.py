@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from tools import lab
+from tests.environment import patched_environment
 
 TOOLS = Path(lab.ROOT) / "tools"
 
@@ -32,6 +33,7 @@ EXEMPT = {
     "pr_ready.py": "runs cargo checks and parity.py",
     "fast_bins.py": "names the packages and binaries harnesses build, starts no game",
     "test_scope.py": "names the crates a pull request's tests cover, starts no game",
+    "test_build_bench.py": "checks Cargo argument construction only, starts no game",
     "test_friends_integration_parity.py": "builds binaries; test_friends.Game isolates every game through integration_env",
     "test_management_protocol_parity.py": "starts both servers through server_bench.Server, which uses lab.game_env",
     "test_item_use_order_parity.py": "starts servers through test_server_knockback_parity.run_side; its Server uses game_environment",
@@ -65,7 +67,7 @@ def sets_audio_by_hand(tree):
 
 class GameEnvTests(unittest.TestCase):
     def test_gives_every_game_scratch_folders(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with patched_environment({}, clear=False):
             for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
                 os.environ.pop(key, None)
             first, second = lab.game_env(), lab.game_env()
@@ -76,7 +78,7 @@ class GameEnvTests(unittest.TestCase):
             self.assertNotEqual(first[key], second[key], key)
 
     def test_gives_spawned_threads_a_16_mib_minimum_stack_unless_the_caller_set_one(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with patched_environment({}, clear=False):
             os.environ.pop("RUST_MIN_STACK", None)
             self.assertEqual(lab.game_env()["RUST_MIN_STACK"], "16777216")
             self.assertEqual(lab.game_env({"RUST_MIN_STACK": "33554432"})["RUST_MIN_STACK"], "33554432")

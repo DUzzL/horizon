@@ -8,12 +8,13 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/native_render_generated.rs"));
 }
 pub use generated::{
-    CelestialSkyEvent, HandDrawnEvent, RenderNeedsEvent, WorldDrawnEvent, WorldViewDrawnEvent,
-    WorldViewsEvent,
+    CelestialSkyEvent, HandDrawnEvent, RenderNeedsEvent, WorldCloudsEvent, WorldDrawnEvent,
+    WorldViewDrawnEvent, WorldViewsEvent,
 };
 pub use horizon_client_render::render_slots::celestial_sky::{
     CelestialDrawError, CelestialSky, CelestialVertex, MAX_CELESTIAL_TRIANGLES,
 };
+pub use horizon_client_render::render_slots::upscale::NativeUpscale;
 pub use horizon_client_render::render_slots::vulkan_device::{
     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
     device_handles as vulkan_device_handles, granted_extensions as vulkan_granted_extensions,
@@ -38,6 +39,21 @@ pub fn world_drawn_hooked() -> bool {
 /// Whether a mixin replaced the raw hand draw function.
 pub fn hand_drawn_hooked() -> bool {
     replaced!(hand_drawn)
+}
+
+/// A mod's clouds (see `WorldClouds`), in the open world pass where the vanilla clouds
+/// would draw, replacing them. Not called on the title screen, when a shader pack draws
+/// the clouds, under the OIT composite (the vanilla clouds draw there), or when the
+/// dimension or the Clouds option has no clouds.
+#[inline(never)]
+#[horizon_mod_api_macros::replaceable]
+pub fn world_clouds(clouds: &mut WorldClouds<'_, '_>) {
+    let _ = clouds;
+}
+
+/// Whether a mixin replaced the raw cloud draw function.
+pub fn world_clouds_hooked() -> bool {
+    replaced!(world_clouds)
 }
 
 /// What a mod can draw with once the world is drawn: after the sky, terrain, entities,
@@ -136,6 +152,45 @@ pub struct HandDrawn<'a> {
     pub atlas: Option<&'a wgpu::Texture>,
     /// Quad indices (0 1 2 0 2 3 for each 4 vertices).
     pub quad_indices: &'a wgpu::Buffer,
+}
+
+/// What a mod draws its clouds with (see `world_clouds`): the open world pass, at the place
+/// the vanilla clouds would draw (after translucent terrain, before weather), replacing
+/// them. Draw into `pass`; the renderer restores its state after the call.
+#[non_exhaustive]
+pub struct WorldClouds<'a, 'p> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    /// The world's open pass, on the frame's colour target (`color_format`, `size`) and its
+    /// reversed depth (Depth32Float, 0 is the sky). Queue writes for your own buffers are
+    /// fine from here; a command buffer of your own submitted here would run before the
+    /// world pass, so draw into this pass.
+    pub pass: &'a mut wgpu::RenderPass<'p>,
+    /// The pass colour attachment's format: a pipeline drawn into `pass` must match it.
+    pub color_format: wgpu::TextureFormat,
+    /// Whether the pass colour holds linear light (`[frame] blend = "linear"` on a float
+    /// frame) rather than vanilla's gamma. Encode the colour you write to match.
+    pub linear_light: bool,
+    /// The pass attachments' size in pixels (smaller than the window when the world draws
+    /// at a lower resolution).
+    pub size: [u32; 2],
+    /// Camera-relative world to clip space, without TAA's jitter, and with it (what the
+    /// world is drawn with).
+    pub view_proj: Mat4,
+    pub jittered: Mat4,
+    /// The camera's position in the world.
+    pub camera: DVec3,
+    /// The sky, fog, sun, light and water the frame is drawn under (`WorldLook`), for
+    /// clouds that should sit in the same light.
+    pub look: WorldLook,
+    /// The vanilla cloud layer's height in the world (`visual/cloud_height`).
+    pub height: f32,
+    /// The level's game time, and the interpolation about to be drawn (the cloud drift
+    /// in ticks is `time` plus `partial_tick`, as vanilla counts it).
+    pub time: i64,
+    pub partial_tick: f64,
+    /// The vanilla cloud colour (sRGB-encoded, as the frame's sky gives it).
+    pub color: [f32; 4],
 }
 
 /// What the mods need from a frame that the game doesn't make for itself. Each mod sets what it
@@ -393,6 +448,20 @@ pub fn celestial_sky(sky: &mut CelestialSky<'_>) {
     let _ = sky;
 }
 
+/// Replace Horizon's temporal upscaler for a frame (see [`NativeUpscale`]).
+///
+/// Runs only when Horizon's TAA pass is active (not on the title screen, under `shaders/` packs,
+/// or under native packs with `engine_resolve = false`). Record GPU commands onto
+/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame.
+/// Call [`NativeUpscale::mark_handled`] when the mod wrote [`NativeUpscale::output`] (and
+/// optionally [`NativeUpscale::skip_sharpen`] to suppress Horizon's post-upscale sharpen pass);
+/// leave it unmarked to fall back to Horizon's built-in upscaler for that frame.
+#[inline(never)]
+#[horizon_mod_api_macros::replaceable]
+pub fn native_upscale(frame: &mut NativeUpscale<'_>) {
+    let _ = frame;
+}
+
 /// Whether a mixin replaced [`vulkan_device_request`].
 pub fn vulkan_device_request_hooked() -> bool {
     replaced!(vulkan_device_request)
@@ -413,6 +482,7 @@ pub use horizon_client_render::render_slots::WorldLook;
 pub fn install() {
     use horizon_client_render::render_slots as engine;
     engine::celestial_sky::install(|| replaced!(celestial_sky).then_some(celestial_sky));
+    engine::upscale::install(|| replaced!(native_upscale).then_some(native_upscale));
     engine::vulkan_device::install(|| {
         replaced!(vulkan_device_request).then_some(vulkan_device_request)
     });
@@ -492,5 +562,24 @@ pub fn install() {
         },
         world_drawn_hooked,
         hand_drawn_hooked,
+        world_clouds: |v| {
+            world_clouds(&mut WorldClouds {
+                device: v.device,
+                queue: v.queue,
+                pass: &mut *v.pass,
+                color_format: v.color_format,
+                linear_light: v.linear_light,
+                size: v.size,
+                view_proj: v.view_proj,
+                jittered: v.jittered,
+                camera: v.camera,
+                look: v.look,
+                height: v.height,
+                time: v.time,
+                partial_tick: v.partial_tick,
+                color: v.color,
+            })
+        },
+        world_clouds_hooked,
     });
 }

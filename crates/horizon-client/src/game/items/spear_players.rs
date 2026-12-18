@@ -168,6 +168,7 @@ impl Game<'_> {
         deals_damage: bool,
         deals_knockback: bool,
         dismounts: bool,
+        hand: Hand,
     ) -> Option<PlayerStab> {
         let victim = self.stab_players.get(target)?.conn;
         let from = self
@@ -178,7 +179,7 @@ impl Game<'_> {
             "minecraft:player",
             Some(self.stab_players[target].entity_id as u32),
         );
-        let (base_damage, magic_boost) = if self.using.is_none() {
+        let (base_damage, magic_boost) = if self.stab_scales(hand) {
             let scale = self.attack_strength_scale();
             (
                 base_damage * (0.2 + scale * scale * 0.8),
@@ -194,7 +195,9 @@ impl Game<'_> {
         };
         let (xd, zd) = self.extra_knockback_direction();
         let strength = if deals_knockback {
-            // causeExtraKnockback: the attacker stops sprinting.
+            // causeExtraKnockback twice: the attacker's own 0.6 horizontal
+            // slowdown and sprint stop with the 0.4 push and with the
+            // weapon's Knockback, when there is any.
             let (strength, _) = self.extra_knockback(
                 "minecraft:player",
                 self.lan
@@ -203,7 +206,10 @@ impl Game<'_> {
                     .map(|g| g.position),
                 0.0,
             );
-            self.stop_sprint_after_extra_knockback();
+            self.special_attack_slowdown(0.4);
+            if strength > 0.0 {
+                self.special_attack_slowdown(strength);
+            }
             strength
         } else {
             0.0
@@ -369,9 +375,24 @@ impl Game<'_> {
             if l.magic {
                 self.critical_hit(self.lan_acting, l.id, l.feet, l.width, l.height, true);
             }
+            self.set_player_hurt_target(Some(l.id as u32));
             // itemAttackInteraction on the stack `stabAttack` captured for
             // this stab: hurtEnemy (statistic, wear), and the post-attack
             // enchantments when the target was hurt.
+            if l.hurt
+                && let Some(stack) = &l.weapon
+            {
+                self.dispatch_weapon_post_attack(
+                    stack,
+                    self.own_entity_id() as u32,
+                    "minecraft:player",
+                    l.id as u32,
+                    "minecraft:player",
+                    Some(l.feet),
+                    "minecraft:spear",
+                    None,
+                );
+            }
             if !weapon_gone && let Some(stack) = &l.weapon {
                 self.award_stat("used", &stack.item, 1);
                 if l.hurt {

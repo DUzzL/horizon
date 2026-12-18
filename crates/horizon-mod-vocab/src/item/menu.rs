@@ -79,6 +79,26 @@ pub struct MenuButtonContext {
     pub pos: [i32; 3],
     pub id: i32,
 }
+/// Identity and optional location of a player pressing a mod menu button.
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuButtonClickContext {
+    pub player: u128,
+    pub player_entity_id: i32,
+    pub pos: Option<[i32; 3]>,
+    pub id: i32,
+}
+impl MenuButtonClickContext {
+    /// Record the pressing player, optional menu location and button id.
+    pub fn new(player: u128, player_entity_id: i32, pos: Option<[i32; 3]>, id: i32) -> Self {
+        Self {
+            player,
+            player_entity_id,
+            pos,
+            id,
+        }
+    }
+}
 /// The logical side on which a menu click runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // exhaustive: a closed set the game matches without a wildcard
@@ -89,12 +109,17 @@ pub enum LogicalSide {
 }
 /// Operations on the clicked slot, including its placement and take rules.
 pub trait SlotView {
+    /// The phase of the pickup click that lent this slot.
+    fn stacking_direction(&self) -> StackedOnOtherDirection;
     fn item(&self) -> Option<ItemStack>;
     /// Test placement without imposing resident stack count or damage maxima.
     /// Unknown item identities or unrepresentable component payloads still refuse.
     fn may_place(&self, stack: &ItemStack) -> bool;
     fn may_pickup(&self) -> bool;
     fn allow_modification(&self) -> bool;
+    /// Replace the slot's stack directly (`Slot.set`), without running take side effects
+    /// such as crafting ingredient consumption or merchant trade accounting.
+    fn set(&mut self, stack: Option<ItemStack>);
     fn safe_insert(&mut self, stack: Option<ItemStack>, count: u32) -> Option<ItemStack>;
     fn safe_take(&mut self, count: u32, max: u32) -> Option<ItemStack>;
 }
@@ -110,6 +135,18 @@ impl CarriedAccess<'_> {
         *self.0 = stack;
     }
 }
+/// Which phase of menu click-stacking dispatch is running (`tryItemClickBehaviourOverride`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+// exhaustive: the three vanilla click-stacking phases
+pub enum StackedOnOtherDirection {
+    /// The global `Hooks::item_stacked_on_other` event, before either item override.
+    #[default]
+    Event,
+    /// The carried item's `ItemPart::item_stacked_on_other` (`Item.overrideStackedOnOther`).
+    CarriedOnOther,
+    /// The clicked slot item's `ItemPart::item_stacked_on_other` (`Item.overrideOtherStackedOnMe`).
+    OtherStackedOnMe,
+}
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// A pickup click's slot and cursor, including empty stacks.
 // exhaustive: the game builds it with a literal; mods only read it
@@ -123,6 +160,12 @@ pub struct StackedOnOther<'a> {
     pub carried: CarriedAccess<'a>,
     pub clicked: &'a mut dyn SlotView,
     pub cancellation_result: bool,
+}
+impl StackedOnOther<'_> {
+    /// Read the phase through the borrowed slot, keeping the global event's wire layout unchanged.
+    pub fn direction(&self) -> StackedOnOtherDirection {
+        self.clicked.stacking_direction()
+    }
 }
 /// What `AnvilUpdateEvent` asks about once `createResult` made vanilla's
 /// result with a left input, and what the mods may change: the `output`,
@@ -352,5 +395,50 @@ impl MenuSlotContext {
     /// it is empty or the menu has no such slot.
     pub fn slot(&self, container: MenuContainer, index: usize) -> Option<&ItemStack> {
         self.slots.get(container as usize)?.get(index)?.as_ref()
+    }
+}
+
+/// One non-result input slot whose stack changed in a backed blockless mod menu, reported in a
+/// batched [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed) call.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuSlotChange {
+    /// The menu container slot index that changed.
+    pub slot: usize,
+    /// The stack in the slot before the change, or `None` if it was empty.
+    pub before: Option<ItemStack>,
+    /// The stack in the slot after the change, or `None` if it is now empty.
+    pub after: Option<ItemStack>,
+}
+
+impl MenuSlotChange {
+    /// Creates a slot-change record for `slot` from `before` to `after`.
+    pub fn new(slot: usize, before: Option<ItemStack>, after: Option<ItemStack>) -> Self {
+        Self {
+            slot,
+            before,
+            after,
+        }
+    }
+}
+
+/// One slot write requested by a [`MenuPart::menu_slot_changed`](crate::MenuPart::menu_slot_changed)
+/// listener to update a backed menu slot (for example, computing or clearing a take-only result
+/// slot).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct MenuSlotWrite {
+    /// The menu container slot index to write.
+    pub slot: usize,
+    /// The stack to place in the slot, or `None` to clear it.
+    pub stack: Option<ItemStack>,
+}
+
+impl MenuSlotWrite {
+    /// Creates a write setting `slot` to `stack` (or clearing it when `None`).
+    pub fn new(slot: usize, stack: Option<ItemStack>) -> Self {
+        Self { slot, stack }
     }
 }

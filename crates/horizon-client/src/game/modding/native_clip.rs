@@ -1,6 +1,9 @@
 //! Typed level ray clipping (`LevelRef::clip_typed`) with entity-aware collision contexts.
 use super::{Game, commands::Target, perspective};
-use horizon_client::collisions::{PowderSnowSubject, SceneCollisions};
+use horizon_client::{
+    collisions::{PowderSnowSubject, SceneCollisions},
+    motion::{FluidClip, FluidRayProvider, clip_world_with_fluids},
+};
 use horizon_core::{
     geometry::{Direction, TraversalError, Vec3, VoxelShape},
     position::BlockPos,
@@ -11,8 +14,9 @@ use horizon_world::{
         EntityContextKind,
     },
     entity_obstruction::EntityIdentity,
+    fluid::FluidState,
     registry::BlockStateId,
-    world_ray::{RayBlockMode, RayError, RayFluidMode, RayResult, RayWorld, clip_world},
+    world_ray::{RayBlockMode, RayError, RayFluidMode, RayResult, RayWorld},
 };
 use mod_api::{
     BlockFace, ClipBlock, ClipError, ClipFluid, ClipHit, ClipOutcome,
@@ -23,6 +27,28 @@ use mod_api::{
 enum ClipRayError {
     Unloaded([i32; 3]),
     Shape,
+}
+
+struct LevelFluidClip<'a>(FluidClip<'a>);
+
+impl FluidRayProvider for LevelFluidClip<'_> {
+    type Error = ClipRayError;
+
+    fn fluid_state(&mut self, block: BlockStateId) -> Result<FluidState, ClipRayError> {
+        self.0.fluid_state(block).map_err(|_| ClipRayError::Shape)
+    }
+
+    fn fluid_is_water(&mut self, state: FluidState) -> Result<bool, ClipRayError> {
+        self.0
+            .fluid_is_water(state)
+            .map_err(|_| ClipRayError::Shape)
+    }
+
+    fn fluid_shape(&mut self, state: FluidState, pos: BlockPos) -> Result<VoxelShape, ClipRayError> {
+        self.0
+            .fluid_shape(state, pos)
+            .map_err(|_| ClipRayError::Shape)
+    }
 }
 
 struct LevelClipRays<'a, 'r> {
@@ -68,6 +94,14 @@ impl RayWorld for LevelClipRays<'_, '_> {
         mode: RayBlockMode,
     ) -> Result<VoxelShape, ClipRayError> {
         if mode == RayBlockMode::Outline {
+            // What its block entity published for a `shapes_from_block_entity` block.
+            if self.scene.binding.has_block_entity_shapes(state)
+                && let Some(horizon_client::containers::BlockEntity::Mod(entity)) =
+                    self.scene.world.block_entities.get(&(p.x, p.y, p.z))
+                && let Some(published) = entity.shapes()
+            {
+                return Ok(published.outline_shape().clone());
+            }
             let facts = self.facts.get(state);
             let offset =
                 perspective::outline_offset(self.tables, state, p.x, p.z, facts.outline_offset);
@@ -116,6 +150,26 @@ impl RayWorld for LevelClipRays<'_, '_> {
             let shape = perspective::ray_shape_from_boxes(&facts.outline)
                 .map_err(|_| ClipRayError::Shape)?;
             return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+        }
+        if mode == RayBlockMode::Visual {
+            match horizon_client::mobs::visual_shape(self.facts, state) {
+                horizon_client::mobs::VisualShape::Empty => return Ok(VoxelShape::empty()),
+                horizon_client::mobs::VisualShape::Block => return Ok(VoxelShape::block()),
+                horizon_client::mobs::VisualShape::Outline(boxes) => {
+                    let facts = self.facts.get(state);
+                    let shape =
+                        perspective::ray_shape_from_boxes(boxes).map_err(|_| ClipRayError::Shape)?;
+                    let offset = perspective::outline_offset(
+                        self.tables,
+                        state,
+                        p.x,
+                        p.z,
+                        facts.outline_offset,
+                    );
+                    return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+                }
+                horizon_client::mobs::VisualShape::Collision => {}
+            }
         }
         let binding = self.scene.binding;
         binding
@@ -189,7 +243,7 @@ fn clip_outcome(
 }
 
 impl Game<'_> {
-    /// Clip a ray against collider or outline shapes, without fluids, in the world
+    /// Clip a ray against collider, outline or visual shapes and optional fluids, in the world
     /// `native_level_view_world` reads, under `context`.
     pub(super) fn level_clip_typed(
         &self,
@@ -251,21 +305,39 @@ impl Game<'_> {
         let mode = match blocks {
             ClipBlock::Collider => RayBlockMode::Collider,
             ClipBlock::Outline => RayBlockMode::Outline,
+            ClipBlock::Visual => RayBlockMode::Visual,
             _ => return Err(ClipError::EvaluationFailed),
         };
         let fluid = match fluids {
             ClipFluid::None => RayFluidMode::None,
+            ClipFluid::SourceOnly => RayFluidMode::SourceOnly,
+            ClipFluid::Any => RayFluidMode::Any,
+            ClipFluid::Water => RayFluidMode::Water,
             _ => return Err(ClipError::EvaluationFailed),
         };
         // No distance cap: horizontal travel ends at the first missing column
         // and clip_height skips vertical runs of guaranteed air.
-        clip_outcome(clip_world(
+        clip_outcome(clip_world_with_fluids(
             &mut rays,
             Vec3::new(from[0], from[1], from[2]),
             Vec3::new(to[0], to[1], to[2]),
             mode,
             fluid,
             usize::MAX,
+            || {
+                let fluid_resources = &self.res.motion().fluids;
+                LevelFluidClip(FluidClip {
+                    world,
+                    fluids: fluid_resources.states(),
+                    water_tag: if fluid == RayFluidMode::Water {
+                        self.native_tag_items()
+                            .and_then(|items| items.fluid_tags.get("minecraft:water"))
+                    } else {
+                        None
+                    },
+                    shapes: &fluid_resources.shapes,
+                })
+            },
         ))
     }
 
@@ -575,4 +647,66 @@ pub(super) fn assert_entity_collision_context_clips(game: &mut Game<'_>, level: 
     };
     assert_eq!(light_hit.block, [10, 64, 0]);
     assert_eq!(light_hit.face, BlockFace::Up);
+
+    // Entity pick uses CollisionContext::Entity(entity): holding minecraft:light hits the placed light block.
+    let player = game.player.as_mut().unwrap();
+    player.position = Vec3::new(10.5, 65.0, 0.5);
+    player.pitch = 90.0;
+    let pick_light = game
+        .entity_pick_with_fluids(player_ref, 4.0, false)
+        .expect("pick holding light");
+    assert!(!pick_light.miss);
+    assert_eq!(pick_light.block, [10, 64, 0]);
+    assert_eq!(pick_light.face, BlockFace::Up);
+    game.inventory[game.selected] = None;
+    let pick_empty_hand = game
+        .entity_pick_with_fluids(player_ref, 4.0, false)
+        .expect("pick empty hand");
+    assert!(pick_empty_hand.miss);
+
+    // Fluid clipping works through level_clip_typed, level_clip, and mob_pick.
+    let water = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:water")
+        .unwrap();
+    game.world.set(12, 64, 0, water).unwrap();
+    let water_from = [12.5, 65.5, 0.5];
+    let water_to = [12.5, 63.5, 0.5];
+    let ClipOutcome::Hit(water_hit) = level
+        .clip_typed(
+            game,
+            water_from,
+            water_to,
+            ClipBlock::Outline,
+            ClipFluid::Any,
+            ApiCollisionContext::Empty,
+        )
+        .unwrap()
+    else {
+        panic!("expected water hit from level_clip_typed");
+    };
+    assert_eq!(water_hit.block, [12, 64, 0]);
+    assert_eq!(water_hit.face, BlockFace::Up);
+
+    let zombie_kind = game
+        .res
+        .mob_types()
+        .get("minecraft:zombie")
+        .unwrap()
+        .clone();
+    let mob = horizon_client::mobs::Mob::new(99, zombie_kind, Vec3::new(12.5, 65.0, 0.5), 0.0);
+    let mob_hit = horizon_client::mobs::part_goals::GoalHost::mob_pick(
+        game,
+        &mob,
+        level,
+        water_from,
+        water_to,
+        ClipFluid::Any,
+    )
+    .expect("mob_pick with fluids");
+    assert!(!mob_hit.miss);
+    assert_eq!(mob_hit.block, [12, 64, 0]);
+    assert_eq!(mob_hit.face, BlockFace::Up);
 }

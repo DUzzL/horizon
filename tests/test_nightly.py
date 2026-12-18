@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from tools.ci import nightly
 from tools.ci import nightly_set as ns
 from tools.ci import cargo_isolation
 from tests.test_ci_concurrency import yaml
+from tests.environment import patched_environment
 
 NOW = "2026-10-28T12:00:00+00:00"
 PATTERNS = ns.guarded_patterns((Path(__file__).resolve().parents[1] / ".github/CODEOWNERS").read_text())
@@ -137,7 +139,7 @@ class RotateTests(unittest.TestCase):
 
         with mock.patch.object(nightly, "gh", fake_gh), \
                 mock.patch.object(nightly, "dt", fake_dt), \
-                mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "horizon-rust/horizon"}):
+                patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}):
             nightly.rotate()
 
         rename = next(a for a in calls if a[:3] == ("release", "edit", "nightly"))
@@ -178,7 +180,7 @@ class RotateTests(unittest.TestCase):
             return ""
 
         with mock.patch.object(nightly, "gh", gh), mock.patch.object(nightly.subprocess, "run") as verify, \
-                mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "horizon-rust/horizon"}):
+                patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}):
             nightly.rotate()
             nightly.rotate()
             saved["sdk.json"] = b"different"
@@ -404,10 +406,13 @@ class UntrustedBuildTests(unittest.TestCase):
         self.assertIn("save-if: ${{ inputs.trusted }}", self.game)
         self.assertEqual(self.game.count("Swatinem/rust-cache"), 1)
 
-    def test_every_build_job_runs_on_githubs_own_runners(self):
-        # No machine of ours or a partner's, which keeps what an earlier job left behind (the Mac mini, gone since
-        # 2026-12): each job, and each build leg, names one of GitHub's hosted images, never a label or variable.
-        hosted = {"ubuntu-22.04", "ubuntu-24.04", "windows-latest", "windows-11-vs2026-arm", "macos-15"}
+    def test_every_build_job_runs_on_a_named_hosted_runner(self):
+        # No persistent machine of ours, which keeps what an earlier job left behind (the Mac mini, gone since
+        # 2026-12): each job, and each build leg, names one of GitHub's hosted images or the one Blacksmith Ubuntu
+        # 22.04 image the Linux legs use (ephemeral, no secret, no cache; the exporters and smoke jobs that hold
+        # secrets stay on GitHub), never a label or variable.
+        hosted = {"blacksmith-16vcpu-ubuntu-2204", "ubuntu-24.04", "windows-latest", "windows-11-vs2026-arm",
+                  "macos-15"}
 
         def problems(game):
             found = []
@@ -419,10 +424,17 @@ class UntrustedBuildTests(unittest.TestCase):
             return found
         game = yaml.safe_load(self.game)
         self.assertEqual(problems(game), [])
+        self.assertEqual(game["jobs"]["wasm-std"]["runs-on"], "blacksmith-16vcpu-ubuntu-2204")
+        # The secret-holding jobs stay on GitHub's runners, pinned, not just allowlisted.
+        self.assertEqual(game["jobs"]["exporters"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(game["jobs"]["smoke"]["runs-on"], "ubuntu-24.04")
         # Both Mac builds: Apple Silicon, and Intel cross-built on the same runner.
         legs = {entry["name"]: entry for entry in game["jobs"]["build"]["strategy"]["matrix"]["include"]}
         self.assertEqual((legs["macos"]["os"], legs["macos"].get("target")), ("macos-15", None))
         self.assertEqual((legs["macos-x64"]["os"], legs["macos-x64"]["target"]), ("macos-15", "x86_64-apple-darwin"))
+        # The Linux legs on Blacksmith's Ubuntu 22.04 image: glibc 2.35 baseline kept.
+        self.assertEqual((legs["linux"]["os"], legs["linux-musl"]["os"]),
+                         ("blacksmith-16vcpu-ubuntu-2204", "blacksmith-16vcpu-ubuntu-2204"))
         for change in ({"runs-on": ["self-hosted", "macOS", "horizon-nightly"]}, {"runs-on": "${{ vars.MAC_RUNNER }}"}):
             with self.subTest(change=change):
                 mutated = copy.deepcopy(game)
@@ -493,7 +505,7 @@ class UntrustedBuildTests(unittest.TestCase):
                 self.assertNotEqual(polytone_gate_bypasses(mutated_game, mutated_build), [])
 
     def test_self_hosted_build_jobs_read_no_machine_shared_cache(self):
-        # The route has none today (test_every_build_job_runs_on_githubs_own_runners); a self-hosted job or workflow
+        # The route has none today (test_every_build_job_runs_on_a_named_hosted_runner); a self-hosted job or workflow
         # added to it later is held to these protections, whatever `trusted` says.
         route = route_workflows("release.yml", "nightly-build.yml")
         self.assertIn("game-build.yml", route)
@@ -781,14 +793,14 @@ class SdkPairTests(unittest.TestCase):
 
     def test_the_base_is_mains_green_commit_and_needs_no_sdk_yet(self):
         # The SDK of the Nightly's commit is built after this pick (nightly-build.yml), so none is looked for here.
-        with mock.patch.dict(nightly.os.environ, {"NIGHTLY_BASE": ""}), \
+        with patched_environment({"NIGHTLY_BASE": ""}), \
                 mock.patch.object(nightly.train, "green_main_head", return_value="a" * 40) as automatic, \
                 mock.patch.object(nightly, "sdk_ready", side_effect=AssertionError("asked")), \
                 mock.patch.object(nightly, "is_ancestor", return_value=True), \
                 mock.patch.object(nightly, "git", side_effect=["a" * 40, NOW]):
             self.assertEqual(nightly.green_base("horizon-rust/horizon", "").sha, "a" * 40)
             automatic.assert_called_once_with(parity=True)
-        with mock.patch.dict(nightly.os.environ, {"NIGHTLY_BASE": "b" * 40}), \
+        with patched_environment({"NIGHTLY_BASE": "b" * 40}), \
                 mock.patch.object(nightly.train, "green_main_head") as automatic, \
                 mock.patch.object(nightly, "is_ancestor", return_value=False), \
                 mock.patch.object(nightly, "stop", side_effect=SystemExit):
@@ -797,7 +809,7 @@ class SdkPairTests(unittest.TestCase):
             automatic.assert_not_called()
 
     def test_a_final_source_that_is_not_mains_commit_stops_before_pushing(self):
-        with mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
+        with patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
                 mock.patch.object(nightly.ns, "fetch_heads", return_value=[]), \
                 mock.patch.object(nightly.ns, "assemble", return_value="b" * 40), \
                 mock.patch.object(nightly.ns, "push") as push:
@@ -806,7 +818,7 @@ class SdkPairTests(unittest.TestCase):
             push.assert_not_called()
 
     def test_publication_checks_fresh_inventory_for_the_current_repository(self):
-        with mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
+        with patched_environment({"GITHUB_REPOSITORY": "horizon-rust/horizon"}), \
                 mock.patch.object(nightly, "ready_sdk_shas", side_effect=[{"a" * 40}, set()]) as inventory, \
                 mock.patch.object(nightly, "published_index") as index:
             nightly.require_sdk("a" * 40)
@@ -901,7 +913,7 @@ class SdkPairTests(unittest.TestCase):
         for repo in ("horizon-rust/horizon", "another/fork"):
             for spec in ("", "19"):
                 with self.subTest(repo=repo, spec=spec), \
-                        mock.patch.dict(nightly.os.environ, {"GITHUB_REPOSITORY": repo, "NIGHTLY_PRS": spec,
+                        patched_environment({"GITHUB_REPOSITORY": repo, "NIGHTLY_PRS": spec,
                                                             "GITHUB_EVENT_NAME": "workflow_dispatch", "DRY_RUN": "true"}), \
                         mock.patch.object(nightly, "git", return_value=""), \
                         mock.patch.object(nightly, "green_base", return_value=main), \
@@ -967,7 +979,7 @@ class OffMainDryRunTests(unittest.TestCase):
         environ = {"NIGHTLY_BASE": sha, "DRY_RUN": "true" if dry else "false",
                    "NIGHTLY_OFF_MAIN": "true" if off_main else "false",
                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-        with contextlib.chdir(clone), mock.patch.dict(os.environ, environ), \
+        with contextlib.chdir(clone), patched_environment(environ), \
                 mock.patch.object(nightly, "stop", side_effect=stop):
             return nightly.green_base("horizon-rust/horizon", "")
 
@@ -1151,11 +1163,14 @@ class PrebuiltGameBaseTests(unittest.TestCase):
                    **{key: values[key] for key in step["env"]}}
             # The steps call nested `bash tools/ci/...` and `python3` as a runner resolves them; on
             # Windows both names can be stubs (WSL, the Store), so the harness bash's folder and a
-            # folder holding a python3 copy of the base interpreter (not a venv redirector) go first.
+            # folder holding a python3 script that runs this interpreter go first. A copy of python.exe
+            # would not start where its folder is off PATH (its DLL stays there) or the install is not
+            # registered, and a venv's redirector does not start away from its venv.
             harness = folder / "harness-bin"
             harness.mkdir(exist_ok=True)
             if os.name == "nt":
-                shutil.copy(getattr(sys, "base_executable", sys.executable), harness / "python3.exe")
+                with open(harness / "python3", "w", newline="\n", encoding="utf-8") as shim:
+                    shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
             env["PATH"] = os.pathsep.join([str(harness), str(Path(BASH).parent), env["PATH"]])
             done = subprocess.run([BASH, "-c", step["run"]], cwd=folder / step["working-directory"],
                                   env=env, capture_output=True, text=True)
@@ -1245,15 +1260,21 @@ class PrebuiltGameBaseTests(unittest.TestCase):
 class PrebuiltGameCacheTests(unittest.TestCase):
     """Nothing on the prebuilt route saves a cache: a dry run's commit need not be on main, and its build scripts run
     in jobs whose cache scope is main's when it is dispatched from main. Only these actions, on GitHub's own
-    runners (no sticky disks, no machine-wide compiler cache), with no cache input; no compiler cache wrapper.
-    This reads the workflow files only: a script a step calls (tools/prebuilt_game.py, cargo build scripts) could
-    still reach a cache by itself, and nothing here sees that."""
+    runners or the Blacksmith Ubuntu 22.04 image (no sticky disks, no machine-wide compiler cache), with no cache
+    input; no compiler cache wrapper. This reads the workflow files only: a script a step calls
+    (tools/prebuilt_game.py, cargo build scripts) could still reach a cache by itself, and nothing here sees that."""
 
     ROUTE = ("prebuilt-game.yml", "prebuilt-game-build.yml", "sdk-publish.yml")
     ACTIONS = {"actions/checkout", "actions/setup-python", "actions/upload-artifact", "actions/download-artifact",
                "dtolnay/rust-toolchain"}
-    HOSTED = {"ubuntu-latest", "ubuntu-22.04", "windows-latest", "macos-15"}
+    HOSTED = {"ubuntu-latest", "windows-latest", "macos-15", "blacksmith-16vcpu-ubuntu-2204"}
     WORDS = ("sccache", "RUSTC_WRAPPER", "runner-env.sh", "compiler-cache.sh", "stickydisk", "rust-cache")
+
+    def test_the_linux_sdk_legs_use_the_blacksmith_ubuntu_2204_image(self):
+        workflow = yaml.safe_load((WORKFLOWS / "prebuilt-game-build.yml").read_text())
+        legs = {entry["name"]: entry for entry in workflow["jobs"]["build"]["strategy"]["matrix"]["include"]}
+        self.assertEqual(legs["linux"]["os"], "blacksmith-16vcpu-ubuntu-2204")
+        self.assertEqual(legs["linux-server"]["os"], "blacksmith-16vcpu-ubuntu-2204")
 
     def test_no_job_on_the_route_saves_a_cache(self):
         for name in self.ROUTE:

@@ -2,7 +2,10 @@ use super::*;
 use mod_api::prelude::{
     ClientSession, ClientViewClientHost, ItemsClientHost, ItemsHost, ServicesClientHost,
 };
-use mod_api::{Hand, ItemStack, ItemUse, LocalRotationError, Text, TextFormError};
+use mod_api::{
+    ClientDialogInput, ClientDialogInputKind, ClientDialogView, Hand, ItemStack, ItemUse,
+    LocalRotationError, Text, TextFormError,
+};
 use std::cell::Cell;
 
 struct Client {
@@ -44,6 +47,18 @@ impl ClientSession for Client {
     fn client_server_brand(&self) -> Option<String> {
         self.world.get().then(|| "Paper".into())
     }
+    fn client_dialog_view(&self) -> Option<ClientDialogView> {
+        Some(ClientDialogView::new(
+            Text::literal("Login"),
+            vec![Text::literal("Enter your password")],
+            vec![ClientDialogInput::new(
+                "password".into(),
+                Text::literal("Password"),
+                ClientDialogInputKind::Text,
+            )],
+            vec![Text::literal("Log in"), Text::literal("Cancel")],
+        ))
+    }
 }
 impl ClientViewClientHost for Client {
     fn local_item_use(&self) -> Option<ItemUse> {
@@ -54,6 +69,9 @@ impl ClientViewClientHost for Client {
     }
     fn mining_destroy_delay(&self) -> u32 {
         if self.world.get() { 5 } else { 0 }
+    }
+    fn crosshair_living(&self) -> bool {
+        self.world.get()
     }
     fn set_local_rotation(&mut self, yaw: f32, pitch: f32) -> Result<(), LocalRotationError> {
         if !self.world.get() {
@@ -69,6 +87,16 @@ impl ClientViewClientHost for Client {
 
 #[test]
 fn client_reads_and_rotation_keep_literal_values_across_the_host_call() {
+    // The generated `serve` dispatch has a very large debug frame; give it a roomy stack.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(client_reads_and_rotation_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn client_reads_and_rotation_body() {
     install_counter();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let mut client = Client {
@@ -98,6 +126,19 @@ fn client_reads_and_rotation_keep_literal_values_across_the_host_call() {
         let stack = ItemStack::new(REGISTERED_ITEM.get().unwrap(), count).unwrap();
         assert_eq!(guest::Guest.hover_name_text(&stack), expected);
     }
+    assert_eq!(
+        guest::Guest.client_dialog_view(),
+        Some(ClientDialogView::new(
+            Text::literal("Login"),
+            vec![Text::literal("Enter your password")],
+            vec![ClientDialogInput::new(
+                "password".into(),
+                Text::literal("Password"),
+                ClientDialogInputKind::Text,
+            )],
+            vec![Text::literal("Log in"), Text::literal("Cancel")],
+        ))
+    );
     assert_eq!(guest::Guest.client_latency(), Some(87));
     assert_eq!(guest::Guest.client_server_brand().as_deref(), Some("Paper"));
     assert_eq!(
@@ -106,6 +147,7 @@ fn client_reads_and_rotation_keep_literal_values_across_the_host_call() {
     );
     assert_eq!(guest::Guest.jump_riding_scale(), 0.6);
     assert_eq!(guest::Guest.mining_destroy_delay(), 5);
+    assert!(guest::Guest.crosshair_living());
     assert_eq!(guest::Guest.set_local_rotation(450.0, 100.0), Ok(()));
     assert_eq!(client.look.get(), (450.0, 90.0));
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -121,6 +163,7 @@ fn client_reads_and_rotation_keep_literal_values_across_the_host_call() {
     assert_eq!(guest::Guest.local_item_use(), None);
     assert_eq!(guest::Guest.jump_riding_scale(), 0.0);
     assert_eq!(guest::Guest.mining_destroy_delay(), 0);
+    assert!(!guest::Guest.crosshair_living());
     assert_eq!(
         guest::Guest.set_local_rotation(0.0, 0.0),
         Err(LocalRotationError::NoWorld)

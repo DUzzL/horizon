@@ -877,7 +877,7 @@ mod tests {
             tested = true;
         }
         if !tested {
-            eprintln!("no GPU: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no Vulkan or DirectX 12 device");
         }
     }
 
@@ -1044,7 +1044,7 @@ mod tests {
             tested = true;
         }
         if !tested {
-            eprintln!("no GPU: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no Vulkan or DirectX 12 device");
         }
     }
 
@@ -1066,6 +1066,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             Default::default(),
             &[128, 128, 255, 128].repeat(4),
@@ -1106,6 +1107,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             Default::default(),
             &layer.repeat(2),
