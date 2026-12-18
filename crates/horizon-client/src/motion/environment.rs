@@ -277,6 +277,7 @@ fn fire_damage(
 /// `Entity.checkInsideBlocks`) touches a cactus; its inside shape is the
 /// whole block. No cell is read when `near` (the box's
 /// [`crate::block_contact::contacts_around`]) holds no cactus.
+#[cfg(test)]
 pub(crate) fn cactus_contact(
     world: &World,
     facts: &crate::blocks::BlockFacts,
