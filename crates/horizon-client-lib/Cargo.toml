@@ -53,10 +53,6 @@ horizon-java-properties = { path = "../horizon-java-properties" }
 getrandom = "0.3"
 # The dedicated server's anticheat, off unless server.toml's [anticheat] turns it on (docs/anticheat.md).
 horizon-anticheat = { path = "../horizon-anticheat" }
-# Shader packs: reading them and turning their GLSL into naga modules.
-horizon-shaders = { path = "../horizon-shaders" }
-# Horizon's own shader packs: the format, the stages and the check (docs/shaders.md).
-horizon-shader-api = { path = "../horizon-shader-api" }
 # The narrator (GameNarrator): text-to-speech of chat, system messages and screens.
 horizon-narrator = { path = "../horizon-narrator" }
 # Horizon mods: sandboxed WebAssembly components, off unless installed and turned on (docs/modding/src/how-to/content-mods.md).
@@ -64,8 +60,6 @@ horizon-narrator = { path = "../horizon-narrator" }
 # Keep `horizon-mod-package` features aligned with `horizon-client` so alternating client and
 # client-lib builds/tests unify the same dependency set and reuse compiled artifacts.
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index", "junction", "runtime-process"] }
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl", "naga-ir"] }
-pollster = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 glam = "0.30"
 png = "0.18"
@@ -78,9 +72,6 @@ sha2 = "0.10.9"
 sha1 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
-# hlsl-out: the gfx.rs tests translate every shader as wgpu's DirectX 12 backend does. A normal feature,
-# not a dev-dependency's, so builds, tests and examples share one build of naga, wgpu and this crate.
-naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out"] }
 ab_glyph = "0.2.32"
 log = "0.4"
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
@@ -118,22 +109,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 # Resolve virtualized folders to shell-compatible physical paths (desktop.rs).
 dunce = "1.0.5"
-# DirectX 12, where Vulkan has no adapter or device, or by choice (`graphicsApi`, graphics.rs).
-# Shaders compile with FXC (d3dcompiler_47.dll, part of Windows), or on integrated GPUs with DXC
-# (dxcompiler.dll beside the game, gfx/dx12_compiler.rs).
-wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Splitscreen: a window filling a monitor goes over its menu bar (game/runtime/split/windows.rs
-# `above_menu_bar`); all already in the tree through winit and wgpu.
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow", "NSScreen"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
-
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
-# OpenGL (WGL on Windows, EGL on Linux), the last fallback, for GPUs with no Vulkan or
-# DirectX 12 driver (`graphicsApi`, graphics.rs).
-wgpu = { version = "31.0.1", default-features = false, features = ["gles"] }
 
 [features]
 # Developer-only ordered packet transcripts for isolated offline loopback fixtures.
@@ -159,8 +134,6 @@ audio = ["horizon-client-render/audio"]
 controllers = ["horizon-client-input/controllers"]
 # Records the call sites of mob random draws (`mob_ai_probe` traces).
 rng-trace = ["horizon-core/rng-trace"]
-# Compatibility with earlier experiment commands: main already uses mimalloc.
-windows-mimalloc = []
 # Opt-in Windows heap experiment; see docs/windows-allocators.md.
 windows-segment-heap = []
 
@@ -180,8 +153,6 @@ horizon-theme = { path = "../horizon-theme" }
 horizon-client-core = { path = "../horizon-client-core", features = ["test-language-publication"] }
 horizon-client-render = { path = "../horizon-client-render", features = ["test-support"] }
 horizon-items = { path = "../horizon-items", features = ["test-support"] }
-# Every WGSL shader translated as wgpu's DirectX 12 backend does (gfx.rs tests).
-naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
 
 [[example]]
 name = "chunk_load_bench"

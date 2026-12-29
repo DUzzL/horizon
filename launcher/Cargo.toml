@@ -28,7 +28,6 @@ serde_json = "1"
 syn = { version = "2", features = ["full", "visit"] }
 # Match generated helpers to the compiler's byte spans, without depending on formatting.
 proc-macro2 = { version = "1", features = ["span-locations"] }
-quote = "1"
 # Checks the client jar and the version file found in other launchers' folders (sources.rs).
 sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
@@ -131,7 +130,6 @@ winresource = "0.1"
 [dev-dependencies]
 # The mod inventory's `Side` in tests (`mod_api::Side`, which the launcher does not depend on).
 horizon-mod-vocab = { path = "../crates/horizon-mod-vocab" }
-horizon-mod-api-gen = { path = "../crates/horizon-mod-api-gen" }
 libc = "0.2"
 # Tokenize source strings for the translation completeness test, including multiline calls.
 syn = "2"

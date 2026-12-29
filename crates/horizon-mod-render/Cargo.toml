@@ -14,7 +14,6 @@ horizon-client-render = { path = "../horizon-client-render", default-features = 
 horizon-mod-api = { path = "../horizon-mod-api" }
 wgpu = { version = "31.0.1", default-features = false, features = ["std"] }
 glam = "0.30"
-bytemuck = { version = "1.24", features = ["derive"] }
 
 [build-dependencies]
 horizon-mod-api-gen = { path = "../horizon-mod-api-gen" }

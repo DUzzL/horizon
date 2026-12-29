@@ -2446,14 +2446,11 @@ dependencies = [
 name = "horizon-client"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "bytemuck",
  "cap-fs-ext",
  "cap-std",
  "chrono",
- "crc32fast",
  "flate2",
- "fs4",
  "gilrs",
  "glam",
  "horizon-anticheat",
@@ -2502,7 +2499,6 @@ dependencies = [
  "horizon-winit-ios",
  "horizon-world",
  "log",
- "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2512,9 +2508,7 @@ dependencies = [
  "sdl3",
  "serde",
  "serde_json",
- "sha1 0.10.7",
  "sha2 0.10.9",
- "socket2 0.5.10",
  "tempfile",
  "toml",
  "tungstenite",
@@ -2624,8 +2618,6 @@ dependencies = [
  "horizon-perf-format",
  "horizon-protocol",
  "horizon-server-files",
- "horizon-shader-api",
- "horizon-shaders",
  "horizon-simd",
  "horizon-system",
  "horizon-telemetry",
@@ -2635,13 +2627,8 @@ dependencies = [
  "horizon-world",
  "log",
  "mio",
- "naga",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
  "open",
  "png",
- "pollster",
  "rayon",
  "rustix 1.1.6",
  "same-file",
@@ -2654,7 +2641,6 @@ dependencies = [
  "socket2 0.6.7",
  "tempfile",
  "ureq",
- "wgpu",
  "windows-sys 0.61.2",
  "winit",
  "xxhash-rust",
@@ -3040,7 +3026,6 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "toml",
- "wit-parser",
 ]
 
 [[package]]
@@ -3167,7 +3152,6 @@ version = "0.1.0"
 name = "horizon-mod-render"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "glam",
  "horizon-client-render",
  "horizon-mod-api",
@@ -3234,12 +3218,10 @@ dependencies = [
  "horizon-java-properties",
  "horizon-mod-api",
  "horizon-mod-api-gen",
- "horizon-mod-api-macros",
  "horizon-mod-package",
  "horizon-mod-render",
  "horizon-mod-runtime",
  "horizon-threads",
- "horizon-world",
  "libc",
  "log",
  "rustix 1.1.6",
@@ -3885,12 +3867,6 @@ dependencies = [
  "zerotrie",
  "zerovec",
 ]
-
-[[package]]
-name = "id-arena"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
 name = "ident_case"
@@ -8937,25 +8913,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wit-parser"
-version = "0.261.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "962e43c4db2da607b50839a531e5b63473268b40efdf8028d5c54b572ca4f6f6"
-dependencies = [
- "anyhow",
- "hashbrown 0.17.2",
- "id-arena",
- "indexmap",
- "log",
- "semver",
- "serde",
- "serde_derive",
- "serde_json",
- "unicode-ident",
- "wasmparser 0.261.0",
-]
 
 [[package]]
 name = "wl-clipboard-rs"
