@@ -277,6 +277,7 @@ fn proto_nbt_round_trips() {
             entities: Vec::new(),
             noise_biomes: None,
             retrogen: None,
+            terrain_pending: false,
         },
         ctx.registry,
         ctx.biomes,
@@ -341,6 +342,17 @@ fn reads_c_zstd_frame() {
         nbt_bytes(&read_tag(&with_checksum(C_ZSTD_EMPTY_NBT.to_vec())).unwrap()),
         [10, 0, 0, 0]
     );
+}
+
+/// A chunk Anvil holds far past 32 MiB unpacked is one the native store holds too.
+#[test]
+fn a_record_past_64_mib_is_written_and_read() {
+    let tag = horizon_core::nbt::NamedTag {
+        name: Default::default(),
+        tag: Tag::compound([("data", Tag::ByteArray(vec![0; 70 << 20]))]),
+    };
+    let record = encode_tag(&tag, Codec::default()).unwrap();
+    assert!(read_tag(&record).unwrap() == tag);
 }
 
 #[test]
