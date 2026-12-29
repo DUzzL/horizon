@@ -8,6 +8,7 @@ description = "The runtime for wasm mods: groups packages by their dependencies 
 
 [dependencies]
 horizon-guest-stack = { path = "../horizon-guest-stack" }
+horizon-core = { path = "../horizon-core" }
 horizon-java-properties = { path = "../horizon-java-properties" }
 horizon-mod-runtime = { path = "../horizon-mod-runtime" }
 horizon-threads = { path = "../horizon-threads" }
@@ -30,7 +31,6 @@ mod-render = { package = "horizon-mod-render", path = "../horizon-mod-render", o
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
-horizon-core = { path = "../horizon-core" }
 tempfile = "3.27.0"
 libc = "0.2"
 horizon-mod-api-gen = { path = "../horizon-mod-api-gen" }
