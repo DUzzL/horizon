@@ -580,7 +580,8 @@ impl Game<'_> {
         // sync that changed it.
         self.recipe_book_changed_now();
     }
-    /// Every entry of the book, in its order (`native_recipes`).
+    /// Every entry of the book, in its order.
+    #[cfg(test)]
     pub(super) fn recipe_book_entries(&mut self) -> Vec<Entry> {
         self.ensure_book();
         self.recipe_ui

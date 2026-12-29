@@ -580,15 +580,14 @@ impl Game<'_> {
         self.fire_datapack_sync(call);
     }
     /// The server's recipes of `recipe_types` arrived (NeoForge's
-    /// `RecipesReceivedEvent`): from now on the recipe helpers
-    /// (`native_recipes`, `recipes_of_type`) give the server's recipes
-    /// of those types in place of the window's own, so rebuild what you made
-    /// of them. It comes after a join, once the window has its player, and
+    /// `RecipesReceivedEvent`): from now on `recipes_of_type` gives the
+    /// server's recipes of those types in place of the window's own, so
+    /// rebuild what you made of them. It comes after a join, once the window has its player, and
     /// after every `/reload`, on a server whose mods asked for them
     /// (`native_datapack_sync`), single player included; with no types when
     /// the server stopped sending them and the window is back on its own
-    /// recipes. A recipe the
-    /// window's own recipe book doesn't know has `book_id` -1. Client-side.
+    /// recipes. A recipe's recipe book ids are not part of what arrives:
+    /// `recipe_book_ids` answers them. Client-side.
     pub(in crate::game) fn native_recipes_received(&mut self, recipe_types: &[String]) {
         self.fire_recipes_received(recipe_types);
     }

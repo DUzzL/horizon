@@ -990,8 +990,7 @@ impl Game<'_> {
             }
             Route::Mouse(button) => {
                 let playing = self.title.is_none() && self.screen == Screen::Playing;
-                // What the window path tells mods and the click counters. Pick block isn't one
-                // they count.
+                // What the window path tells mods. Pick block isn't one of them.
                 if playing
                     && matches!(button, MouseButton::Left | MouseButton::Right)
                     && (down || !self.mouse_mapping_held_elsewhere(button, source))

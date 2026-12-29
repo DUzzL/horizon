@@ -119,10 +119,6 @@ pub(super) struct ModsState {
     /// data (`mod_content::live_switch`): they switch with a world open.
     pub(super) content_ids: std::collections::BTreeSet<String>,
     pub(super) live_ids: std::collections::BTreeSet<String>,
-    /// The server's data comes from a root a live switch built, not the one
-    /// `res` was loaded from: the world tables are built from it even with no
-    /// data pack (`stage_world_tables`).
-    pub(super) data_switched: bool,
     /// Structured load refusals, rendered only at the existing Mods-page boundary.
     pub(super) refused: Arc<Mutex<Vec<MissingJar>>>,
     /// Content-only mods whose declarations the content root refused, with why
@@ -2142,7 +2138,6 @@ impl Game<'_> {
             g.mods.selected = selected;
             g.mods.startup_packages = None;
             g.mods.refused = refused;
-            g.mods.data_switched = true;
             if g.world_root.as_os_str().is_empty() {
                 return;
             }

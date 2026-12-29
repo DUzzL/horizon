@@ -747,7 +747,6 @@ impl Game<'_> {
             self.pack.data_source = root.data().clone();
             self.pack.data_changes = root.data_changes().clone();
             self.mods.root_feature_flags = self.mods.candidate_feature_flags();
-            self.mods.data_switched = true;
         }
         self.install_loop_context(context);
         if mode != PackLoad::Reload {

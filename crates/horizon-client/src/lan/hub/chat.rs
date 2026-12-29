@@ -555,33 +555,6 @@ impl Hub {
         );
     }
 
-    /// A chat line as a player who is on, disguised: no signature, named as the player is shown,
-    /// to the players who show chat (a mod's character or a bot's line). `message` is the
-    /// component. False when the player isn't on.
-    pub fn chat_as(&self, uuid: u128, message: Tag) -> bool {
-        let Some(name) = self
-            .guests
-            .iter()
-            .find(|g| g.placed && g.uuid == uuid)
-            .map(|g| g.name.clone())
-            .or_else(|| self.far_player(uuid).map(|p| p.name))
-        else {
-            return false;
-        };
-        let bound = play::ChatTypeBound {
-            chat_type: play::ChatTypeHolder::Registry(self.chat_type),
-            name: self.player_display_name(uuid, &name),
-            target: None,
-        };
-        for k in 0..self.guests.len() {
-            if self.guests[k].placed && self.guests[k].participates_online() {
-                self.send_disguised(k, message.clone(), bound.clone());
-            }
-        }
-        self.send_disguised_roster_except(message, bound, None, &[]);
-        true
-    }
-
     /// collectSignedArguments, or collectUnsignedArguments when the client
     /// signed none: each of the command's message arguments (`parsed`, by
     /// name) through the sender's chain.

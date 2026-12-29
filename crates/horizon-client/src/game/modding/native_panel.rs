@@ -181,7 +181,7 @@ impl Panel {
             self.native_changed(self.searching && !self.sent.is_empty(), true);
         }
     }
-    /// `native_panel_recipes`.
+    /// `panel_recipes`.
     pub(super) fn show_recipes(&mut self, mod_id: &str, page: Option<RecipePage>) {
         let filtering = mod_id == "recipes" && !self.sent.is_empty();
         if let Some(shown) = self.native_of(mod_id, page.is_some()) {
@@ -406,8 +406,11 @@ impl Game<'_> {
         self.panel.set_search(mod_id, text);
     }
     /// Shows these recipes in mod `mod_id`'s panel instead of its items
-    /// (`RecipesClientHost::panel_recipes`), as `native_panel_recipes` does
-    /// for a mixin bundle: the same page, cut to the same limits.
+    /// (`RecipesClientHost::panel_recipes`), as many as fit a page, under
+    /// `title` and a back button, with a row of `tabs` (each an icon; `tab`
+    /// is the selected one) between them. At most 4096 recipes and 64 tabs;
+    /// no recipes shows the items again. The same title and tab again keep
+    /// the page the player turned to.
     pub(in crate::game) fn panel_recipes(
         &mut self,
         mod_id: &str,

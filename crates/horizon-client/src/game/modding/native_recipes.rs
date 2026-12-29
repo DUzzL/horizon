@@ -1,35 +1,20 @@
-//! Every item and recipe the game knows, made once for the mods that read
-//! them (native mods' `native_recipes`, capability `recipes` of WebAssembly
-//! mods, docs/modding/src/how-to/content-mods.md), and the recipe book's known displays; placing a
-//! recipe and creative gifts. The recipes are the window's own data — the
-//! content root's — with the server's recipes of the types its native mods
-//! had it send (`horizon:recipe_content`) in their place, while the known
-//! displays follow the server's book as the recipe book does.
+//! The recipe book's known displays for mods, recipe matching, placing a recipe and creative
+//! gifts. The recipes are the window's own data — the content root's — with the server's
+//! recipes of the types its native mods had it send (`horizon:recipe_content`) in their place,
+//! while the known displays follow the server's book as the recipe book does.
+use super::Game;
 use super::api_values::TryIntoApi;
-use super::{
-    Game,
-    native_hooks::{
-        NativeItem as RecipeItem, NativeRecipe as Recipe, NativeRecipeKind as RecipeKind,
-        NativeRecipeStack as RecipeStack, NativeRecipes as Recipes,
-    },
-};
-use horizon_client::{
-    crafting::{Ingredient, qualified},
-    items::ItemStack,
-    recipe_book::{Category, Display},
-    stations::Smithing,
-};
+use horizon_client::items::ItemStack;
 use mod_api::{LevelRef, RecipeInput, RecipeLookupError, RecipeMatch};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-/// The tables, made once, and the recipe book's known displays with the
-/// book's version they are of.
 /// The most recipes a server's recipe content may carry.
 const MAX_SYNCED_RECIPES: usize = 1_000_000;
 
+/// The recipe book's known displays with the book's version they are of, and
+/// the recipes a server sent.
 #[derive(Default)]
 pub(super) struct RecipeTables {
-    tables: Option<Arc<Recipes>>,
     pub(super) books: Option<
         Result<
             horizon_client::recipe_book::ModBookIndex,
@@ -62,7 +47,6 @@ impl RecipeTables {
         self.synced_index = None;
         self.incoming = Vec::new();
         self.received = None;
-        self.tables = None;
         self.changed_pending = false;
     }
 }
@@ -74,27 +58,6 @@ impl RecipeTables {
         recipes: horizon_client::crafting::Recipes,
     ) {
         self.synced = Some(recipes);
-    }
-}
-
-/// Item id -> its index in [`Recipes::items`].
-struct Index(HashMap<Arc<str>, u32>);
-impl Index {
-    fn stack(&self, item: &str, count: u32, components: String) -> Option<RecipeStack> {
-        Some(RecipeStack {
-            item: *self.0.get(item)?,
-            count,
-            components,
-        })
-    }
-    fn of(&self, s: &ItemStack) -> Option<RecipeStack> {
-        self.stack(&s.item, s.count, components(s))
-    }
-    fn any(&self, i: &Ingredient) -> Vec<RecipeStack> {
-        i.order
-            .iter()
-            .filter_map(|id| self.stack(id, 1, String::new()))
-            .collect()
     }
 }
 
@@ -116,22 +79,6 @@ pub(super) fn components(s: &ItemStack) -> String {
         })
         .collect();
     format!("[{}]", parts.join(","))
-}
-
-fn recipe(id: String, kind: RecipeKind) -> Recipe {
-    Recipe {
-        id,
-        kind,
-        category: String::new(),
-        group: String::new(),
-        width: 0,
-        height: 0,
-        slots: Vec::new(),
-        results: Vec::new(),
-        cooking_time: 0,
-        experience: 0.0,
-        book_id: -1,
-    }
 }
 
 impl Game<'_> {
@@ -392,15 +339,6 @@ impl Game<'_> {
         self.mod_place_recipe(book_id, all);
         Ok(())
     }
-    /// The tables, made on the first call; none while the world resources
-    /// they come from are still loading behind the title on a slow start.
-    pub(super) fn made_recipes(&mut self) -> Option<Arc<Recipes>> {
-        self.res.rest.get()?;
-        if self.recipe_tables.tables.is_none() {
-            self.recipe_tables.tables = Some(Arc::new(self.make_mod_recipes()));
-        }
-        self.recipe_tables.tables.clone()
-    }
     /// The `book_id`s the player's recipe book holds now.
     pub(super) fn known_displays(&mut self) -> Arc<[i32]> {
         if self.res.rest.get().is_none() {
@@ -420,175 +358,6 @@ impl Game<'_> {
             return Arc::from([]);
         }
         self.viewer_book_ids(recipe_id)
-    }
-
-    fn make_mod_recipes(&mut self) -> Recipes {
-        let names = &self.pack.names;
-        let items = self.items();
-        let mut tags: HashMap<&str, Vec<String>> = HashMap::new();
-        for (tag, members) in &items.item_tags {
-            for m in members {
-                tags.entry(m).or_default().push(tag.clone());
-            }
-        }
-        let table: Vec<RecipeItem> = items
-            .registry_order
-            .iter()
-            .map(|id| RecipeItem {
-                id: id.to_string(),
-                name: names.display_item(id),
-                tags: tags.remove(&**id).map_or_else(Vec::new, |mut t| {
-                    t.sort();
-                    t
-                }),
-            })
-            .collect();
-        let index = Index(
-            items
-                .registry_order
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (id.clone(), i as u32))
-                .collect(),
-        );
-        let mut out = Vec::new();
-        let cooking: HashMap<String, (u32, f32)> = self
-            .recipes()
-            .cooking
-            .iter()
-            .map(|c| (qualified(&c.id), (c.time, c.experience)))
-            .collect();
-        for e in self.recipe_book_entries() {
-            let furnace = |c: Category| match c.name().split('_').next() {
-                Some("blast") => RecipeKind::Blasting,
-                Some("smoker") => RecipeKind::Smoking,
-                _ => RecipeKind::Smelting,
-            };
-            let kind = match &e.display {
-                Display::Shaped { .. } => RecipeKind::CraftingShaped,
-                Display::Shapeless(_) => RecipeKind::CraftingShapeless,
-                Display::Furnace(_) => furnace(e.category),
-            };
-            let mut r = recipe(e.id.clone(), kind);
-            r.category = e.category.name().to_owned();
-            r.group = e.group.clone().unwrap_or_default();
-            r.book_id = e.display_id;
-            r.slots = match &e.display {
-                Display::Shaped {
-                    width,
-                    height,
-                    cells,
-                } => {
-                    (r.width, r.height) = (*width as u32, *height as u32);
-                    cells
-                        .iter()
-                        .map(|c| c.as_ref().map_or_else(Vec::new, |i| index.any(i)))
-                        .collect()
-                }
-                Display::Shapeless(list) => list.iter().map(|i| index.any(i)).collect(),
-                Display::Furnace(i) => vec![index.any(i)],
-            };
-            // Requirements shown as other stacks (an arrow's potions): the
-            // requirement's index counts the filled slots only.
-            let filled: Vec<usize> = (0..r.slots.len())
-                .filter(
-                    |&k| !matches!(&e.display, Display::Shaped { cells, .. } if cells[k].is_none()),
-                )
-                .collect();
-            for (req, stacks) in &e.stacks {
-                if let Some(&k) = filled.get(*req) {
-                    r.slots[k] = stacks.iter().filter_map(|s| index.of(s)).collect();
-                }
-            }
-            r.results = e.results().iter().filter_map(|s| index.of(s)).collect();
-            if let Some(&(time, xp)) = cooking.get(&e.id) {
-                (r.cooking_time, r.experience) = (time, xp);
-            }
-            out.push(r);
-        }
-        for c in &self.recipes().cooking {
-            if c.kind == "minecraft:campfire_cooking" {
-                let mut r = recipe(qualified(&c.id), RecipeKind::Campfire);
-                r.group = c.group.clone();
-                r.slots = vec![index.any(&c.ingredient)];
-                r.results = index.of(&c.result).into_iter().collect();
-                (r.cooking_time, r.experience) = (c.time, c.experience);
-                out.push(r);
-            }
-        }
-        let stations = self.stations();
-        for s in &stations.recipes.stonecutting {
-            let mut r = recipe(s.id.clone(), RecipeKind::Stonecutting);
-            r.slots = vec![index.any(&s.input)];
-            r.results = index.of(&s.result).into_iter().collect();
-            out.push(r);
-        }
-        for s in &stations.recipes.smithing {
-            let (id, slots, results) = match s {
-                Smithing::Transform {
-                    id,
-                    template,
-                    base,
-                    addition,
-                    result,
-                } => (
-                    id,
-                    vec![
-                        template.as_ref().map(|i| index.any(i)).unwrap_or_default(),
-                        index.any(base),
-                        addition.as_ref().map(|i| index.any(i)).unwrap_or_default(),
-                    ],
-                    index.of(&result.create()).into_iter().collect(),
-                ),
-                Smithing::Trim {
-                    id,
-                    template,
-                    base,
-                    addition,
-                    ..
-                } => (
-                    id,
-                    vec![index.any(template), index.any(base), index.any(addition)],
-                    index.any(base),
-                ),
-            };
-            let mut r = recipe(id.clone(), RecipeKind::Smithing);
-            r.slots = slots;
-            r.results = results;
-            out.push(r);
-        }
-        for b in &stations.brewing.recipes {
-            let potion = |p: &horizon_client::brewing::PotionIngredient| -> Vec<RecipeStack> {
-                let mut item_ids: Vec<&String> = p.items.iter().collect();
-                item_ids.sort();
-                let mut potions: Vec<&String> = p.potions.iter().flatten().collect();
-                potions.sort();
-                item_ids
-                    .into_iter()
-                    .flat_map(|item| {
-                        let one = |c: String| index.stack(item, 1, c);
-                        if potions.is_empty() {
-                            one(String::new()).into_iter().collect::<Vec<_>>()
-                        } else {
-                            potions
-                                .iter()
-                                .filter_map(|p| {
-                                    one(format!("[minecraft:potion_contents={{potion:\"{p}\"}}]"))
-                                })
-                                .collect()
-                        }
-                    })
-                    .collect()
-            };
-            let mut r = recipe(b.id.clone(), RecipeKind::Brewing);
-            r.slots = vec![potion(&b.input), potion(&b.reagent)];
-            r.results = index.of(&b.output).into_iter().collect();
-            out.push(r);
-        }
-        Recipes {
-            items: table,
-            recipes: out,
-        }
     }
 }
 
@@ -642,7 +411,6 @@ impl Game<'_> {
         self.recipe_tables.synced_index = None;
         self.recipe_tables.incoming.clear();
         self.recipe_tables.received = None;
-        self.recipe_tables.tables = None;
         self.forget_book();
         self.recipe_book_changed_now();
     }
@@ -707,7 +475,6 @@ impl Game<'_> {
         if types.is_empty() {
             self.recipe_tables.synced_index = None;
             if self.recipe_tables.synced.take().is_some() {
-                self.recipe_tables.tables = None;
                 self.forget_book();
                 self.recipe_tables.received = Some(types);
                 // A held update coalesces into the fire below, once not twice.
@@ -763,7 +530,6 @@ impl Game<'_> {
                 self.recipe_tables.synced = Some(recipes);
                 self.recipe_tables.synced_index = Some(index);
                 // What was made of the window's own recipes is made again.
-                self.recipe_tables.tables = None;
                 self.forget_book();
                 self.recipe_tables.received = Some(types);
                 // A held update coalesces into the fire below, once not twice.
@@ -1392,6 +1158,5 @@ mod tests {
         assert!(tables.received.is_none());
         assert!(tables.synced.is_none());
         assert!(tables.synced_index.is_none());
-        assert!(tables.tables.is_none());
     }
 }

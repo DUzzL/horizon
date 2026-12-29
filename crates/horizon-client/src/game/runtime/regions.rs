@@ -2928,9 +2928,8 @@ impl Game<'_> {
             back.push(w);
         }
         if let Some(host) = self.lan.as_mut() {
-            // Not `release_away`: it frees every away connection, those of another level's resident regions too,
-            // whose players' packets (their commands among them) then found no guest at the next poll and were
-            // dropped.
+            // Only these connections: with those of another level's resident regions freed too, their players'
+            // packets (their commands among them) found no guest at the next poll and were dropped.
             host.hub.release_away_conns(&conns);
             host.hub.restore_guest_order();
         }
@@ -3062,29 +3061,6 @@ impl Game<'_> {
             }
             false
         });
-    }
-
-    /// How many entities the level in place holds now, with those lent to its resident regions (as a region holds
-    /// them when the server's thread holds its game, as it last reported them otherwise). Only this level's:
-    /// another level's regions hold entities this level's save never writes. `None` while none of its regions is
-    /// out.
-    #[allow(dead_code)]
-    pub(super) fn entities_with_residents(&self) -> Option<usize> {
-        let set = self
-            .regions
-            .resident
-            .get(&self.dim)
-            .filter(|set| !set.games.is_empty())?;
-        let lent: usize = set
-            .games
-            .iter()
-            .map(|s| {
-                s.game
-                    .as_ref()
-                    .map_or(s.entities, |w| w.live_entity_ids().len())
-            })
-            .sum();
-        Some(self.live_entity_ids().len() + lent)
     }
 
     /// Whether region multithreading or region state is active for this game.
@@ -4480,15 +4456,6 @@ fn chunks_of(w: &Game<'_>) -> Vec<ChunkPos> {
         .collect()
 }
 
-/// Takes the reported sleep counts of a region that ended or landed out of the total the server's hub keeps for
-/// the regions away.
-#[allow(dead_code)]
-fn take_sleep(total: &mut (i64, i64, i64), region: (i64, i64, i64)) {
-    total.0 = (total.0 - region.0).max(0);
-    total.1 = (total.1 - region.1).max(0);
-    total.2 = (total.2 - region.2).max(0);
-}
-
 fn split<T>(v: &mut Vec<T>, regions: &Lending<'_>, at: impl Fn(&T) -> (f64, f64)) -> Vec<Vec<T>> {
     let places: Vec<Option<usize>> = v
         .iter()
@@ -5254,15 +5221,6 @@ pub(super) mod tests {
                 )));
             });
         });
-    }
-
-    #[test]
-    fn a_landed_regions_sleepers_leave_the_away_count() {
-        let mut total = (5, 3, 2);
-        take_sleep(&mut total, (2, 1, 1));
-        assert_eq!(total, (3, 2, 1));
-        take_sleep(&mut total, (9, 9, 9));
-        assert_eq!(total, (0, 0, 0));
     }
 
     #[test]

@@ -776,7 +776,6 @@ pub struct Guest {
     pub waypoint_ranges: std::cell::Cell<Option<(u64, [Option<f64>; 2])>>,
     /// `LivingEntity.locatorBarIcon`: travels with this player between region owners.
     pub waypoint_icon: super::waypoints::Icon,
-    pub sent_selected: usize,
     /// Packets waiting for the player's next turn, and their bytes on the wire.
     pub inbox: VecDeque<InboxItem>,
     pub joined_tick: u64,
@@ -1339,7 +1338,6 @@ impl Guest {
             corrected_blocks: Default::default(),
             waypoint_ranges: std::cell::Cell::new(None),
             waypoint_icon: Default::default(),
-            sent_selected: 0,
             inbox: VecDeque::new(),
             joined_tick: 0,
             pullbacks: Default::default(),

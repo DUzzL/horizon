@@ -841,11 +841,11 @@ fn save_dir_routes_chunks_entities_and_poi_through_the_backend() {
     assert!(!root.path().join("poi").exists());
 }
 
-/// With a claim snapshot installed, a rewrite writes the live counts: a
+/// With a claim snapshot, a rewrite writes the live counts: a
 /// meeting point three villagers now hold saves 29 free (not the file's 7),
 /// and one nobody holds saves its max (not the file's claimed 0).
 #[test]
-fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
+fn a_claim_snapshot_overrides_the_saved_poi_counts() {
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(MemoryBackend::default());
     let save = SaveDir::with_backend(
@@ -881,12 +881,12 @@ fn an_installed_claim_snapshot_overrides_the_saved_poi_counts() {
         ]),
     };
     backend.seed_tag("poi", (0, 0), old_poi);
-    save.install_poi_claim_snapshot(Arc::new(HashMap::from([([1, 70, 2], 3)])));
+    let claims = Arc::new(HashMap::from([([1, 70, 2], 3)]));
 
     let mut chunk = Chunk::empty(0, 0);
     chunk.set(1, 70, 2, 1);
     chunk.set(2, 70, 2, 1);
-    save.save_later(&[Arc::new(chunk)], registry(), biomes())
+    save.save_later_with_poi_claims(&[Arc::new(chunk)], registry(), biomes(), None, Some(claims))
         .unwrap();
     save.flush().unwrap();
     let poi = save.read_record("poi", 0, 0).expect("POI saved");

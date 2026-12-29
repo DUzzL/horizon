@@ -873,7 +873,7 @@ fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
     write_world_gen_settings_with(&dir, 1, WorldGen::default(), None, None, Some(dimensions))
         .unwrap();
     let mut overrides = WorldgenOverrides::default();
-    merge_saved_world_gen_dimensions(&dir, &mut overrides);
+    merge_saved_world_gen_dimensions_from(world_gen_settings(&dir).as_ref(), &mut overrides);
     let overworld = overrides.level_height("minecraft:overworld").unwrap();
     assert_eq!((overworld.min_y, overworld.height), (0, 256));
     assert!(overworld.has_ceiling && !overworld.has_skylight);
@@ -892,7 +892,7 @@ fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
     );
     let pack_stem = r#"{"type":"minecraft:overworld","generator":{"type":"minecraft:debug"}}"#;
     overrides.set(DIMENSIONS, "minecraft:overworld", pack_stem.into());
-    merge_saved_world_gen_dimensions(&dir, &mut overrides);
+    merge_saved_world_gen_dimensions_from(world_gen_settings(&dir).as_ref(), &mut overrides);
     assert_eq!(
         overrides
             .entries(DIMENSIONS)

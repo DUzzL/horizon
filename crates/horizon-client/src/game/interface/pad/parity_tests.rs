@@ -402,15 +402,15 @@ fn a_held_pad_toolbar_action_counts_as_the_toolbar_key() {
 #[ignore = "daily"]
 fn the_pads_attack_and_use_reach_what_the_mouse_tells_mods() {
     playing(|game| {
-        assert_eq!(game.native_clicks(), (0, 0));
+        assert_eq!(game.mouse_held(), [false, false]);
         pad_press(game, Button::RightTrigger, "key.attack");
         assert!(game.mapping("key.attack").unwrap().unwrap().down);
-        assert_eq!(game.native_clicks(), (1, 0));
+        assert_eq!(game.mouse_held(), [true, false]);
         pad_release(game, Button::RightTrigger);
         assert!(!game.mapping("key.attack").unwrap().unwrap().down);
         pad_press(game, Button::LeftTrigger, "key.use");
         assert!(game.mapping("key.use").unwrap().unwrap().down);
-        assert_eq!(game.native_clicks(), (1, 1));
+        assert_eq!(game.mouse_held(), [false, true]);
     });
 }
 

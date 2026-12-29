@@ -1,4 +1,4 @@
-//! A mod's recipes shown in its item panel's place (`native_panel_recipes`,
+//! A mod's recipes shown in its item panel's place (`panel_recipes`,
 //! or `browser.set-recipes` of a WebAssembly mod, docs/modding/src/how-to/content-mods.md), laid out by the game with its own slots, arrows and
 //! buttons, paged to the panel's height, under a title and a back button.
 //! The mod hears clicks on their slots, extra wells, fluid wells, action
@@ -69,7 +69,7 @@ pub(super) struct RecipePage {
     pub(super) recipes: Vec<BrowserRecipe>,
 }
 impl RecipePage {
-    /// `native_panel_recipes`' page, cut as `set-recipes` cuts one; none
+    /// `panel_recipes`' page, cut as `set-recipes` cuts one; none
     /// without recipes (the items again).
     pub(super) fn new(
         title: &str,

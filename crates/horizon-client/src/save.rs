@@ -4223,10 +4223,6 @@ pub struct SaveDir {
     /// Never replace attachments we could neither load nor move aside. A fresh load can recover.
     attachments_blocked: Mutex<bool>,
     professions: std::sync::RwLock<Option<Arc<crate::mobs::villager::ResolvedProfessions>>>,
-    /// Tickets taken on each POI position (`PoiRecord.freeTickets`), installed
-    /// by the game before it queues a save; `None` until the first install, when
-    /// a rewrite keeps the saved file's counts instead.
-    poi_taken: std::sync::RwLock<Option<Arc<HashMap<[i32; 3], i32>>>>,
     trusted_fluid_load: bool,
     provenance: std::sync::atomic::AtomicBool,
     /// The dimension's skylight and height, from its folder name.
@@ -4530,7 +4526,6 @@ impl SaveDir {
             inactive_mod_tickets: Mutex::new(None),
             attachments_blocked: Mutex::new(false),
             professions: Default::default(),
-            poi_taken: Default::default(),
             trusted_fluid_load: false,
             provenance: std::sync::atomic::AtomicBool::new(false),
             shape,
@@ -5775,12 +5770,6 @@ impl SaveDir {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let taken = poi_taken.or_else(|| {
-            self.poi_taken
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        });
         chunks
             .iter()
             .map(|c| {
@@ -5788,7 +5777,7 @@ impl SaveDir {
                     c.clone(),
                     tables.clone(),
                     professions.clone(),
-                    taken.clone(),
+                    poi_taken.clone(),
                 )
             })
             .collect()
@@ -5804,18 +5793,8 @@ impl SaveDir {
         self.save_later_with_poi_claims(chunks, registry, biomes, None, None)
     }
     /// `save_later` gated by an optional region-abandonment fence checked atomically right before
-    /// registering pending records.
-    pub fn save_later_fenced(
-        &self,
-        chunks: &[Arc<Chunk>],
-        registry: &'static BlockRegistry,
-        biomes: &Arc<Biomes>,
-        fence: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<usize> {
-        self.save_later_with_poi_claims(chunks, registry, biomes, fence, None)
-    }
-    /// `save_later_fenced` carrying an explicit per-batch POI claim snapshot so concurrent
-    /// region saves never overwrite each other's villager ticket counts in a shared slot.
+    /// registering pending records, and carrying an explicit per-batch POI claim snapshot so
+    /// concurrent region saves never overwrite each other's villager ticket counts in a shared slot.
     pub fn save_later_with_poi_claims(
         &self,
         chunks: &[Arc<Chunk>],

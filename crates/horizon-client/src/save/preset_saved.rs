@@ -28,12 +28,3 @@ pub fn keep_saved_levels(
         valid_dimension_key(level) && saved.is_some_and(|saved| saved.get(level).is_some())
     });
 }
-
-/// [`merge_saved_world_gen_dimensions_from`] with the settings of the world folder `world`.
-pub fn merge_saved_world_gen_dimensions(
-    world: &Path,
-    overrides: &mut horizon_world::worldgen::overrides::WorldgenOverrides,
-) {
-    let settings = world_gen_settings(world);
-    merge_saved_world_gen_dimensions_from(settings.as_ref(), overrides);
-}

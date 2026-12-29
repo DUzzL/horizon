@@ -2269,7 +2269,7 @@ struct Game<'a> {
     mods: mods::ModsState,
     /// The in-game browser's worker, separate from the cloneable reload inputs.
     mod_jobs: mod_browser::Jobs,
-    /// Every item and recipe, for mods (`game/modding/native_recipes.rs`), made once.
+    /// The server's recipes and the known displays (`game/modding/native_recipes.rs`).
     recipe_tables: native_recipes::RecipeTables,
     /// The item panel beside container screens (`game/modding/native_panel.rs`).
     panel: native_panel::Panel,

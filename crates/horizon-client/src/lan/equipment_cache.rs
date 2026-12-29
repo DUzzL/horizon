@@ -92,7 +92,8 @@ impl EquipmentCache {
     }
 
     /// `(wire slot, stack)` for each equipment slot that holds an item.
-    pub fn equipment(&self) -> Vec<(u8, Option<Stack>)> {
+    #[cfg(test)]
+    fn equipment(&self) -> Vec<(u8, Option<Stack>)> {
         let mut out = Vec::new();
         self.equipment_into(&mut out);
         out

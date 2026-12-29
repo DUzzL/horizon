@@ -124,11 +124,10 @@ fn a_left_handed_player_is_sent_its_hand_again_after_a_respawn() {
 /// (`ArmedEntityRenderState.mainArm`), which their clients cannot guess.
 #[test]
 fn other_players_are_told_a_left_hand_but_never_the_default_one() {
-    let (hub, _rx) = hub_with_a_guest();
     let state = |main_hand: i32| {
-        hub.player_state(
-            1,
-            1,
+        let mut state = EntityState::default();
+        Hub::fill_player_state(
+            &mut state,
             [0.5, 64.0, 0.5],
             (0.0, 0.0, 0.0),
             true,
@@ -139,10 +138,8 @@ fn other_players_are_told_a_left_hand_but_never_the_default_one() {
             0,
             main_hand,
             20.0,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
+        );
+        state
     };
     let hand = |entries: Vec<(u8, i32, Value)>| {
         entries

@@ -22,7 +22,10 @@ fn a_saved_title_preset_keeps_nullable_generator_settings() {
     let world = f.root.join("saved");
     options.write_world_gen(&world, 42).unwrap();
     let mut overrides = WorldgenOverrides::default();
-    crate::save::merge_saved_world_gen_dimensions(&world, &mut overrides);
+    crate::save::merge_saved_world_gen_dimensions_from(
+        crate::save::world_gen_settings(&world).as_ref(),
+        &mut overrides,
+    );
     let (_, stem) = overrides
         .entries(DIMENSIONS)
         .find(|(id, _)| *id == "minecraft:overworld")

@@ -88,7 +88,7 @@ is `/tick query`'s average over 100 ticks.
 
 ## Saving
 
-`save_game` saves the level in place, then every parked level (`save_parked_levels`). Each level has
+`save_game` saves the level in place, then every parked level (`save_parked_levels_inner`). Each level has
 its own region folder, as in vanilla (`DIM-1`, `DIM1`). With `save-off`, parked built-in levels
 keep their pending work and the server skips the automatic save on entering pause. `save-on`
 lets the drain resume. An explicit `save-all` and the final save still write parked levels.

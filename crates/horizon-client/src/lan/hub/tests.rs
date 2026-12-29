@@ -2280,6 +2280,17 @@ fn fake_is_not_advertised_in_player_latency_updates() {
     assert_eq!(update.entries[0].uuid, 1);
 }
 
+#[test]
+fn a_landed_regions_sleepers_leave_the_away_count() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    let dim = "minecraft:overworld";
+    hub.set_away_sleep(dim, (5, 3, 2));
+    hub.take_away_sleep(dim, (2, 1, 1));
+    assert_eq!(hub.away_sleep_for(dim), (3, 2, 1));
+    hub.take_away_sleep(dim, (9, 9, 9));
+    assert_eq!(hub.away_sleep_for(dim), (0, 0, 0));
+}
+
 /// Exercise the compiled conversion path, including full component equality,
 /// selection, removals and registry reload invalidation.
 #[test]
@@ -2294,13 +2305,18 @@ fn equipment_is_converted_again_only_when_a_stack_changes() {
         g.equipment[BODY] = Some(ItemStack::new("minecraft:white_carpet", 1));
         g.equipment[SADDLE] = Some(ItemStack::new("minecraft:saddle", 1));
     });
-    let first = hub.guest_equipment(0);
+    let equipment = |hub: &mut Hub| {
+        let mut out = Vec::new();
+        hub.guest_equipment_into(0, &mut out);
+        out
+    };
+    let first = equipment(&mut hub);
     assert_eq!(
         first.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
         [0, 1, 5, 6, 7]
     );
     for _ in 0..3 {
-        assert_eq!(hub.guest_equipment(0), first);
+        assert_eq!(equipment(&mut hub), first);
         for slot in 0..equipment_cache::SLOTS {
             assert!(
                 !hub.guests[0]
@@ -2311,7 +2327,7 @@ fn equipment_is_converted_again_only_when_a_stack_changes() {
     }
     hub.guests
         .update(0, |g| g.inventory[0].as_mut().unwrap().count = 3);
-    let changed = hub.guest_equipment(0);
+    let changed = equipment(&mut hub);
     assert_ne!(changed, first);
     let mut component_stack = ItemStack::new("minecraft:stone", 3);
     let mut data = crate::item_data::StackData::default();
@@ -2325,14 +2341,14 @@ fn equipment_is_converted_again_only_when_a_stack_changes() {
             .is_stale(0, Some(&component_stack))
     );
     let expected = hub.stack(&Some(component_stack));
-    assert_eq!(hub.guest_equipment(0)[0], (0, expected));
+    assert_eq!(equipment(&mut hub)[0], (0, expected));
     hub.guests.update(0, |g| {
         g.selected = 1;
         g.offhand = None;
         g.equipment[BODY] = None;
         g.equipment[SADDLE] = None;
     });
-    let cleared = hub.guest_equipment(0);
+    let cleared = equipment(&mut hub);
     assert_eq!(
         cleared.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
         [5]
@@ -2344,7 +2360,7 @@ fn equipment_is_converted_again_only_when_a_stack_changes() {
             .equipment_cache
             .is_stale(5, hub.guests[0].armor[0].as_ref())
     );
-    assert_eq!(hub.guest_equipment(0), cleared);
+    assert_eq!(equipment(&mut hub), cleared);
 }
 
 /// `LivingEntity.collectEquipmentChanges` walks every `EquipmentSlot`: a
@@ -6511,8 +6527,7 @@ fn virtual_operator_ignored_by_public_chat_and_last_seen() {
         hidden: Vec::new(),
     });
 
-    // Disguised public chat paths (chat_as, broadcast_source_chat, unsigned broadcast_command_chat).
-    assert!(hub.chat_as(real_uuid, Tag::String("chat_as line".into())));
+    // Disguised public chat paths (broadcast_source_chat, unsigned broadcast_command_chat).
     let bound = hub.bind_chat_type("say_command", Tag::String("Server".into()), None);
     hub.broadcast_source_chat(&bound, Tag::String("server say".into()), None, &[]);
     hub.broadcast_command_chat(
@@ -6541,7 +6556,7 @@ fn virtual_operator_ignored_by_public_chat_and_last_seen() {
     );
     assert!(
         sink.since(0).is_empty(),
-        "public chat/say/chat_as must not pollute virtual operator capture sink"
+        "public chat/say must not pollute virtual operator capture sink"
     );
     assert!(
         rx.try_recv().is_ok(),

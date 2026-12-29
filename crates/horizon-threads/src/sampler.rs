@@ -2,7 +2,6 @@
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
@@ -701,18 +700,6 @@ impl Drop for Session {
             SESSIONS.fetch_sub(1, Relaxed);
         }
     }
-}
-
-/// The CPU samples of ticks that lasted at least `over_ns` (one thread's records, in order).
-pub fn slow_tick_samples(records: &[Record], over_ns: u64) -> impl Iterator<Item = &Record> {
-    let slow: HashSet<u64> = records
-        .iter()
-        .filter(|r| r.kind == Kind::Tick && r.value >= over_ns)
-        .map(|r| r.ctx.tick)
-        .collect();
-    records
-        .iter()
-        .filter(move |r| r.kind == Kind::Cpu && slow.contains(&r.ctx.tick))
 }
 
 #[cfg(test)]

@@ -155,14 +155,6 @@ impl DurableLoad {
             position,
         })
     }
-
-    /// Coordinates from the native header, if this is a native chunk.
-    pub fn native_position(&self) -> Option<(i32, i32)> {
-        match &self.chunk {
-            BackendChunk::Chunk(chunk) => Some((chunk.x, chunk.z)),
-            BackendChunk::Tag(_) => None,
-        }
-    }
 }
 
 impl Baseline {

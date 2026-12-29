@@ -3,10 +3,9 @@
 
 pub trait Hooks {
     /// The server's recipes of `recipe_types` arrived (NeoForge's
-    /// `RecipesReceivedEvent`): from now on the recipe helpers
-    /// (`native_recipes`, `native_recipes_of_type`) give the server's recipes
-    /// of those types in place of the window's own, so rebuild what you made
-    /// of them. It comes after a join, once the window has its player, and
+    /// `RecipesReceivedEvent`): from now on `recipes_of_type` gives the
+    /// server's recipes of those types in place of the window's own, so
+    /// rebuild what you made of them. It comes after a join, once the window has its player, and
     /// after every `/reload`, on a server whose mods asked for them
     /// (`native_datapack_sync`), single player included; with no types when
     /// the server stopped sending them and the window is back on its own

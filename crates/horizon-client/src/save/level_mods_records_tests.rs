@@ -1,5 +1,5 @@
 use super::*;
-use crate::save::{read_dat, write_dat};
+use crate::save::{read_dat, read_level_dat, write_dat};
 
 fn record(id: &str, version: &str) -> ModRecord {
     ModRecord {
@@ -482,7 +482,7 @@ fn checking_a_world_leaves_its_files_alone() {
     write_dat(&file, root(&[("machines", "1.0.0")], &[], &["machines"])).unwrap();
     let before = std::fs::read(&file).unwrap();
     assert_eq!(
-        missing_in(&dir, &Loaded::default()),
+        missing(&read_level_dat(&dir).unwrap(), &Loaded::default()),
         vec![missing_mod("machines", "1.0.0", true, false, true, false)]
     );
     assert_eq!(

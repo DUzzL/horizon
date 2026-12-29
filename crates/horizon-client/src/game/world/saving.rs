@@ -825,15 +825,6 @@ impl Game<'_> {
         std::sync::Arc::new(crate::mobs::villager_brain::taken_poi_tickets(&self.mobs))
     }
 
-    /// Publish the tickets the living villagers hold, so the POI records a
-    /// chunk save queues write each record's live `free_tickets`
-    /// (`PoiSection.pack`) instead of its type's max.
-    #[allow(dead_code)]
-    pub(crate) fn install_poi_claim_snapshot(&self) {
-        self.save
-            .install_poi_claim_snapshot(self.poi_claim_snapshot());
-    }
-
     /// With `drain`, the generation and the saves in flight are waited for, and their proto
     /// chunks are saved here rather than by a worker (a save job of the streamer's pool is not
     /// the writer's, and nothing else would wait for it before the level goes). With `durable`,

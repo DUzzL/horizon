@@ -25,7 +25,6 @@ use super::{
     native_block_entity_draw::BlockEntityDraw,
     native_configs::ConfigFile,
     native_mob_draw::{MobRender, PlayerRender},
-    native_panel_recipes::RecipePage,
 };
 use horizon_client::block_contact::Pending;
 #[cfg(test)]
@@ -34,7 +33,6 @@ use horizon_client::{
     atlas_sources::qualified,
     biome::{BiomeColors, SpawnEntry},
     block_entities::Pos,
-    chat::ChatSource,
     containers::{
         BlockEntity, MOD_MENUS, ModBlockEntityFields, ModContainer, ModEnergyBuffer, ModFluidTanks,
     },

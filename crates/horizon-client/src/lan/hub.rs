@@ -830,8 +830,8 @@ fn frozen_meta(state: &mut EntityState, ticks: i32) {
 }
 
 /// The most entity data entries a player's tracked state holds besides its effects'
-/// (`player_state`'s 7, then the stuck arrows and stingers, frozen ticks and the two shoulders),
-/// and the most defaults (`player_state`'s 4, then those of the same).
+/// (`fill_player_state`'s 7, then the stuck arrows and stingers, frozen ticks and the two shoulders),
+/// and the most defaults (`fill_player_state`'s 4, then those of the same).
 const PLAYER_META_ENTRIES: usize = 12;
 const PLAYER_META_DEFAULTS: usize = 9;
 
@@ -3511,7 +3511,6 @@ impl Hub {
             g.menu_sent = items;
             // `broadcastFullState` also tells the carried stack.
             g.sent_carried = Some(carried);
-            g.sent_selected = g.selected;
         })
     }
 
@@ -4385,13 +4384,6 @@ impl Hub {
         self.replay.extend(mine);
     }
 
-    /// The players are back: what waited for them is for the next poll.
-    pub fn release_away(&mut self) {
-        let conns: Vec<u32> = self.away.drain().collect();
-        let mine = self.away_inbox.take_all(&conns);
-        self.replay.extend(mine);
-    }
-
     fn update_chunks_in(&mut self, world: &World, streaming: Option<&crate::streaming::Streaming>) {
         self.prepare_terrain_pass();
         if let Some(far) = self.far.as_mut() {
@@ -5063,12 +5055,9 @@ impl Hub {
         &self,
         effects: impl IntoIterator<Item = crate::effects::ShownEffect>,
     ) -> Vec<(u8, i32, Value)> {
-        let mut effects = effects.into_iter().peekable();
-        if effects.peek().is_none() {
-            return Vec::new();
-        }
-        let (particles, ambient) = crate::effects::effect_particles(effects);
-        self.particle_meta(&particles, ambient)
+        let mut meta = Vec::new();
+        self.effect_meta_into(effects, &mut meta);
+        meta
     }
 
     fn effect_meta_into(
@@ -5105,16 +5094,8 @@ impl Hub {
         particles: &[crate::particles::ParticleOptions],
         ambient: bool,
     ) -> Vec<(u8, i32, Value)> {
-        let particles: Vec<_> = (particles.iter())
-            .filter_map(|p| self.particle(p, None))
-            .collect();
         let mut meta = Vec::new();
-        if !particles.is_empty() {
-            meta.push((10, serializer::PARTICLES, Value::Particles(particles)));
-        }
-        if ambient {
-            meta.push((11, serializer::BOOLEAN, Value::Bool(true)));
-        }
+        self.particle_meta_into(particles, ambient, &mut meta);
         meta
     }
 
@@ -5141,17 +5122,7 @@ impl Hub {
     /// (`modified`) what the mods made of them. The game asks the mods when
     /// the effects change; until it has, the last answer goes out (nothing
     /// before the first), as vanilla's synched data keeps its last value.
-    pub fn player_effect_meta(&self, g: &Guest, modified: bool) -> Vec<(u8, i32, Value)> {
-        if modified {
-            (g.modified_effect_particles.as_ref())
-                .map(|m| m.meta.clone())
-                .unwrap_or_default()
-        } else {
-            self.effect_meta(g.effects.list.iter().map(EffectInstance::shown))
-        }
-    }
-
-    fn player_effect_meta_append(
+    pub fn player_effect_meta_append(
         &self,
         g: &Guest,
         modified: bool,
@@ -5163,105 +5134,6 @@ impl Hub {
             }
         } else {
             self.effect_meta_into(g.effects.list.iter().map(EffectInstance::shown), meta);
-        }
-    }
-
-    #[allow(dead_code)]
-    fn player_state(
-        &self,
-        id: i32,
-        uuid: u128,
-        position: [f64; 3],
-        rot: (f32, f32, f32),
-        on_ground: bool,
-        flags: (bool, bool, bool),
-        body: BodyFlags,
-        living_flags: i8,
-        bed: Option<[i32; 3]>,
-        skin: u8,
-        main_hand: i32,
-        health: f32,
-        equipment: Vec<(u8, Option<horizon_protocol::item::Stack>)>,
-        attributes: Vec<play::AttributeSnapshot>,
-        effect_meta: Vec<(u8, i32, Value)>,
-    ) -> EntityState {
-        let (sneaking, sprinting, sleeping) = flags;
-        let shared = shared_flags(sneaking, sprinting, &body);
-        // Player.getDesiredPose (and updatePlayerPose's crawl): held pose first,
-        // then sleeping, swimming, gliding, Riptide's spin, crouching.
-        let pose = if let Some(held) = body.held_pose {
-            held.id()
-        } else if sleeping {
-            2
-        } else if body.swimming || body.crawling {
-            3
-        } else if body.gliding {
-            1
-        } else if body.spin_attack {
-            4
-        } else if sneaking || body.crouching {
-            5
-        } else {
-            0
-        };
-        // Sized for every entry this and the callers (`stuck_meta`, `frozen_meta`, `shoulder_meta`)
-        // add: built for every player every tick, it is not grown on the way.
-        let mut meta = Vec::with_capacity(PLAYER_META_ENTRIES + effect_meta.len());
-        if shared != 0 {
-            meta.push((0, serializer::BYTE, Value::Byte(shared)));
-        }
-        if pose != 0 {
-            meta.push((6, serializer::POSE, Value::Id(pose)));
-        }
-        // Always there: the trackers send the entries that changed, and an
-        // item no longer in use is a change back to 0.
-        meta.push((8, serializer::BYTE, Value::Byte(living_flags)));
-        // LivingEntity.SLEEPING_POS: the others draw the player lying in it,
-        // a player paired later too.
-        if let Some(bed) = bed.filter(|_| sleeping) {
-            meta.push((14, serializer::OPTIONAL_BLOCK_POS, Value::OptPos(Some(bed))));
-        }
-        if (health - 1.0).abs() > f32::EPSILON && health != 20.0 {
-            meta.push((9, serializer::FLOAT, Value::Float(health)));
-        }
-        if skin != 0 {
-            meta.push((16, serializer::BYTE, Value::Byte(skin as i8)));
-        }
-        // Avatar.DATA_PLAYER_MAIN_HAND (Avatar.java:38): anything but 1 is LEFT
-        // (HumanoidArm.java:17), and RIGHT = 1, its default, is not sent.
-        let arm = if main_hand == 1 { 1 } else { 0 };
-        if arm != 1 {
-            meta.push((15, serializer::HUMANOID_ARM, Value::Id(arm)));
-        }
-        meta.extend(effect_meta);
-        EntityState {
-            id,
-            uuid,
-            kind: "minecraft:player".into(),
-            position,
-            yaw: rot.0,
-            pitch: rot.1,
-            head_yaw: rot.2,
-            on_ground,
-            meta,
-            forced_meta: [0; 4],
-            // What a client still holds goes back to its default: the effect
-            // swirls to none, the hand one holds LEFT back to RIGHT (send_dirty
-            // sends defaults, entity.rs), and the skin parts to 0, every outer
-            // layer hidden (Avatar.DATA_PLAYER_MODE_CUSTOMISATION).
-            defaults: {
-                let mut defaults = Vec::with_capacity(PLAYER_META_DEFAULTS);
-                defaults.extend([
-                    (10, serializer::PARTICLES, Value::Particles(Vec::new())),
-                    (11, serializer::BOOLEAN, Value::Bool(false)),
-                    (15, serializer::HUMANOID_ARM, Value::Id(1)),
-                    (16, serializer::BYTE, Value::Byte(0)),
-                ]);
-                defaults
-            },
-            equipment,
-            attributes,
-            ..EntityState::default()
         }
     }
 
@@ -5356,40 +5228,6 @@ impl Hub {
     }
 
     /// Convert only equipment whose full typed source changed, including body and saddle.
-    #[allow(dead_code)]
-    fn guest_equipment(&mut self, i: usize) -> Vec<(u8, Option<horizon_protocol::item::Stack>)> {
-        for index in 0..equipment_cache::SLOTS {
-            let g = &self.guests[i];
-            let source = equipment_source(g, index);
-            if !g.equipment_cache.is_stale(index, source) {
-                continue;
-            }
-            let source = source.cloned();
-            // A stack that only took damage or changed its count (armour and weapons in a fight, each hit) is not
-            // converted again: its conversion is rewritten where the damage and the count sit.
-            if let Some(stack) = source.as_ref()
-                && self.guests[i].equipment_cache.patchable(index, stack)
-            {
-                self.guests
-                    .update(i, |g| g.equipment_cache.patch(index, stack));
-                // The conversion a patch leaves is the one a full conversion gives.
-                #[cfg(debug_assertions)]
-                {
-                    let full = self.stack(&source);
-                    debug_assert!(
-                        self.guests[i].equipment_cache.converted(index) == full.as_ref(),
-                        "a patched equipment conversion is the converted stack"
-                    );
-                }
-                continue;
-            }
-            let converted = self.stack(&source);
-            self.guests
-                .update(i, |g| g.equipment_cache.store(index, source, converted));
-        }
-        self.guests[i].equipment_cache.equipment()
-    }
-
     fn guest_equipment_into(
         &mut self,
         i: usize,
@@ -8257,12 +8095,6 @@ impl Hub {
             .get("minecraft:item")?
             .name(id)
             .map(std::sync::Arc::from)
-    }
-    pub fn enchantment_name(&self, id: i32) -> Option<String> {
-        self.sync
-            .dynamic
-            .name("minecraft:enchantment", id)
-            .map(str::to_owned)
     }
     /// A stack a client sent (`SetCreativeModeSlot`), read with this
     /// server's registries.

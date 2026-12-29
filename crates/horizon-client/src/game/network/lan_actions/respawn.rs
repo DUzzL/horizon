@@ -102,7 +102,6 @@ impl Game<'_> {
         // Its item cooldowns (an ender pearl's, a disabled shield's) start empty too.
         if let Some(play) = host.play.get_mut(&conn) {
             play.equipment_heard = None;
-            play.inventory_heard = None;
             play.level_up_sound = Default::default();
             play.forget_item_cooldowns();
         }

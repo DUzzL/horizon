@@ -68,13 +68,4 @@ impl SaveDir {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(table);
     }
-    /// Publish the tickets taken on each POI position for subsequent queued
-    /// writes, so their records save at the live `free_tickets` instead of
-    /// the type's max.
-    pub fn install_poi_claim_snapshot(&self, taken: Arc<HashMap<[i32; 3], i32>>) {
-        *self
-            .poi_taken
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(taken);
-    }
 }

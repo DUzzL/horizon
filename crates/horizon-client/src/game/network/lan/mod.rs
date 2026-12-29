@@ -6762,7 +6762,8 @@ mod tests {
                 let hub = &game.lan.as_ref().unwrap().hub;
                 let listened =
                     mod_api::__private::listened(mod_api::HookId::EffectParticleModification);
-                let player = hub.player_effect_meta(&hub.guests[0], listened);
+                let mut player = Vec::new();
+                hub.player_effect_meta_append(&hub.guests[0], listened, &mut player);
                 (effect_entries(&zombie.meta), effect_entries(&player))
             };
             let asked = || std::mem::take(&mut *ASKED.lock().unwrap());
@@ -6855,10 +6856,9 @@ mod tests {
                 weakness.visible = false;
                 hub.guests
                     .update(0, |g| g.effects.list = vec![faint_speed, weakness]);
-                assert_eq!(
-                    effect_entries(&hub.player_effect_meta(&hub.guests[0], true)),
-                    guest_swirls
-                );
+                let mut held = Vec::new();
+                hub.player_effect_meta_append(&hub.guests[0], true, &mut held);
+                assert_eq!(effect_entries(&held), guest_swirls);
                 assert_eq!(
                     sent(game),
                     (

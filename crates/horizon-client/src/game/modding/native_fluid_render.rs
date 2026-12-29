@@ -29,38 +29,15 @@ pub(super) struct FluidBoxVisual {
 pub(super) struct ResolvedFluidLook {
     /// Stitched blocks-atlas sprite key (`minecraft:` stripped, mod namespaces kept).
     pub sprite: String,
-    /// Layer of the fluid's own still sprite in `pack.render.sprite_layers`, when present.
-    pub layer: Option<u32>,
     /// `0xAARRGGBB` tint colour.
     pub tint: u32,
     /// Block light level (`0..=15`).
     pub light: u8,
-    /// Whether `BlockEntityDrawContext::fluid_box` draws this fluid.
-    pub box_supported: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-struct FluidBoxLook {
-    layer: Option<u32>,
-    tint: u32,
-    light: u8,
-    box_supported: bool,
 }
 
 impl ResolvedFluidLook {
     fn to_api(&self) -> FluidLook {
         FluidLook::new(self.sprite.clone(), self.tint, self.light)
-    }
-
-    #[allow(dead_code)]
-    fn box_look(&self) -> FluidBoxLook {
-        FluidBoxLook {
-            layer: self.layer,
-            tint: self.tint,
-            light: self.light,
-            box_supported: self.box_supported,
-        }
     }
 }
 
@@ -232,21 +209,16 @@ fn resolve_fluid_id_in(
     mod_look: impl FnOnce(&str) -> Option<horizon_mod_package::content::FluidLook>,
 ) -> Option<ResolvedFluidLook> {
     let source = canonical_fluid_id(id)?;
-    let (desired_sprite, tint, light, box_supported) = match source {
-        // `fluid_box` draws only the source fluids themselves (its documented contract):
-        // a flowing ID resolves its still appearance for `fluid_look`, but a box stack
-        // naming the flowing form is still `UnsupportedFluid`, as before this query.
+    let (desired_sprite, tint, light) = match source {
         "minecraft:water" => (
             Some("minecraft:block/water_still".to_owned()),
             0xFF3F_76E4,
             0,
-            id == "minecraft:water",
         ),
         "minecraft:lava" => (
             Some("minecraft:block/lava_still".to_owned()),
             0xFFFF_FFFF,
             15,
-            id == "minecraft:lava",
         ),
         other => {
             // A fluid with no declared look has no appearance to resolve: `None`, not a
@@ -254,22 +226,17 @@ fn resolve_fluid_id_in(
             // lacks) still answers `missingno` below, at the look's tint.
             let look = mod_look(other)?;
             let tint = crate::game::native_panel_recipes::fluid_tint(other, look.tint);
-            (look.sprite, tint, 0, false)
+            (look.sprite, tint, 0)
         }
     };
-    let (sprite, layer) = match desired_sprite {
-        Some(name) => match find_sprite_layer(layers, &name) {
-            Some(layer) => (sprite_key(&name), Some(layer)),
-            None => ("missingno".to_owned(), None),
-        },
-        None => ("missingno".to_owned(), None),
+    let sprite = match desired_sprite {
+        Some(name) if find_sprite_layer(layers, &name).is_some() => sprite_key(&name),
+        _ => "missingno".to_owned(),
     };
     Some(ResolvedFluidLook {
         sprite,
-        layer,
         tint,
         light,
-        box_supported,
     })
 }
 
@@ -304,47 +271,6 @@ fn draw_fluid_box_visual(
             // The source TRANSLUCENT shader does not use normals for lighting.
             normal: [0; 4],
             glint_uv: [visual.layer as f32, 0.0],
-        });
-    });
-    drawn.then_some(()).ok_or(FluidBoxError::InvalidBox)
-}
-
-#[allow(dead_code)]
-fn draw_fluid_box_with_look(
-    draw: &mut BlockEntityDraw,
-    look: Option<FluidBoxLook>,
-    amount: u32,
-    bounds: [f32; 6],
-    options: FluidBoxOptions,
-) -> Result<(), FluidBoxError> {
-    let look = look
-        .filter(|look| look.box_supported)
-        .ok_or(FluidBoxError::UnsupportedFluid)?;
-    if amount == 0 {
-        return Ok(());
-    }
-    let layer = look.layer.ok_or(FluidBoxError::MissingSprite)?;
-    let pose = draw.pose();
-    let light = fluid_light(draw.light(), look.light);
-    let argb = options.argb.unwrap_or(look.tint);
-    // The vertex colour is ABGR.
-    let color = (argb & 0xFF00_FF00) | ((argb >> 16) & 0xFF) | ((argb & 0xFF) << 16);
-    let options = NativeFluidRenderOptions {
-        argb: options.argb,
-        render_bottom: options.render_bottom,
-        uv_shrink_ratio: options.uv_shrink_ratio,
-    };
-    let vertices = draw.vertices_mut();
-    let drawn = fluid_box(bounds, options, |v| {
-        vertices.push(Vertex {
-            pos: pose.transform_point3(Vec3::from_array(v.pos)).to_array(),
-            uv: v.uv,
-            layer: FLUID_OVERLAY,
-            color,
-            light,
-            // The source TRANSLUCENT shader does not use normals for lighting.
-            normal: [0; 4],
-            glint_uv: [layer as f32, 0.0],
         });
     });
     drawn.then_some(()).ok_or(FluidBoxError::InvalidBox)
@@ -397,22 +323,6 @@ mod tests {
             ("minecraft:block/lava_still".to_owned(), 7),
             ("minecraft:missingno".to_owned(), 0),
         ])
-    }
-
-    fn draw_in(
-        draw: &mut BlockEntityDraw,
-        layers: &BTreeMap<String, u32>,
-        stack: &FluidStack,
-        bounds: [f32; 6],
-        options: FluidBoxOptions,
-    ) -> Result<(), FluidBoxError> {
-        if stack.has_components() {
-            return Err(FluidBoxError::UnsupportedFluid);
-        }
-        let key = stack.key().ok_or(FluidBoxError::UnsupportedFluid)?;
-        let look = resolve_fluid_look_in(key, layers, horizon_client::mod_content::fluid_look)
-            .map(|look| look.box_look());
-        draw_fluid_box_with_look(draw, look, stack.amount, bounds, options)
     }
 
     fn drawn(
@@ -656,18 +566,6 @@ mod tests {
         );
         assert_eq!(result, Err(FluidBoxError::MissingSprite));
         assert!(vertices.is_empty());
-
-        let mut draw = frame();
-        assert_eq!(
-            draw_in(
-                &mut draw,
-                &BTreeMap::new(),
-                &stack("minecraft:lava", 1000),
-                unit,
-                options
-            ),
-            Err(FluidBoxError::MissingSprite)
-        );
 
         let (result, vertices) = draw_with(
             |_| None,

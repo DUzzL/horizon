@@ -9,7 +9,6 @@ pub const MAX_NODES: usize = 1 << 17;
 /// Distinct (stack, context) counters kept; a sample needing a new one is counted as lost.
 pub const MAX_KEYS: usize = 1 << 18;
 const PENDING_MAX: usize = 4096;
-const BUCKETS: usize = 96;
 const WORST: usize = 10;
 const PSEUDO: u64 = 1 << 63;
 /// Time blocks a session is cut into; later samples fall in the last one.
@@ -61,42 +60,19 @@ impl Frame {
     }
 }
 
-/// Tick or frame durations of one thread, in log-spaced buckets (a quarter octave from 10 us).
-#[derive(Clone, Debug)]
+/// Tick or frame durations of one thread.
+#[derive(Clone, Debug, Default)]
 pub struct TickStats {
     pub count: u64,
     pub sum_ns: u64,
     pub max_ns: u64,
-    pub buckets: [u32; BUCKETS],
     pub slow: u64,
     /// The longest ticks, longest first: (tick number, nanoseconds).
     pub worst: Vec<(u64, u64)>,
 }
 
-impl Default for TickStats {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            sum_ns: 0,
-            max_ns: 0,
-            buckets: [0; BUCKETS],
-            slow: 0,
-            worst: Vec::new(),
-        }
-    }
-}
-
-/// Lower bound of bucket `i` in nanoseconds.
-pub fn bucket_floor_ns(i: usize) -> f64 {
-    10_000.0 * 2f64.powf(i as f64 / 4.0)
-}
-
 impl TickStats {
     fn add(&mut self, tick: u64, ns: u64) {
-        let i = ((ns.max(1) as f64 / 10_000.0).log2() * 4.0)
-            .floor()
-            .max(0.0) as usize;
-        self.buckets[i.min(BUCKETS - 1)] += 1;
         self.count += 1;
         self.sum_ns += ns;
         self.max_ns = self.max_ns.max(ns);
@@ -105,19 +81,6 @@ impl TickStats {
             self.worst.sort_by_key(|&(_, ns)| std::cmp::Reverse(ns));
             self.worst.truncate(WORST);
         }
-    }
-
-    /// The `q` quantile (0..1) as the upper edge of its bucket, in nanoseconds.
-    pub fn quantile_ns(&self, q: f64) -> f64 {
-        let want = (self.count as f64 * q).ceil().max(1.0) as u64;
-        let mut seen = 0;
-        for (i, &n) in self.buckets.iter().enumerate() {
-            seen += u64::from(n);
-            if seen >= want {
-                return bucket_floor_ns(i + 1).min(self.max_ns as f64);
-            }
-        }
-        self.max_ns as f64
     }
 }
 

@@ -1125,87 +1125,6 @@ pub struct NativePlayer {
 
 pub(crate) use recipe_view::{NativeRecipeLayout, NativeRecipeResult, NativeRecipeView};
 
-/// An item of [`NativeRecipes::items`], by its index there, with a count
-/// and the components it has beyond the item's own, in vanilla's item
-/// syntax (`[minecraft:potion_contents={potion:"minecraft:swiftness"}]`),
-/// or "".
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NativeRecipeStack {
-    pub(crate) item: u32,
-    pub(crate) count: u32,
-    pub(crate) components: String,
-}
-
-/// The station a recipe is made at.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeRecipeKind {
-    CraftingShaped,
-    CraftingShapeless,
-    Smelting,
-    Blasting,
-    Smoking,
-    Campfire,
-    Stonecutting,
-    Smithing,
-    Brewing,
-}
-
-/// A recipe of [`NativeRecipes`].
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NativeRecipe {
-    /// `minecraft:oak_planks`.
-    pub(crate) id: String,
-    pub(crate) kind: NativeRecipeKind,
-    /// The recipe book's tab (`crafting_building_blocks`, `furnace_food`),
-    /// or "".
-    pub(crate) category: String,
-    /// Recipes the book shows on one button share a group, or "".
-    pub(crate) group: String,
-    /// A shaped recipe's grid: `slots` holds its cells row by row. 0 for
-    /// the other kinds.
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    /// Each slot's stacks, any one of which fits; an empty list is an empty
-    /// cell. Cooking and stonecutting: the input. Smithing: the template,
-    /// the base, the addition. Brewing: the bottle, the reagent.
-    pub(crate) slots: Vec<Vec<NativeRecipeStack>>,
-    /// What it makes; several when that varies (a trim on any armour).
-    pub(crate) results: Vec<NativeRecipeStack>,
-    /// Cooking: game ticks and experience; 0 for the other kinds.
-    pub(crate) cooking_time: u32,
-    pub(crate) experience: f32,
-    /// The recipe book's id for it (one per way the book shows it), as
-    /// `known_recipes` lists them; -1 for the kinds the book doesn't
-    /// show (campfire, stonecutting, smithing, brewing).
-    pub(crate) book_id: i32,
-}
-
-/// An item of [`NativeRecipes::items`].
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NativeItem {
-    /// `minecraft:diamond`, `<mod>:<path>`.
-    pub(crate) id: String,
-    /// In the player's language.
-    pub(crate) name: String,
-    /// Its item tags, without the `#`.
-    pub(crate) tags: Vec<String>,
-}
-
-/// Every item and recipe the game knows (`native_recipes`): `items` in the
-/// registry's order, which each [`NativeRecipeStack::item`] indexes; the
-/// recipes are the book's in its order, then campfire, stonecutting,
-/// smithing and brewing.
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct NativeRecipes {
-    pub(crate) items: Vec<NativeItem>,
-    pub(crate) recipes: Vec<NativeRecipe>,
-}
-
 /// The mappings `mapping` answers for, with the key their default
 /// binding is (none: a mouse button, attack or use).
 const MAPPINGS: [(&str, Option<KeyCode>); 9] = [
@@ -3150,16 +3069,6 @@ impl Game<'_> {
         // until a later close removes the screen.
         self.mod_screen_detached_menu = None;
     }
-    /// A data file of the game's resources, content mods' included
-    /// (`data/mymod/machines.json`), when there is one: what a mod's content
-    /// says, read at runtime. Only relative paths of plain names. API 20.
-    pub(super) fn native_data(&self, path: &str) -> Option<Vec<u8>> {
-        let plain = |p: &str| !p.is_empty() && p != "." && p != ".." && !p.contains('\\');
-        if !path.starts_with("data/") || !path.split('/').all(plain) {
-            return None;
-        }
-        fs::read(self.options.resources.join(path)).ok()
-    }
     pub(super) fn native_block_collision_in(
         &self,
         world: &horizon_client::world::World,
@@ -3198,25 +3107,6 @@ impl Game<'_> {
             dimension: self.dim.id(),
         })
     }
-    /// The frame counter: frames in the last second, the slowest frame and
-    /// the 1% low of the last 5 seconds, in frames per second.
-    pub(super) fn native_frame_rate(&self) -> (u32, u32, u32) {
-        self.frame_reading()
-    }
-    /// Attack and use clicks in the last second.
-    pub(super) fn native_clicks(&mut self) -> (u32, u32) {
-        self.click_reading()
-    }
-    /// A line in chat from the client.
-    pub(super) fn native_chat(&mut self, text: &str) {
-        let focused = self.screen == Screen::Chat;
-        let line = Text::literal(text);
-        let ticks = self.visual_ticks();
-        let atlas = &self.gui.atlas;
-        self.ui
-            .chat
-            .add(atlas, line, None, ChatSource::Client, ticks, focused);
-    }
     /// A native mod's own folder: `horizon-mods/.horizon-mod-data/<id>/`,
     /// where the WebAssembly mod of the same id kept its storage, so a
     /// player's settings carry over. Not created here.
@@ -3239,36 +3129,11 @@ impl Game<'_> {
     pub(super) fn native_config_dir() -> std::io::Result<PathBuf> {
         config_dir(&Self::game_dir())
     }
-    /// Shows these recipes in the panel instead of its items, as many as
-    /// fit a page, under `title` and a back button, with a row of `tabs`
-    /// (each an icon; `tab` is the selected one) between them. At most 4096
-    /// recipes and 64 tabs; no recipes shows the items again. The same title
-    /// and tab again keep the page the player turned to.
-    pub(super) fn native_panel_recipes(
-        &mut self,
-        mod_id: &str,
-        title: &str,
-        tabs: Vec<mod_api::Stack>,
-        tab: u32,
-        views: Vec<NativeRecipeView>,
-    ) {
-        let page = RecipePage::new(title, tabs, tab, views);
-        self.panel.show_recipes(mod_id, page);
-    }
     /// No world is open: a client without a player (the title screen). A
     /// server's `Game` (the server thread, a dedicated server, a LAN host)
     /// has no player of its own, and is always in its world.
     fn outside_world(&self) -> bool {
         self.player.is_none() && self.options.execution_role.is_client()
-    }
-    /// Every item and recipe the game knows, made once (the same for every
-    /// call); none outside a world. They are the window's own (the content
-    /// mods' and vanilla's), with the server's recipes of the types a mod had
-    /// it send (`native_datapack_sync`) in their place; made again when those
-    /// arrive (`native_recipes_received`).
-    pub(super) fn native_recipes(&mut self) -> Option<Arc<NativeRecipes>> {
-        self.player.as_ref()?;
-        self.made_recipes()
     }
 }
 

@@ -1,6 +1,6 @@
 use mod_api::FluidStack;
 
-/// How the panel lays out a recipe of `native_panel_recipes`.
+/// How the panel lays out a recipe of `panel_recipes`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeRecipeLayout {
@@ -17,7 +17,7 @@ pub(crate) enum NativeRecipeLayout {
     Brewing,
 }
 
-/// One result of a recipe the panel shows (`native_panel_recipes`): a slot
+/// One result of a recipe the panel shows (`panel_recipes`): a slot
 /// cycling through `stacks`, one a second, and the chance in percent the recipe
 /// gives it (`Some(25.0)` draws "25%"); `None` gives it every time.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +26,7 @@ pub(crate) struct NativeRecipeResult {
     pub(crate) chance: Option<f32>,
 }
 
-/// A recipe the panel shows (`native_panel_recipes`). Each slot, and each
+/// A recipe the panel shows (`panel_recipes`). Each slot, and each
 /// result, cycles through its stacks, one a second; an empty slot shows
 /// nothing. A crafting recipe has one result and no chance.
 #[derive(Clone, Debug, PartialEq)]

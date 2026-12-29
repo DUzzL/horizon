@@ -736,12 +736,6 @@ pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
     missing
 }
 
-/// [`missing`] for the world in `dir`, from its `level.dat` (or `level.dat_old` when that does
-/// not read). Reads only: nothing in `dir` changes.
-pub fn missing_in(dir: &Path, loaded: &Loaded) -> Vec<MissingMod> {
-    super::read_level_dat(dir).map_or_else(Vec::new, |root| missing(&root, loaded))
-}
-
 /// Every saved mod still loaded, but at another version, by id: a `MissingMod` whose
 /// `current_version` is the one loaded now. A mod no longer loaded is [`missing`]'s, not this
 /// list's, and a world saved before these records has none.

@@ -270,7 +270,13 @@ fn only_the_slow_ticks_samples_are_kept() {
                 tick_end(cpu_ns() - started);
             }
         });
-        let kept: Vec<_> = slow_tick_samples(&records, 50_000_000).collect();
+        let slow: Vec<u64> = records
+            .iter()
+            .filter(|r| r.kind == Kind::Tick && r.value >= 50_000_000)
+            .map(|r| r.ctx.tick)
+            .collect();
+        let mut kept = cpu(&records);
+        kept.retain(|r| slow.contains(&r.ctx.tick));
         ensure(
             cpu(&records).len() > kept.len() + cpu_count(5) as usize,
             || "the fast ticks sampled too".into(),

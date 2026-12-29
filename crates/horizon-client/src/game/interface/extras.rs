@@ -1,13 +1,12 @@
 //! Horizon's extras in the game (`docs/extras.md`); a native mod's minimap
-//! (`native_minimap`: its tiles, image and HUD) and zoom (`native_zoom`) on the camera; clicks
-//! and frame times for mods (`native_clicks`, `native_frame_rate`).
+//! (`native_minimap`: its tiles, image and HUD) and zoom (`native_zoom`) on the camera.
 //! Each hook does nothing while its extra is off and no mod uses it.
 #[path = "extras/reconnect.rs"]
 mod reconnect;
 
 use super::{Dim, Game, Screen};
 use horizon_client::{
-    extras::{Corner, Cps, FpsCounter, fov_target},
+    extras::{Corner, fov_target},
     extras_hud::{self, Corners},
     hud::{HudBatch, MINIMAP_SPRITE},
     minimap::{self, Layer, Minimap, View, place_markers},
@@ -17,10 +16,8 @@ use winit::event::MouseButton;
 
 #[derive(Default)]
 pub(super) struct ExtrasState {
-    fps: FpsCounter,
-    /// Left and right mouse buttons: held, and their clicks.
+    /// Left and right mouse buttons: held.
     mouse: [bool; 2],
-    cps: [Cps; 2],
     minimap: Minimap,
     /// The dimension the minimap's tiles belong to.
     minimap_dim: Option<Dim>,
@@ -52,10 +49,7 @@ impl Game<'_> {
         );
     }
 
-    fn extras_now(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
-    }
-    /// Mouse buttons while playing, for mods' clicks.
+    /// Mouse buttons while playing, for mods.
     pub(super) fn extras_mouse(&mut self, button: MouseButton, pressed: bool) {
         let i = match button {
             MouseButton::Left => 0,
@@ -63,11 +57,6 @@ impl Game<'_> {
             _ => return,
         };
         self.extras.mouse[i] = pressed;
-        // For mods (`input.clicks-per-second`, `native_clicks`).
-        if pressed {
-            let now = self.extras_now();
-            self.extras.cps[i].click(now);
-        }
     }
     /// Once per frame: the frame's time, and keys let go behind screens.
     pub(super) fn extras_frame(&mut self, elapsed: Duration) {
@@ -79,9 +68,6 @@ impl Game<'_> {
         }
         self.sync_reconnect_setting();
         self.update_minimap();
-        // For mods (`render.frame-stats`, `native_frame_rate`).
-        let now = self.extras_now();
-        self.extras.fps.record(now, elapsed.as_secs_f32() * 1000.0);
         let (world_partial_tick, partial_tick) = self.frame_partial_ticks();
         self.extras.frame_partial_ticks = Some((world_partial_tick, partial_tick));
         self.native_render_frame_pre(elapsed, world_partial_tick, partial_tick);
@@ -90,17 +76,6 @@ impl Game<'_> {
         self.apply_mod_particle_clear();
         self.pvp_frame();
         self.recipes_received_now();
-    }
-    /// The frame counter for mods: fps, min, 1% low.
-    pub(super) fn frame_reading(&self) -> (u32, u32, u32) {
-        let r = self.extras.fps.reading();
-        (r.fps, r.min, r.low)
-    }
-    /// Attack and use clicks in the last second.
-    pub(super) fn click_reading(&mut self) -> (u32, u32) {
-        let now = self.extras_now();
-        let [l, r] = &mut self.extras.cps;
-        (l.per_second(now) as u32, r.per_second(now) as u32)
     }
     /// Whether the attack and use buttons are held.
     pub(super) fn mouse_held(&self) -> [bool; 2] {

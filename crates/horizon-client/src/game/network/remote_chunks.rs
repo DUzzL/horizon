@@ -14,7 +14,7 @@ use horizon_core::paletted::{PalettedContainer, Strategy, storage_len};
 use horizon_mod_runtime::attachments::Holder;
 use horizon_protocol::{
     buf::{Reader, bit},
-    chunk::{LightData, Paletted, SectionLight, storage_get},
+    chunk::{LightData, SectionLight, storage_get},
     packets::play::{self, Clientbound as C},
     registry::DimensionType,
 };
@@ -744,42 +744,6 @@ impl ChunkFormat {
         // are the same.
         horizon_client::lan::handoff::take(&mut chunk);
         Ok(chunk)
-    }
-
-    /// The dimension's sections' biome containers (in the server's
-    /// registry) into the column's sections. Sections outside the
-    /// dimension's range take its nearest biomes (the column's top or bottom
-    /// cell layer repeated).
-    #[allow(dead_code)]
-    fn put_biomes(&self, chunk: &mut Chunk, biomes: &[&Paletted]) {
-        if biomes.is_empty() {
-            return;
-        }
-        let offset = (self.min_y - self.column.min_y()).div_euclid(16);
-        // Biome table index per quart cell of the dimension's own sections.
-        let biome_cells: Vec<[u32; 64]> = biomes
-            .iter()
-            .map(|b| {
-                std::array::from_fn(|j| {
-                    u32::from(self.biome_map.get(b.get(j) as usize).copied().unwrap_or(0))
-                })
-            })
-            .collect();
-        let last = biome_cells.len() - 1;
-        for si in 0..self.column.sections() as i32 {
-            let i = si - offset;
-            let cells = if (0..biome_cells.len() as i32).contains(&i) {
-                biome_cells[i as usize]
-            } else {
-                let (edge, layer) = if i < 0 { (0, 0) } else { (last, 3) };
-                std::array::from_fn(|j| biome_cells[edge][layer * 16 + j % 16])
-            };
-            let mut container = PalettedContainer::from_values(BIOME_STRATEGY, &cells);
-            if let Some(v) = container.uniform() {
-                container = PalettedContainer::new(BIOME_STRATEGY, v);
-            }
-            Arc::make_mut(&mut chunk.sections[si as usize]).biomes = container;
-        }
     }
 
     /// `LevelChunk.replaceBiomes`: each of the dimension's sections reads

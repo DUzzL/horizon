@@ -2586,17 +2586,6 @@ impl Remote {
         let uuid = *self.level_players.get(&id)?;
         Some((uuid, self.level_player_names.get(&id).map(String::as_str)))
     }
-    /// `ClientPacketListener.getSeenPlayers`: the player-info entries of the
-    /// players this connection has seen, without this client's own profile.
-    /// 26.4's pause menu no longer reads it (other players is gated on the
-    /// multiplayer server instead); the seen set stays for its tests.
-    #[allow(dead_code)]
-    pub(super) fn seen_players_other_than_self(&self) -> usize {
-        self.seen_players
-            .iter()
-            .filter(|id| **id != self.profile)
-            .count()
-    }
     /// The services' profile-property keys when they have settled, else
     /// `None`: while pending or missing, no remote `textures` property
     /// verifies — authlib's empty key set makes every signature invalid,

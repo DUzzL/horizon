@@ -1008,14 +1008,6 @@ impl Levels {
             .collect()
     }
 
-    /// The forced chunks of every level not in place, released.
-    #[allow(dead_code)]
-    pub(super) fn release_parked_forced_chunks(&mut self) {
-        for level in self.parked.values_mut() {
-            level.streaming.clear_forced();
-        }
-    }
-
     /// The levels that are not in place, by dimension.
     pub(super) fn parked_dims(&self) -> Vec<Dim> {
         self.parked.keys().copied().collect()
@@ -2660,16 +2652,6 @@ impl Game<'_> {
 
     /// Save every parked level (`MinecraftServer.saveAllChunks`); the level
     /// in place is the caller's to save.
-    #[allow(dead_code)]
-    pub(super) fn save_parked_levels(
-        &mut self,
-        wait: bool,
-        publish_provenance: bool,
-        notify_regions: bool,
-    ) -> Result<()> {
-        self.save_parked_levels_inner(wait, publish_provenance, notify_regions, false)
-    }
-
     pub(super) fn save_parked_levels_inner(
         &mut self,
         wait: bool,

@@ -902,6 +902,7 @@ impl SaveDir {
         self.outstanding.chunks.load(Ordering::Acquire)
     }
     /// Whether `key` currently has an in-flight (or failed) `Folder::Region` write pending.
+    #[cfg(test)]
     pub fn has_pending_region_write(&self, key: (i32, i32)) -> bool {
         self.pending
             .lock()
