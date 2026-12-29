@@ -1,6 +1,6 @@
 # Horizon documentation
 
-To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. What is being done now and next, the work board and how to help: [the hub](https://playhorizon.dev/hub) ([ROADMAP.md](../ROADMAP.md), [roadmap/README.md](../roadmap/README.md) for keeping it current).
+To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. See [Contributing](../CONTRIBUTING.md) to report bugs, suggest changes or pick a task.
 
 ## Start here and workflow
 
@@ -25,7 +25,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Graphics](graphics.md): the graphics settings screen (pages, search, descriptions), the graphics benchmark and what it measured.
 - [HDR and render passes](hdr-passes.md): what a pass on the world's picture (upscaling, anti-aliasing, frame generation, post effects, captures) keeps so HDR works, and how to check it.
 - [Controllers](controllers.md): playing with PlayStation, Xbox and Nintendo Switch Pro controllers, Steam Deck built-in controls, analog movement, and the input layer.
-- [Extras](extras.md): optional zoom, minimap, FPS and keystroke overlays, dynamic lights and auto-reconnect, all off by default.
+- [Extras](extras.md): optional built-in features such as dynamic lights and auto-reconnect, and the features moved to official mods.
 - [PvP & HUD](pvp.md): optional client settings for PvP players (custom crosshair, block outline, hit colour, HUD widgets), fair-play boundaries, and why each is off by default.
 - [Cosmetics](cosmetics.md): optional Horizon-only cosmetics, emotes and badges: rules, service protocol and settings.
 - [Play with Friends](play-with-friends.md): invite codes, encrypted tunnels and the relay for sharing a local world without port forwarding.
@@ -91,7 +91,6 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 
 ## Parity
 
-- [Horizon status](status.md): player-visible gaps open and the subsystem-by-subsystem harness score table.
 - [Parity workflow](parity-workflow.md): `tools/parity.py`, the gate, other machines, merging.
 - [Shared state dump](shared-state-dump.md): per-tick JSONL both vanilla (test agent) and Horizon (state-digest build) write, the diff between them, and scripted sessions run on both servers.
 - [RNG tape](rng-tape.md): vanilla random draws recorded per source per tick, replayed into Horizon to separate RNG drift from logic divergence.

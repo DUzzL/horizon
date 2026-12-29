@@ -3163,6 +3163,7 @@ fn a_late_border_proto_cannot_replace_a_finished_chunk_until_deleted() {
         entities: Vec::new(),
         noise_biomes: None,
         retrogen: None,
+        terrain_pending: false,
     };
     let full = Arc::new(Chunk::empty(-1, -33));
     save.save_later(&[full], assets.registry, &biomes).unwrap();
@@ -6523,7 +6524,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     );
     // A 1.20.1 Nether chunk: upgraded it has no `blending_data` (only Overworld
     // chunks blend) and the current DataVersion, so only the saved record says
-    // it is older than blending (4997), as `IOWorker.isOldChunk` reads it.
+    // it is older than 5122, as `IOWorker.isOldChunk` reads it.
     write_old_record(
         &nether,
         "region",
@@ -6564,6 +6565,17 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     assert!(!nether.is_old_chunk(1, 0));
     assert!(!nether.is_old_chunk(2, 0));
     assert_eq!(nether.old_chunk_bits(0, 0)[0] & 0b110, 0);
+    // `IOWorker.isOldChunk`'s cutoff is 5122: a 26.3 chunk (5023) is old under any level.dat.
+    for (version, old) in [(5023, true), (5121, true), (5122, false)] {
+        write_old_record(
+            &nether,
+            "region",
+            Tag::compound([("DataVersion", Tag::Int(version))]),
+        );
+        // Opened anew: the level remembers which chunks it found old.
+        let reopened = SaveDir::new(nether.root.clone(), LevelShape::NETHER);
+        assert_eq!(reopened.is_old_chunk(0, 0), old, "{version}");
+    }
     // A POI record of before 1.14.4 (no DataVersion, read as 1945): its
     // sections at the root, which 1946 moved under `Sections`.
     let overworld = SaveDir::new(
@@ -8053,6 +8065,45 @@ fn saved_starts_are_the_whole_records() {
         .unwrap()
         .insert((Folder::Region, 1, 0), (1, pending));
     assert_eq!(save.saved_starts(1, 0).map(|starts| starts.len()), Some(1));
+}
+
+#[test]
+fn an_upgrade_that_does_not_list_features_keeps_the_saved_ones() {
+    use super::*;
+    let directory = tempfile::tempdir().unwrap();
+    let biomes = directory.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&biomes).unwrap();
+    fs::write(biomes.join("plains.json"), "{}").unwrap();
+    let biomes = Biomes::load_for_server(
+        &horizon_assets::resource_source::ResourceRoot::directory(directory.path().to_owned()),
+    )
+    .unwrap();
+    let (registry, _) = BlockRegistry::from_facts_json_bytes(
+        br#"{"states":[["minecraft:air",true,false,"",{"id":"minecraft:air"}]],"defaults":{"minecraft:air":0}}"#,
+    )
+    .unwrap();
+    for (target, rerun, decorated) in [
+        (
+            "full",
+            r#""minecraft:biomes","minecraft:initialize_light""#,
+            true,
+        ),
+        ("full", r#""minecraft:biomes","minecraft:features""#, false),
+        ("terrain", r#""minecraft:biomes""#, false),
+    ] {
+        let tag = horizon_core::nbt::parse_snbt(&format!(
+            r#"{{xPos:0,zPos:0,sections:[],status:"minecraft:noise_biomes",retrogen:{{target_status:"minecraft:{target}",statuses_to_rerun:[{rerun}]}}}}"#,
+        ))
+        .unwrap()
+        .0;
+        let root = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        let proto = decode_proto(&root, &registry, &biomes, None, ColumnLayout::VANILLA)
+            .expect("resumable");
+        assert_eq!(proto.decorated, decorated, "{target}: {rerun}");
+    }
 }
 
 #[test]
