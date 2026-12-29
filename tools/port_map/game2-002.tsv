@@ -59,7 +59,7 @@ Creeper.spawnLingeringCloud	port	crates/horizon-client/src/mobs/hostile.rs::cree
 ElderGuardian.createAttributes	skip:data		attribute defaults come from data tables
 Enderman.registerGoals	port	crates/horizon-client/src/mobs/enderman.rs::register	gap: minor: no anger-reset target goal (priority 4)
 Enderman.createAttributes	skip:data		attribute defaults come from data tables
-Enderman.setTarget	inline	crates/horizon-client/src/mobs/enderman.rs::custom_server_ai_step	the creepy flag is set per tick there; the attack speed boost is attacking_speed
+Enderman.setTarget	inline	crates/horizon-client/src/mobs/enderman.rs::custom_server_ai_step	the creepy flag is set per tick there; the attack speed boost is Mob::set_target (mobs/target.rs)
 Enderman.defineSynchedData	skip:other		carried block, creepy and stared-at state are Mob extra fields
 Enderman.playStareSound	inline	crates/horizon-client/src/mobs/enderman.rs::LookForPlayer::tick	gap: minor: the 400-tick throttle of the stare sound is not seen
 Enderman.onSyncedDataUpdated	skip:other		client sync hook; the stare sound is played server-side from LookForPlayer

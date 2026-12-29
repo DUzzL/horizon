@@ -55,7 +55,7 @@ fn a_mods_frame_rate_takes_the_games_place() {
         (None, 30),
     ] {
         let seen = with_limiter(answer, |game| {
-            assert_eq!(game.framerate_limit(), expected);
+            assert_eq!(game.frame_limit_answer(), expected);
         });
         assert_eq!(seen, [30]);
     }
@@ -80,7 +80,7 @@ fn a_mods_frame_rate_takes_the_games_place() {
     // A scripted frame-count run exits after counting rendered frames, so a `0` answer must
     // not skip rendering there or the run would never reach its count.
     let seen = with_limiter(Some(0), |game| {
-        assert_eq!(game.framerate_limit(), 0);
+        assert_eq!(game.frame_limit_answer(), 0);
         assert!(game.skips_render(0));
         game.options.frames = Some(10);
         assert!(!game.skips_render(0));

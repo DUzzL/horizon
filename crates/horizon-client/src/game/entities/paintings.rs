@@ -246,21 +246,6 @@ impl PaintingVariants {
         let id = horizon_client::save::text(stack.data()?.other("minecraft:painting/variant"))?;
         self.get(&horizon_world::datafix::dynamic::namespaced(&id))
     }
-    /// The largest `#minecraft:placeable` variants that satisfy `fits` (`Painting.create`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn placeable_candidates(&self, mut fits: impl FnMut(&Variant) -> bool) -> Vec<Variant> {
-        let mut fitting: Vec<Variant> = self
-            .placeable
-            .iter()
-            .filter_map(|id| self.get(id))
-            .filter(|v| fits(v))
-            .cloned()
-            .collect();
-        if let Some(largest) = fitting.iter().map(|v| v.width * v.height).max() {
-            fitting.retain(|v| v.width * v.height >= largest);
-        }
-        fitting
-    }
     /// `VariantUtils.readVariant` then `Painting.defineSynchedData`'s
     /// `VariantUtils.getAny`: a saved id that does not resolve, or none at all,
     /// leaves the registry's first variant in place. `Identifier.CODEC` reads a
@@ -978,9 +963,6 @@ mod tests {
         assert!(loaded.get("minecraft:kebab").is_some());
         let placeable: Vec<&str> = loaded.placeable.iter().map(AsRef::as_ref).collect();
         assert_eq!(placeable, vec!["demo:mural"]);
-        let picked = loaded.placeable_candidates(|_| true);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(&*picked[0].id, "demo:mural");
 
         // Higher-priority pack overrides variant dimensions and appends to placeable.
         let pack_b = packs_dir.join("b_override");
@@ -1017,9 +999,6 @@ mod tests {
         assert!(vanilla.get("demo:mural").is_none());
         let placeable: Vec<&str> = vanilla.placeable.iter().map(AsRef::as_ref).collect();
         assert_eq!(placeable, vec!["minecraft:kebab"]);
-        let picked = vanilla.placeable_candidates(|_| true);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(&*picked[0].id, "minecraft:kebab");
     }
 
     #[test]

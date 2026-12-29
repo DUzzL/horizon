@@ -573,6 +573,7 @@ fn fox_enderman_and_zombified_piglin_take_targets_with_their_side_effects() {
 
         // Enderman.setTarget: the open mouth, targetChangeTime and the
         // attack speed modifier follow the target.
+        let walking = state(game, 13).movement_speed();
         let enderman_state = game.mobs.iter_mut().find(|m| m.id == 13).unwrap();
         enderman_state.age = 1234;
         enderman_state.extra.flag2 = true;
@@ -591,7 +592,6 @@ fn fox_enderman_and_zombified_piglin_take_targets_with_their_side_effects() {
         let m = state(game, 13);
         assert!(m.extra.flag, "DATA_CREEPY");
         assert_eq!(m.extra.counter, 1234, "targetChangeTime");
-        assert!(mobs::enderman::attacking_speed(&m) > 0.0);
         assert!(m.extra.flag2, "retargeting preserves DATA_STARED_AT");
         assert!(m.movement_speed() > f64::from(0.3f32));
         assert!(enderman.set_target(game, None));
@@ -599,7 +599,7 @@ fn fox_enderman_and_zombified_piglin_take_targets_with_their_side_effects() {
         assert!(!m.extra.flag);
         assert_eq!(m.extra.counter, 0);
         assert!(!m.extra.flag2, "clearing resets DATA_STARED_AT");
-        assert_eq!(mobs::enderman::attacking_speed(&m), 0.0);
+        assert_eq!(m.movement_speed(), walking);
 
         // ZombifiedPiglin.setTarget samples both delays immediately;
         // changing a nonempty target does not resample either.

@@ -1097,23 +1097,9 @@ impl PlayerMotion {
                     .any(|m| m.id() == "minecraft:sprinting")
             })
     }
-    /// Local input sprint phase (`LocalPlayer.aiStep`'s sprint decisions).
-    /// Vehicle bindings remain separate; hunger, flight, water, collision, the
-    /// item in use and blindness use this actor's actual state.
-    pub fn sprint_input_tick(&mut self, keys: crate::sprint::Keys) -> Result<()> {
-        self.sprint_input_tick_with_window(keys, 7)
-    }
-    /// The same phase with Java's `Options.sprintWindow` value.
-    pub fn sprint_input_tick_with_window(
-        &mut self,
-        keys: crate::sprint::Keys,
-        sprint_window: i32,
-    ) -> Result<()> {
-        let conditions = self.sprint_conditions();
-        self.run_sprint_tick(keys, conditions, sprint_window)
-    }
-    /// The same phase for a passenger: `LocalPlayer.isSprintingPossible` asks the
-    /// vehicle's `canSprint` and this client's authority there, not food.
+    /// Local input sprint phase (`LocalPlayer.aiStep`'s sprint decisions) for a
+    /// passenger: `LocalPlayer.isSprintingPossible` asks the vehicle's `canSprint` and
+    /// this client's authority there, not food.
     pub fn sprint_input_tick_riding(
         &mut self,
         keys: crate::sprint::Keys,

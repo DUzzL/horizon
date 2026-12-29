@@ -197,23 +197,6 @@ fn teleport_towards(
     let z = m.position.z + (m.random.next_double() - 0.5) * 8.0 - d[2] * 16.0;
     teleport_to(m, w, x, y, z, events)
 }
-/// `Enderman.SPEED_MODIFIER_ATTACKING` is held in the movement attribute map.
-pub fn attacking_speed(m: &Mob) -> f64 {
-    m.extra
-        .attributes
-        .as_ref()
-        .and_then(|attributes| {
-            attributes
-                .transient
-                .iter()
-                .chain(attributes.modifiers.iter())
-                .find(|modifier| {
-                    modifier.attr == super::finalize::Attr::MovementSpeed
-                        && modifier.id == "minecraft:attacking"
-                })
-        })
-        .map_or(0.0, |modifier| modifier.amount)
-}
 /// `Enderman.playStareSound`: the client throttles the local sound to one
 /// every 400 entity ticks, including a silent attempt.
 pub fn stare_sound(m: &mut Mob) -> Option<[f64; 3]> {

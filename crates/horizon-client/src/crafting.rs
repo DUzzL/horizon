@@ -1444,7 +1444,7 @@ pub struct Recipes {
     /// The first cooking recipe of each kind taking each item, built at the
     /// first lookup (furnaces look theirs up every tick).
     cook_index: std::sync::OnceLock<CookIndex>,
-    /// What mods added to the recipe property sets this load (`property_set`).
+    /// What mods added to the recipe property sets this load.
     property_additions: PropertyAdditions,
 }
 type CookIndex = HashMap<String, crate::fast_hash::FxHashMap<String, Vec<usize>>>;
@@ -2578,10 +2578,6 @@ impl Recipes {
     pub fn custom_property_sets(&self) -> impl Iterator<Item = (&str, &HashSet<String>)> {
         self.property_additions.custom()
     }
-    /// What mods added to the property set `key` (`furnace_input`).
-    pub fn property_set(&self, key: &str) -> Option<&HashSet<String>> {
-        self.property_additions.get(key)
-    }
     /// Whether a furnace of recipe type `kind` (`minecraft:smelting`) takes
     /// `input` (`RecipePropertySet.test`): a recipe of that type names it, or
     /// a mod added it to the kind's input set.
@@ -3023,7 +3019,7 @@ pub(crate) mod tests {
             let root = std::env::temp_dir();
             let recipes =
                 Recipes::from_resolved(&root, &items, &PackOverlay::NONE, &sources).unwrap();
-            let stations = crate::stations::StationRecipes::from_sources(&root, &items, &sources);
+            let stations = crate::stations::StationRecipes::from_sources(&items, &sources);
             let cuts = &recipes.by_type["minecraft:stonecutting"];
             assert_eq!(cuts.len(), 1);
             let Some(crate::crafting::RecipeRule::Stonecutting { input, result }) = &cuts[0].rule

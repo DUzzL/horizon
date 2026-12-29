@@ -81,10 +81,6 @@ impl VillageSiege {
             self.set_up = false;
         }
     }
-    /// The spot is chosen: this region runs the siege.
-    pub fn is_set_up(&self) -> bool {
-        self.set_up
-    }
     /// A region that lost the claim on the night drops what its failed setup chose.
     pub fn abandon(&mut self) {
         self.tonight = false;

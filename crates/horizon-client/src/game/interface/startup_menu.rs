@@ -381,7 +381,7 @@ impl StartupMenu {
         }
     }
 
-    /// `Screen.keyPressed` on the title screens: the action a key starts (Enter confirms, see `confirm_key` in title.rs).
+    /// `Screen.keyPressed` on the title screens: the action a key starts (Enter confirms, see `confirm_key_size` in title.rs).
     fn title_key(&mut self, event: &KeyEvent, viewport: (f32, f32)) -> Action {
         let shortcut = self.shortcut(event);
         self.title_key_code(

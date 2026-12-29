@@ -16,7 +16,7 @@ mod grindstone_part_tests;
 mod models;
 pub use models::{AnvilResult, EnchantmentRow};
 use serde_json::Value;
-use std::{collections::HashSet, fs, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 /// Everything the workstation menus read, loaded once with the resources.
 #[derive(Clone)]
@@ -57,7 +57,7 @@ impl StationData {
     ) -> Self {
         Self {
             enchantments: std::sync::Arc::clone(&items.enchantments),
-            recipes: StationRecipes::from_sources(root, items, sources),
+            recipes: StationRecipes::from_sources(items, sources),
             brewing: {
                 // The stand brews from the same resolved files as the typed
                 // snapshots, so a mod kind's load answer and component rules
@@ -707,15 +707,6 @@ pub fn grindstone_xp_roll(amount: i32, random: &mut LegacyRandom) -> u32 {
         0
     }
 }
-/// Experience from the grindstone result slot's `getExperienceAmount`.
-pub fn grindstone_experience(
-    e: &Enchantments,
-    random: &mut LegacyRandom,
-    input: Option<&ItemStack>,
-    additional: Option<&ItemStack>,
-) -> u32 {
-    grindstone_xp_roll(grindstone_xp_base(e, input, additional), random)
-}
 
 // ---------------------------------------------------------------- smithing & stonecutting
 
@@ -882,8 +873,6 @@ pub struct StationRecipes {
     pub smithing: Vec<Smithing>,
     /// Sorted by recipe id, the registry order vanilla lists them in.
     pub stonecutting: Vec<Stonecutting>,
-    /// `trim_material` registry: id -> (asset name, description).
-    pub trim_materials: Vec<(String, String)>,
     /// What mods added to the smithing slots' property sets (template, base,
     /// addition).
     smithing_additions: [HashSet<String>; 3],
@@ -899,14 +888,10 @@ impl StationRecipes {
         context: &horizon_world::native_load_context::LoadContext,
     ) -> Self {
         let sources = crate::crafting::ResolvedSources::load_or_empty(root, overlay, context);
-        Self::from_sources(root, items, &sources)
+        Self::from_sources(items, &sources)
     }
     /// The station tables of `sources`, the recipes one load resolved.
-    pub fn from_sources(
-        root: &Path,
-        items: &Items,
-        sources: &crate::crafting::ResolvedSources,
-    ) -> Self {
+    pub fn from_sources(items: &Items, sources: &crate::crafting::ResolvedSources) -> Self {
         let mut smithing = Vec::new();
         let mut stonecutting = Vec::new();
         for recipe in sources.station_recipes(items).iter().flatten() {
@@ -920,31 +905,6 @@ impl StationRecipes {
                 ParsedStationRecipe::Brewing { .. } => {}
             }
         }
-        let mut trim_materials = Vec::new();
-        let mut tm: Vec<_> = fs::read_dir(root.join("data/minecraft/trim_material"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        tm.sort();
-        for p in tm {
-            if let Ok(bytes) = fs::read(&p)
-                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-            {
-                let id = format!(
-                    "minecraft:{}",
-                    p.file_stem().and_then(|s| s.to_str()).unwrap_or("")
-                );
-                trim_materials.push((
-                    id,
-                    v["description"]["translate"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
-                ));
-            }
-        }
         let added = |key| {
             sources
                 .property_additions
@@ -955,7 +915,6 @@ impl StationRecipes {
         Self {
             smithing,
             stonecutting,
-            trim_materials,
             item_limits: items
                 .items
                 .iter()
@@ -1204,6 +1163,7 @@ mod tests {
     // The menu tests run without mods so every part keeps vanilla's answer.
     use crate::test_resources::server_loop_context as context;
     use horizon_core::nbt::Tag;
+    use std::fs;
 
     fn sword(ench: &[(&str, u32)]) -> ItemStack {
         let mut s = ItemStack::new("minecraft:diamond_sword", 1);
@@ -2204,7 +2164,7 @@ mod tests {
         assert!(grindstone_result(context(), &e, &items, Some(&sword(&[])), None).is_none());
         let mut r = LegacyRandom::new(5);
         // min cost of Sharpness III = 23; ceil(23/2)=12 -> 12..23.
-        let xp = grindstone_experience(&e, &mut r, Some(&s), None);
+        let xp = grindstone_xp_roll(grindstone_xp_base(&e, Some(&s), None), &mut r);
         assert!((12..24).contains(&xp));
     }
     /// Grindstone: `ItemStack.matches` compares the component patch, so an

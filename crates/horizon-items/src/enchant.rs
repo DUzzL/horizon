@@ -993,16 +993,6 @@ impl Enchantments {
 
     // ---- Enchanting table (EnchantmentHelper) ----
 
-    /// `EnchantmentHelper.getEnchantmentCost`.
-    pub fn enchantment_cost<R: RandomSource>(
-        &self,
-        random: &mut R,
-        slot: usize,
-        bookcases: i32,
-        item: &str,
-    ) -> i32 {
-        self.enchantment_cost_with(random, slot, bookcases, self.enchantable(item))
-    }
     /// `EnchantmentHelper.getEnchantmentCost` for a stack's own `ENCHANTABLE`.
     pub fn enchantment_cost_of<R: RandomSource>(
         &self,
@@ -2880,15 +2870,15 @@ pub mod tests {
     #[test]
     fn enchanting_cost_matches_vanilla_formula() {
         let e = sample();
+        let sword = ItemStack::new("minecraft:diamond_sword", 1);
+        let stick = ItemStack::new("minecraft:stick", 1);
         // Replays EnchantmentHelper.getEnchantmentCost draws by hand.
         for seed in [0i64, 1, 42, -7, 123456] {
             for bookcases in [0, 5, 15, 20] {
                 let mut a = LegacyRandom::new(seed);
                 let mut b = LegacyRandom::new(seed);
                 let costs: Vec<i32> = (0..3)
-                    .map(|slot| {
-                        e.enchantment_cost(&mut a, slot, bookcases, "minecraft:diamond_sword")
-                    })
+                    .map(|slot| e.enchantment_cost_of(&mut a, slot, bookcases, &sword))
                     .collect();
                 let bc = bookcases.min(15);
                 let expect: Vec<i32> = (0..3)
@@ -2909,7 +2899,7 @@ pub mod tests {
             }
         }
         assert_eq!(
-            e.enchantment_cost(&mut LegacyRandom::new(0), 0, 15, "minecraft:stick"),
+            e.enchantment_cost_of(&mut LegacyRandom::new(0), 0, 15, &stick),
             0
         );
     }

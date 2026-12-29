@@ -4015,13 +4015,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             crate::widgets::narrate_now();
         }
     }
-    /// `CreateWorldScreen.keyPressed`, `DirectJoinServerScreen.keyPressed` and
-    /// `WorldListEntry.keyPressed` on Enter (Space too on the list): Create New
-    /// World creates, a rename saves, Direct Connection joins, the selected
-    /// world joins.
-    pub fn confirm_key(&mut self) -> Action {
-        self.confirm_key_size((854.0, 480.0)).0
-    }
     fn realms_outcome(&mut self, outcome: crate::realms::Outcome) -> Action {
         match outcome {
             crate::realms::Outcome::Back => {
@@ -4104,7 +4097,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             .flatten()
     }
 
-    /// `confirm_key` with actual viewport size for button geometry lookup.
+    /// `CreateWorldScreen.keyPressed`, `DirectJoinServerScreen.keyPressed` and
+    /// `WorldListEntry.keyPressed` on Enter (Space too on the list): Create New
+    /// World creates, a rename saves, Direct Connection joins, the selected
+    /// world joins. `size` is the viewport, for button geometry lookup.
     /// Returns the triggered action and whether a UI button click sound should play.
     pub fn confirm_key_size(&mut self, size: (f32, f32)) -> (Action, bool) {
         self.remember_direct_address();

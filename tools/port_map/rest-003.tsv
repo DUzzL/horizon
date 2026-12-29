@@ -50,13 +50,13 @@ DeltaTracker.Timer.pause	port	crates/horizon-client/src/clock.rs::Timer::update_
 DeltaTracker.Timer.unPause	port	crates/horizon-client/src/clock.rs::Timer::update_pause_state	residual restored on resume
 GameNarrator	home	crates/horizon-narrator/src/lib.rs,crates/horizon-client/src/game/interface/narrator.rs	the struct with its say_* methods in lib.rs; the game-side glue (start, option sync, Ctrl+B, the toast) in game/interface/narrator.rs
 HotbarManager.get	port	crates/horizon-client/src/hotbar.rs::load	file loaded when the creative hotbar opens (creative_hotbar.rs)
-KeyMapping.forAllKeyMappings	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::mappings_for	one key drives every mapping bound to it
+KeyMapping.forAllKeyMappings	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::translated_mappings	one key drives every mapping bound to it
 KeyMapping.setAll	port	crates/horizon-client/src/game.rs::handle_window_event_inner	WindowEvent::Focused(false) drops every held key and mouse button, so nothing sticks across alt-tab; ModifiersChanged reconciles the rest
-KeyMapping.resetMapping	skip:other		no lookup table to rebuild; mappings_for reads the current keys
+KeyMapping.resetMapping	skip:other		no lookup table to rebuild; translated_mappings reads the current keys
 KeyMapping.compareTo	skip:ui		controls list order is the MAPPINGS table order in keybinds.rs
 KeyMapping.createNameSupplier	skip:ui		key label supplier
-KeyMapping.matches	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::mappings_for	keyboard key to mapping
-KeyMapping.matchesMouse	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::mappings_for	mouse buttons bound by name
+KeyMapping.matches	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::translate_all	keyboard key to mapping
+KeyMapping.matchesMouse	port	crates/horizon-client-input/src/keybinds.rs::KeyBinds::translate_mouse_all	mouse buttons bound by name
 KeyMapping.registerMapping	skip:java		mapping table registration
 KeyMapping.Category.register	skip:data		category registry
 KeyboardHandler.handleChunkDebugKeys	missing		minor: F3+E, F, L, M, O, U, V, W do nothing (section paths, fog, smart cull, multi-draw, octree, frustum, section visibility, wireframe); no keybinds exist for them

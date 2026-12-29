@@ -1094,3 +1094,14 @@ horizon_client::game::transactions::entities::EntityJournal::bolts  kind=field  
 horizon_client::game::transactions::entities::EntityJournal::mark  kind=field  #30542
 horizon_client::game::transactions::entities::EntityJournal::potions  kind=field  #30542
 horizon_client::game::transactions::entities::Game<'_>::discard_joined_since  kind=method  #30542
+# Nothing called these, or only their own test did.
+horizon_client::game::commands::Game<'_>::item_matches  kind=method  #31306
+horizon_client::game::commands::Game<'_>::set_game_mode  kind=method  #31306
+horizon_client::game::commands::Game<'_>::stack_component_present  kind=method  #31306
+horizon_client::game::commands::item_predicate::stack_component_present  kind=fn  #31306
+horizon_client::game::creatures::biome_facts::biome_facts_in  kind=fn  #31306
+horizon_client::game::entity::Game<'_>::empty_entity_save_details  kind=method  #31306
+horizon_client::game::item_draw::use_duration  kind=fn  #31306
+horizon_client::game::options::Game<'_>::framerate_limit  kind=method  #31306
+horizon_client::game::paintings::PaintingVariants::placeable_candidates  kind=method  #31306
+horizon_client::game::screen_build::ScreenBuild::cancelled  kind=field  #31306

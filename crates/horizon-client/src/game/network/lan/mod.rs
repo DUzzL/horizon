@@ -9,8 +9,6 @@ mod event_timings;
 mod game_mode;
 #[cfg(test)]
 mod game_rule_sync_tests;
-#[cfg(test)]
-mod level_event_targets;
 mod mob_metadata;
 mod mob_states;
 pub(super) mod publish_message;
@@ -4746,9 +4744,6 @@ fn equipment_slot_name(slot: horizon_core::equipment_slot::EquipmentSlot) -> &'s
     }
 }
 
-#[cfg(test)]
-use level_event_targets::level_event_except;
-
 /// `HumanoidArm.BY_ID`: 1 is right, anything else (including 0) is left.
 pub(in crate::game) fn main_hand(id: i32) -> mod_api::MainHand {
     if id == 1 {
@@ -5795,17 +5790,6 @@ mod tests {
         assert_eq!(living_flags(None, true), 4);
         assert_eq!(living_flags(Some((0, 12)), true), 5);
         assert_eq!(living_flags(Some((OFFHAND_SLOT, 12)), true), 7);
-    }
-
-    /// `ComposterBlock.useItemOn` calls `levelEvent(1500, pos, data)`, the
-    /// null-source overload, so the player who filled it still receives
-    /// `handleFill`. `Block.playerWillDestroy`'s 2001 names that player.
-    #[test]
-    fn the_composter_fill_reaches_the_player_who_filled_it() {
-        let actor = Some(4);
-        assert_eq!(super::level_event_except(1500, actor, false), None);
-        assert_eq!(super::level_event_except(2001, actor, false), actor);
-        assert_eq!(super::level_event_except(2001, actor, true), None);
     }
 
     /// The names a mod matches on for a broken item's slot (a contract).

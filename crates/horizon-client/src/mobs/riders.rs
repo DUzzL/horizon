@@ -398,15 +398,6 @@ pub fn riding_target<L: super::mob_slot::MobSlots + ?Sized>(
 /// (`positionRider`) before it handles events, so the event keeps where the
 /// mob stood when it boarded. Returns the index after the event: one past it
 /// when kept, the same when removed.
-pub fn start_riding_event(
-    mobs: &mut JoinList<Mob>,
-    events: &mut Vec<super::MobEvent>,
-    i: usize,
-    rider: u32,
-    vehicle: u32,
-) -> usize {
-    start_riding_event_slots(mobs, events, i, rider, vehicle)
-}
 pub fn start_riding_event_slots<L: super::mob_slot::MobSlots + ?Sized>(
     mobs: &mut L,
     events: &mut Vec<super::MobEvent>,

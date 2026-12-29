@@ -98,14 +98,6 @@ impl CameraTrack {
         }
     }
 
-    /// Remove a keyframe near `time_ms` within `tolerance_ms`.
-    pub fn remove_near(&mut self, time_ms: u32, tolerance_ms: u32) -> bool {
-        let prev_len = self.keyframes.len();
-        self.keyframes
-            .retain(|k| k.time_ms.abs_diff(time_ms) > tolerance_ms);
-        self.keyframes.len() != prev_len
-    }
-
     /// Clear all keyframes.
     pub fn clear(&mut self) {
         self.keyframes.clear();
@@ -193,36 +185,6 @@ impl CameraTrack {
             fov,
         })
     }
-
-    /// Sample points along the spline path at `step_ms` resolution for 3D trajectory rendering.
-    pub fn sample_path(&self, step_ms: u32) -> Vec<glam::DVec3> {
-        if self.keyframes.len() < 2 {
-            return self
-                .keyframes
-                .iter()
-                .map(|k| glam::DVec3::from_array(k.position))
-                .collect();
-        }
-
-        let start_ms = self.keyframes[0].time_ms;
-        let end_ms = self.keyframes.last().unwrap().time_ms;
-        let step = step_ms.max(20);
-
-        let mut points = Vec::new();
-        let mut cur = start_ms;
-        while cur <= end_ms {
-            if let Some(pose) = self.evaluate(cur) {
-                points.push(pose.position);
-            }
-            cur += step;
-        }
-        if let Some(pose) = self.evaluate(end_ms)
-            && points.last() != Some(&pose.position)
-        {
-            points.push(pose.position);
-        }
-        points
-    }
 }
 
 /// Standard centripetal Catmull-Rom spline formula for DVec3.
@@ -302,10 +264,6 @@ mod tests {
         assert!(mid.position.x > 0.0 && mid.position.x < 10.0);
         assert!(mid.position.y >= 64.0);
         assert!((mid.fov - 75.0).abs() < 1.0);
-
-        // Sample path generates points
-        let samples = track.sample_path(100);
-        assert!(samples.len() >= 20);
     }
 
     #[test]

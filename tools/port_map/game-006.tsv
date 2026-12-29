@@ -13,11 +13,11 @@ Leashable.restoreLeashFromSave	port	crates/horizon-client/src/game/entities/lead
 Leashable.angularFriction	inline	crates/horizon-client/src/mobs/leash.rs::tick	ground friction is the friction of the block under the mob (0.989 on blue ice, 0.6 default) times 0.91; 0.8 in a liquid, 0.91 in the air
 Leashable.checkElasticInteractions	port	crates/horizon-client/src/mobs/leash.rs::tick	live mob dispatch selects shared quad physics only when both holder and leashee support it; llama remains single
 Leashable.getHolderMovement	port	crates/horizon-client/src/mobs/leash.rs::holder_state	gap: minor: the holder's velocity is always used; a NoAI mob holder should count as standing still
-Leashable.computeElasticInteraction	port	crates/horizon-client/src/mobs/leash.rs::spring	gap: minor: single attachment pair (0, 0.5, 0.5 of the mob and 0, 0.5, 0 of the holder); the four-point version is missing
+Leashable.computeElasticInteraction	port	crates/horizon-client/src/mobs/leash.rs::elastic_pull_with_distance	one dampened spring per attachment pair: one pair (0, 0.5, 0.5 of the mob and 0, 0.5, 0 of the holder), or four between quad leash holders
 Leashable.createQuadLeashOffsets	port	crates/horizon-client/src/mobs/leash.rs::create_quad_leash_offsets	four attachment points around an entity, front-left first, clockwise from above
 Leashable.leashableLeashedTo	port	crates/horizon-client/src/game/entities/leads.rs::Game::player_leashed	only the player as holder (box of 32); mob and knot holders are filtered inline in interact_leash and interact_knot
 Leashable.leashableInArea	port	crates/horizon-client/src/game/entities/leads.rs::Game::player_leashed	the 32 block box around a point, for the player's lead only
-Leashable.Wrench.torqueFromForce	inline	crates/horizon-client/src/mobs/leash.rs::spring	lever.z * force.x - lever.x * force.z
+Leashable.Wrench.torqueFromForce	inline	crates/horizon-client/src/mobs/leash.rs::elastic_pull_with_distance	lever.z * force.x - lever.x * force.z
 Leashable.Wrench.accumulate	inline	crates/horizon-client/src/mobs/leash.rs::tick	gap: minor: one wrench only, nothing to sum (quad leash would need it)
 Leashable.Wrench.scale	inline	crates/horizon-client/src/mobs/leash.rs::tick	gap: minor: the 0.25 scale of a quad connection is not applied
 LightningBolt.powerLightningRod	port	crates/horizon-client/src/game/entities/lightning.rs::Game::strike_rod	powered for 8 ticks with level event 3002 along the rod

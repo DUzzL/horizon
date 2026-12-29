@@ -7,8 +7,8 @@ use super::api_values::TryIntoApi;
 use super::{Dim, Game, entity_culling::EntityCullDecision};
 use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_assets::item_model::{
-    Components, ComponentsView, DisplayContext, FluidAppearance, GlobalPos, ItemEnv, LevelState,
-    OwnerState, StackView,
+    Components, DisplayContext, FluidAppearance, GlobalPos, ItemEnv, LevelState, OwnerState,
+    StackView,
 };
 use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{
@@ -413,34 +413,6 @@ pub(super) fn owner_at(position: [f64; 3], yaw: f32, entity_type: &str) -> Owner
         visual_rotation_y_degrees: yaw,
         entity_type: entity_type.to_owned(),
         ..Default::default()
-    }
-}
-/// `UseDuration` of a stack (`Item.getUseDuration`): 72000 for drawn items
-/// and for `blocks_attacks` items (shields), the consume time for food.
-#[allow(dead_code)]
-fn use_duration(components: ComponentsView<'_>) -> i32 {
-    if let Some(c) = components.get("minecraft:consumable") {
-        let seconds = c["consume_seconds"].as_f64().unwrap_or(1.6);
-        return (seconds * 20.0) as i32;
-    }
-    if components.get("minecraft:blocks_attacks").is_some()
-        || components.get("minecraft:kinetic_weapon").is_some()
-    {
-        return 72_000;
-    }
-    let item_model = components
-        .get("minecraft:item_model")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match item_model {
-        "minecraft:bow"
-        | "minecraft:crossbow"
-        | "minecraft:trident"
-        | "minecraft:spyglass"
-        | "minecraft:goat_horn" => 72_000,
-        // BrushItem.USE_DURATION.
-        "minecraft:brush" => 200,
-        _ => 0,
     }
 }
 

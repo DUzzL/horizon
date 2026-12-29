@@ -151,7 +151,7 @@ mod stored_effect;
 mod vanish_target_tests;
 pub(crate) use stored_effect::store_effect_details;
 mod world;
-pub use world::{TargetInfo, VisualShape, single_player_pos, visual_clip, visual_shape};
+pub use world::{TargetInfo, VisualShape, visual_clip, visual_shape};
 pub mod dragon_contacts;
 pub mod zombie_villager;
 /// A mob's stored active effect with its registry index resolved once at creation.
@@ -399,12 +399,6 @@ impl MobTypes {
         attributes: &horizon_world::attributes::entity::Catalog,
     ) -> crate::Result<Self> {
         Self::load_with_models(root, false, None, None, attributes)
-    }
-
-    /// The client startup already parsed `entity-models.json` for the handoff
-    /// and the other model loaders; read the model layers from that copy.
-    pub fn load_with_document(root: &Path, document: &EntityModelDocument) -> crate::Result<Self> {
-        Self::load_with_models(root, true, Some(document), None, &Self::root_catalog(root)?)
     }
 
     /// The client startup already has the entity model document, the item
@@ -8054,7 +8048,11 @@ mod model_document_sharing_tests {
             return;
         }
         let document = EntityModelDocument::load(&root).unwrap();
-        let shared = MobTypes::load_with_document(&root, &document).unwrap();
+        let defaults = serde_json::from_slice(&fs::read(root.join("items.json")).unwrap()).unwrap();
+        let catalog = MobTypes::root_catalog(&root).unwrap();
+        let shared =
+            MobTypes::load_with_document_and_defaults(&root, &document, &defaults, &catalog)
+                .unwrap();
         let independent = MobTypes::load(&root).unwrap();
         assert_eq!(shared.types.len(), independent.types.len());
         for (id, independent) in &independent.types {

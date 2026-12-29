@@ -1030,6 +1030,8 @@ impl Game<'_> {
         }
     }
 
+    /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
+    /// throttled when minimised, idle, or in a menu without a world.
     pub(super) fn framerate_limit_and_cap(&self, context: FrameContext) -> FrameLimit {
         resolve_framerate_limit(
             framerate_limit(self.settings.max_fps as i32, context),
@@ -1048,12 +1050,6 @@ impl Game<'_> {
                 );
             },
         )
-    }
-    /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
-    /// throttled when minimised, idle, or in a menu without a world.
-    #[allow(dead_code)]
-    pub(super) fn framerate_limit(&self) -> i32 {
-        self.framerate_limit_and_cap(self.frame_context()).value
     }
     /// The limit and cap source this frame's draw was answered with, asking only when no draw has
     /// answered yet: splitscreen pacing and the debug overlay reuse the draw's answer, so a

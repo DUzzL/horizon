@@ -7777,8 +7777,8 @@ mod age_up_tests {
         crate::mobs::world::with_test_world(&[], |w, types| {
             let kind = Arc::new(types.types["minecraft:goat"].clone());
             let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
-            // As a natural spawn leaves it, then on its last baby tick.
-            super::super::finalize::goat_spawn(
+            // With a natural spawn's cooldowns, then on its last baby tick.
+            super::super::finalize::goat_init_memories(
                 &mut m,
                 &mut horizon_core::random::LegacyRandom::new(0),
             );

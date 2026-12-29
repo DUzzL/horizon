@@ -2,10 +2,7 @@
 //! world's HUD and the screen over it, laid out into one `HudBatch`.
 use super::subtitles::{Subtitles, in_game_ui, subtitles};
 use super::{Game, GuiMetrics, Screen};
-use horizon_client::{
-    hud::{HudAtlas, HudBatch},
-    hud_layout, hud_overlays,
-};
+use horizon_client::{hud::HudBatch, hud_layout, hud_overlays};
 use std::time::Duration;
 
 impl Game<'_> {
@@ -293,8 +290,6 @@ impl Game<'_> {
             self.draw_music_toast(batch, false);
             return;
         }
-        let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-        let _ = atlas_ptr;
         // The ToastManager draws over every screen: a server's packs
         // download while the connection screen shows.
         if self.remote_overlay(batch) {

@@ -2226,7 +2226,7 @@ impl Mob {
             return 0.0;
         }
         let live = &self.extra.live;
-        let value = if live.built().is_some() || live.holds(STEP_HEIGHT) {
+        let value = if live.built().is_some() || live.unbuilt_names(STEP_HEIGHT) {
             live.read(
                 catalog,
                 &self.kind.id,

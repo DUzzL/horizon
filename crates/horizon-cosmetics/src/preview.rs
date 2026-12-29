@@ -96,11 +96,6 @@ pub fn player_model(slim: bool) -> Part {
     }
 }
 
-/// The matrix of the part named `name` under `parent`, at rest.
-pub fn rest_matrix(part: &Part, parent: Mat4, name: &str) -> Option<Mat4> {
-    posed_matrix(part, parent, name, &[])
-}
-
 /// The matrix of the part named `name` under `parent`, its parts posed by `poses` (name → pose;
 /// the rest at rest).
 pub fn posed_matrix(

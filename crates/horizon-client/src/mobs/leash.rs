@@ -184,53 +184,6 @@ fn turn_y(v: [f64; 3], angle: f64) -> [f64; 3] {
     let v = Vec3::new(v[0], v[1], v[2]).rotate_y(angle as f32);
     [v.x, v.y, v.z]
 }
-/// `Leashable.computeDampenedSpringInteraction` for the single attachment
-/// of a mob (0, 0.5, 0.5 of its box) and its holder (0, 0.5, 0): the force
-/// toward the holder and the torque on the mob, or `None` while slack.
-pub fn spring(
-    position: Vec3,
-    yaw: f32,
-    size: (f64, f64),
-    holder: &HolderState,
-    own_motion: Vec3,
-) -> Option<([f64; 3], f64)> {
-    let (w, h) = size;
-    let lever = turn_y([0.0, 0.5 * h, 0.5 * w], -f64::from(yaw.to_radians()));
-    let object = [
-        position.x + lever[0],
-        position.y + lever[1],
-        position.z + lever[2],
-    ];
-    let arm = turn_y(
-        [0.0, 0.5 * holder.height, 0.0],
-        -f64::from(holder.yaw.to_radians()),
-    );
-    let pivot = [
-        holder.position.x + arm[0],
-        holder.position.y + arm[1],
-        holder.position.z + arm[2],
-    ];
-    let d = [
-        pivot[0] - object[0],
-        pivot[1] - object[1],
-        pivot[2] - object[2],
-    ];
-    let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if distance < ELASTIC {
-        return None;
-    }
-    let scale = (distance - ELASTIC) / distance;
-    let mut force = [d[0] * scale, d[1] * scale, d[2] * scale];
-    let torque = lever[2] * force[0] - lever[0] * force[2];
-    let same_direction =
-        own_motion.x * force[0] + own_motion.y * force[1] + own_motion.z * force[2] >= 0.0;
-    if same_direction {
-        for f in &mut force {
-            *f *= f64::from(0.3_f32);
-        }
-    }
-    Some((force, torque))
-}
 /// `Leashable.checkElasticInteractions` for an entity of this size at
 /// `position` turned `yaw`, hanging on `holder`: the summed force toward it
 /// and the torque, or `None` while every spring is slack. With `quad` (a
@@ -246,6 +199,8 @@ pub fn elastic_pull(
 ) -> Option<([f64; 3], f64)> {
     elastic_pull_with_distance(position, yaw, size, holder, motion, quad, ELASTIC)
 }
+/// `Leashable.computeElasticInteraction`: one `computeDampenedSpringInteraction` per
+/// attachment pair, summed.
 fn elastic_pull_with_distance(
     position: Vec3,
     yaw: f32,
@@ -1203,37 +1158,30 @@ mod tests {
     }
     #[test]
     fn a_slack_rope_does_not_pull() {
-        let pulled = spring(
+        let pulled = elastic_pull(
             Vec3::new(0.0, 64.0, 0.0),
             0.0,
             (0.9, 1.87),
             &holder(3.0),
             Vec3::ZERO,
+            false,
         );
         assert!(pulled.is_none());
     }
     #[test]
     fn a_stretched_rope_pulls_toward_the_holder() {
-        let (force, _) = spring(
+        let (force, _) = elastic_pull(
             Vec3::new(0.0, 64.0, 0.0),
             0.0,
             (0.9, 1.87),
             &holder(10.0),
             Vec3::ZERO,
+            false,
         )
         .expect("past the slack");
         // Moving away from nothing: the same-direction damping applies.
         assert!(force[0] > 0.0);
         assert!(force[0] < 10.0 - ELASTIC);
-    }
-    #[test]
-    fn one_spring_matches_the_mob_spring() {
-        let at = Vec3::new(1.0, 64.0, 2.0);
-        let (a, ta) = spring(at, 30.0, (1.375, 0.5625), &holder(10.0), Vec3::ZERO).unwrap();
-        let (b, tb) =
-            elastic_pull(at, 30.0, (1.375, 0.5625), &holder(10.0), Vec3::ZERO, false).unwrap();
-        assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-9));
-        assert!((ta - tb).abs() < 1e-9);
     }
     #[test]
     fn a_quad_lead_pulls_a_quarter_from_each_corner() {
@@ -1249,21 +1197,23 @@ mod tests {
     #[test]
     fn moving_with_the_pull_damps_it() {
         let at = Vec3::new(0.0, 64.0, 0.0);
-        let still = spring(
+        let still = elastic_pull(
             at,
             0.0,
             (0.9, 1.87),
             &holder(10.0),
             Vec3::new(-0.1, 0.0, 0.0),
+            false,
         )
         .expect("pull")
         .0;
-        let following = spring(
+        let following = elastic_pull(
             at,
             0.0,
             (0.9, 1.87),
             &holder(10.0),
             Vec3::new(0.1, 0.0, 0.0),
+            false,
         )
         .expect("pull")
         .0;

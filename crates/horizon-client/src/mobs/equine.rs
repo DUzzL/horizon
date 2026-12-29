@@ -1376,17 +1376,6 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     }
 }
 
-/// The `horse_body` texture of a horse armour item (its id without the
-/// namespace): the item's `equippable.asset_id`, which names the
-/// `equipment/<asset>.json` whose `horse_body` layer is drawn. Only the golden
-/// armour's asset (`gold`) is not its item's material word.
-pub fn horse_armor_asset(item: &str) -> Option<&str> {
-    match item.strip_suffix("_horse_armor")? {
-        "golden" => Some("gold"),
-        material => Some(material),
-    }
-}
-
 #[cfg(test)]
 mod tests;
 

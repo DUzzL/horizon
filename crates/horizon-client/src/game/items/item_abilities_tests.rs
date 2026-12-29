@@ -222,6 +222,10 @@ fn without_parts_the_vanilla_item_checks_stand() {
         assert_eq!(granted.delay_seconds, 0.25);
         drop(granted);
         assert_eq!(game.use_duration(&shield), 72_000);
+        let bow = ItemStack::new("minecraft:bow", 1);
+        assert_eq!(game.use_duration(&bow), 72_000);
+        let bread = ItemStack::new("minecraft:bread", 1);
+        assert_eq!(game.use_duration(&bread), 32);
         let sword = ItemStack::new("minecraft:diamond_sword", 1);
         assert!(game.blocks_attacks(&sword).is_none());
         assert_eq!(game.use_duration(&sword), 0);

@@ -128,15 +128,6 @@ fn villager_active_task(m: &Mob) -> bool {
             && super::villager_brain::is_panicking(m))
 }
 
-/// Whether the mob runs its AI this tick (`tick_count % interval == 0`). Always, with the setting
-/// off. A level without a player counts as far away: the longest interval.
-pub fn runs_ai(m: &Mob, w: &MobWorld) -> bool {
-    let Some(dab) = settings() else {
-        return true;
-    };
-    runs_ai_with(&dab, m, w.nearest_player)
-}
-
 /// Non-villager farm and lure behaviours whose timers or movement break if throttled:
 /// - Frogs locked onto or sensing a slime/magma cube (`ShootTongue` stores its target in
 ///   `m.extra.frog`, not `m.ai.target`).
@@ -279,6 +270,8 @@ fn count_turn(m: &mut Mob) {
     m.ai.dab_turns = m.ai.dab_turns.checked_add(1).unwrap_or(1);
 }
 
+/// Whether the mob runs its AI this tick (`tick_count % interval == 0`). A level without a player
+/// counts as far away: the longest interval.
 fn runs_ai_with(dab: &Dab, m: &Mob, nearest: Option<Vec3>) -> bool {
     let distance_squared = nearest.map_or(f64::INFINITY, |p| p.distance_squared(m.position));
     let interval = match m.behaviour.activation_range {

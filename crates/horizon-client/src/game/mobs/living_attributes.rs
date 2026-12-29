@@ -707,7 +707,7 @@ impl Game<'_> {
                     .is_some_and(|key| map.lookup(Some(&key)).is_some())
             });
             if !has_instance
-                && !live.holds(name)
+                && !live.unbuilt_names(name)
                 && !seed.iter().any(|e| {
                     horizon_client_core::nbt_value::text(e.get("id")).as_deref() == Some(name)
                 })

@@ -2,7 +2,7 @@
 //! species' spawn predicate (`checkAnimalSpawnRules`, `checkMonsterSpawnRules`,
 //! water animals, bats...), and `finalizeSpawn` (variants, colours, babies,
 //! equipment).
-use super::{Mob, MobWorld, Species, farm::Climate};
+use super::{Mob, farm::Climate};
 
 /// Biome facts finalizeSpawn and the spawn rules read.
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,10 +30,6 @@ pub struct BiomeFacts {
     pub white_rabbit: bool,
     /// `#minecraft:spawns_gold_rabbits` (`Rabbit.getRandomRabbitVariant`).
     pub gold_rabbit: bool,
-}
-/// `SpawnPlacements.isSpawnPositionOk` for the entity type `entity`, of species `species`.
-pub fn placement_ok(entity: &str, species: Species, w: &MobWorld, x: i32, y: i32, z: i32) -> bool {
-    super::spawn_rules::is_spawn_position_ok(entity, species, w, x, y, z)
 }
 /// `Spider.SpiderEffectsGroupData.setRandomEffect`: Speed on two of five
 /// draws, then Strength, Regeneration and Invisibility on one each.

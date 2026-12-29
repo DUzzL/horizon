@@ -178,12 +178,6 @@ pub(super) fn stack_matches(game: &Game<'_>, predicate: &ItemInput, stack: &Item
     stack_matches_in(&env, predicate, stack)
 }
 
-pub(super) fn stack_component_present(game: &Game<'_>, stack: &ItemStack, id: &str) -> bool {
-    let lookup = |reg: &str, tag: &str| game.tag_entries(reg, tag);
-    let env = PredicateEnv::from_game(game, &lookup);
-    component_present_in(&env, stack, id)
-}
-
 fn stack_matches_in(env: &PredicateEnv<'_>, predicate: &ItemInput, stack: &ItemStack) -> bool {
     if !env.item_matches(predicate, &stack.item) {
         return false;

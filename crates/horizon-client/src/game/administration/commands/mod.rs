@@ -1324,7 +1324,7 @@ impl Game<'_> {
     fn cmd_help(&mut self, ctx: &Context) -> R<i32> {
         horizon_gameplay::commands::help::help(self, ctx)
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn set_game_mode(&mut self, mode: GameMode) -> bool {
         self.set_game_mode_because(mode, "unknown")
     }
@@ -3820,35 +3820,10 @@ impl Game<'_> {
         self.feedback(Text::translate("commands.setworldspawn.success", &args));
         Ok(1)
     }
-    #[allow(dead_code)]
-    fn item_matches(&self, predicate: &ItemInput, item: &str) -> bool {
-        if predicate.any {
-            return true;
-        }
-        if predicate.tag {
-            let tag = predicate.id.trim_start_matches("minecraft:");
-            return self
-                .res
-                .items()
-                .item_tags
-                .get(tag)
-                .or_else(|| self.items().item_tags.get(&predicate.id))
-                .is_some_and(|s| {
-                    s.contains(item) || s.contains(item.trim_start_matches("minecraft:"))
-                });
-        }
-        predicate.id == item
-    }
     /// `ItemPredicateArgument`: the item test and its `[...]` component
     /// tests (presence, `=` equality, `~` sub-predicates, `!` negation, `|` alternatives).
     pub(super) fn stack_matches(&self, predicate: &ItemInput, stack: &ItemStack) -> bool {
         item_predicate::stack_matches(self, predicate, stack)
-    }
-    /// `ItemPredicateArgument.createComponentExistencePredicate`: the stack's
-    /// effective component presence, with its patch ahead of its prototype.
-    #[allow(dead_code)]
-    fn stack_component_present(&self, stack: &ItemStack, id: &str) -> bool {
-        item_predicate::stack_component_present(self, stack, id)
     }
     fn cmd_clear(&mut self, ctx: &Context) -> R<i32> {
         let targets = if ctx.get("targets").is_some() {

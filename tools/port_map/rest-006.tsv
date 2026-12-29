@@ -109,8 +109,8 @@ ItemParser.State.suggestComponentAssignmentOrRemoval	port	crates/horizon-command
 ItemPredicateArgument.createComponentExistencePredicate	port	crates/horizon-command/src/item.rs::predicate_grammar	exists: predicate for a component id
 ItemPredicateArgument.ComponentWrapper.create	port	crates/horizon-command/src/item.rs::predicate_grammar	component value predicate built from the codec
 ItemPredicateArgument.ComponentWrapper.decode	port	crates/horizon-command/src/item.rs::decode_component
-ItemPredicateArgument.Context.forElementType	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::item_matches	item id match
-ItemPredicateArgument.Context.forTagType	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::item_matches	item tag match
+ItemPredicateArgument.Context.forElementType	port	crates/horizon-client/src/game/administration/commands/item_predicate.rs::PredicateEnv::item_matches	item id match
+ItemPredicateArgument.Context.forTagType	port	crates/horizon-client/src/game/administration/commands/item_predicate.rs::PredicateEnv::item_matches	item tag match
 ItemPredicateArgument.Context.lookupComponentType	port	crates/horizon-command/src/item.rs::lookup	component id lookup and validation
 ItemPredicateArgument.Context.lookupPredicateType	port	crates/horizon-command/src/item.rs::lookup	predicate id lookup and validation
 ItemPredicateArgument.Context.listComponentTypes	port	crates/horizon-command/src/item.rs::ItemState::suggest_component	persistent (non-transient) component names

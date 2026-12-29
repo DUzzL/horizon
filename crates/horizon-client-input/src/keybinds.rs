@@ -506,17 +506,6 @@ impl KeyBinds {
             .map(|(n, _, _)| *n)
             .collect()
     }
-    /// The mapping a physical input triggers (first in list order).
-    pub fn mapping_for(&self, key: &str) -> Option<&'static str> {
-        self.mappings_for(key).next()
-    }
-    /// Every mapping a physical input triggers, in list order: like
-    /// `KeyMapping.set`/`click`, one key drives all the mappings bound to it.
-    pub fn mappings_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-        all_mappings()
-            .map(|m| m.0)
-            .filter(move |n| self.get(n) == key)
-    }
     /// The mappings bound to `key` that [`KeyBinds::translate_all`] follows:
     /// all but the debug keys. Those act only with F3 held
     /// (`KeyboardHandler.handleDebugKeys`, `debug_keys.rs` reads the physical
@@ -581,10 +570,6 @@ impl KeyBinds {
             "key.pickItem"
         };
         self.get(mapping) == input
-    }
-    /// Translate a mouse button the same way (keys bound to mouse buttons).
-    pub fn translate_mouse(&self, button: MouseButton) -> Option<Result<KeyCode, MouseButton>> {
-        self.translate_mouse_all(button).into_iter().next()
     }
     /// [`KeyBinds::translate_all`] for a mouse button.
     pub fn translate_mouse_all(&self, button: MouseButton) -> Vec<Result<KeyCode, MouseButton>> {
@@ -734,7 +719,7 @@ mod tests {
         // Attack on a key.
         k.set("key.attack", "key.keyboard.r");
         assert_eq!(k.translate(KeyCode::KeyR), Some(Err(MouseButton::Left)));
-        assert_eq!(k.translate_mouse(MouseButton::Left), None);
+        assert_eq!(k.translate_mouse_all(MouseButton::Left), []);
         assert_eq!(k.translate(KeyCode::Escape), Some(Ok(KeyCode::Escape)));
         assert!(k.conflicts("key.forward").is_empty());
         k.set("key.jump", "key.keyboard.up");

@@ -67,7 +67,7 @@ fn a_veto_keeps_the_join_page_and_a_retry_uses_the_real_destination() {
             servers.push(ServerEntry::new("Local café", "127.0.0.1:25570"));
             *selected = Some(0);
             title.mode = Mode::Multiplayer(list);
-            let join = title.confirm_key();
+            let join = title.confirm_key_size((854.0, 480.0)).0;
             game.title = Some(title);
             game.title_action(&NoEventLoop, join).unwrap();
             assert!(game.remote.is_none() && game.last_server.address().is_none());
@@ -83,7 +83,7 @@ fn a_veto_keeps_the_join_page_and_a_retry_uses_the_real_destination() {
             title.mode = Mode::Multiplayer(Screen::Direct {
                 address: "[::1]:25571".into(),
             });
-            let direct = title.confirm_key();
+            let direct = title.confirm_key_size((854.0, 480.0)).0;
             game.title_action(&NoEventLoop, direct).unwrap();
             assert!(game.remote.is_none() && game.last_server.address().is_none());
             assert!(matches!(&game.title.as_ref().unwrap().mode,

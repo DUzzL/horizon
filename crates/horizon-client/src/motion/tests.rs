@@ -2894,17 +2894,24 @@ fn resident_swimming_uses_previous_eyes_and_requires_water_at_the_feet() {
         sprint: true,
         ..Default::default()
     };
+    // As `controlled_simulation_tick` runs it.
+    let sprint_phase = |w: &mut MotionWorld<'_, '_, '_>| {
+        let conditions = w
+            .player
+            .sprint_conditions_for_swim(w.touching_swimmable_fluid(), w.eyes_in_swimmable_fluid());
+        w.player.run_sprint_tick(sprint, conditions, 7).unwrap();
+    };
     w.fluid_base_tick().unwrap();
     assert!(w.player.is_eye_in_fluid(WATER));
     assert!(!w.player.is_under_water());
-    w.player.sprint_input_tick(sprint).unwrap();
+    sprint_phase(&mut w);
     assert!(
         !w.player.sprinting,
         "new eye immersion cannot bypass crouching"
     );
     w.fluid_base_tick().unwrap();
     assert!(w.player.is_under_water());
-    w.player.sprint_input_tick(sprint).unwrap();
+    sprint_phase(&mut w);
     assert!(w.player.sprinting);
     assert!(!w.player.swimming, "sprint starts after the base tick");
     w.fluid_base_tick().unwrap();
