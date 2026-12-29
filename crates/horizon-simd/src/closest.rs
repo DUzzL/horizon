@@ -161,20 +161,6 @@ pub fn horizontal_sq_12_i32(xs: &[i32; 12], zs: &[i32; 12], x: i32, z: i32, out:
     ClosestDispatch::detect().horizontal_sq_12_i32(xs, zs, x, z, out);
 }
 
-/// Computes `out[i] = (xs[i] - x)^2 + (zs[i] - z)^2` in wrapping 32-bit arithmetic for all 12 cells
-/// using the requested `isa` (falling back to scalar if `isa` is unsupported).
-#[inline]
-pub fn horizontal_sq_12_i32_with_isa(
-    xs: &[i32; 12],
-    zs: &[i32; 12],
-    x: i32,
-    z: i32,
-    out: &mut [i32; 12],
-    isa: Isa,
-) {
-    ClosestDispatch::for_isa(isa).horizontal_sq_12_i32(xs, zs, x, z, out);
-}
-
 /// Computes `d[i] = horiz[i].wrapping_add((ys[i].wrapping_sub(y)).wrapping_mul(ys[i].wrapping_sub(y)))`
 /// for `i in 0..12` and returns `([d0, d1, d2, d3], [slot0, slot1, slot2, slot3])` for the 4 closest
 /// cells using the cached runtime-detected ISA (honoring `HORIZON_SIMD`).
@@ -184,18 +170,6 @@ pub fn horizontal_sq_12_i32_with_isa(
 #[inline]
 pub fn closest4_12_i32(ys: &[i32; 12], horiz: &[i32; 12], y: i32) -> ([i32; 4], [u8; 4]) {
     ClosestDispatch::detect().closest4_12_i32(ys, horiz, y)
-}
-
-/// Computes the 4 closest cells out of 12 using the requested `isa` (falling back to scalar if
-/// `isa` is unsupported on this CPU).
-#[inline]
-pub fn closest4_12_i32_with_isa(
-    ys: &[i32; 12],
-    horiz: &[i32; 12],
-    y: i32,
-    isa: Isa,
-) -> ([i32; 4], [u8; 4]) {
-    ClosestDispatch::for_isa(isa).closest4_12_i32(ys, horiz, y)
 }
 
 // ============================================================================

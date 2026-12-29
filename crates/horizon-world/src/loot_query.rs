@@ -66,6 +66,7 @@ impl LootData {
     }
 
     /// Roll an unnamed root, sharing any caller-supplied queried parameters.
+    #[cfg(test)]
     pub fn roll_inline<R: RandomSource + Clone>(
         &self,
         table: &Value,

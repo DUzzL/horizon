@@ -20,13 +20,13 @@ All arithmetic enforces strict IEEE-754 separate multiply and add (never contrac
 
 `Simd` + `F32<S>` + `U32<S>` + `Mask32<S>` provide `splat`, `load`, `store`, `add`, `sub`, `mul`, `div`, `abs`, `neg`, `lerp`, ordered quiet comparisons (`lt`, `le`, `gt`, `ge`, `eq`), mask combinators (`&`, `|`, `!`, `bitmask`, `any`, `all`), lane-wise `select`, in-register `u32` mask counting (`add_mask_u32`), and hardware 16-entry `Lut16F32` lookups (`lookup_lut16_u8` and in-register `lookup_lut16_u32`). Vector `min`/`max` is intentionally omitted in favor of `cmp` + `select` so callers keep exact Java/Rust `NaN` and `-0.0` semantics across x86 and ARM64 NEON. Slice-level integer helpers live in `unpack` (4-bit/8-bit palette unpacking) and `closest` (12-cell squared-distance + top-4 selection for aquifers).
 
-The `unpack` module provides pure-integer bit-array and palette-plane primitives across all 7 backends: `unpack_u4_to_u16`, `unpack_u4_mapped_u32`, `unpack_u8_to_u16`, `scan_u4_plane_hits`, and section-level `scan_u4_section_heights` (single dispatch across all 16 Y-planes with zero inter-plane `vzeroupper`).
+The `unpack` module provides pure-integer bit-array and palette-plane primitives across all 7 backends: `unpack_u4_to_u16`, `unpack_u4_mapped_u32`, `unpack_u8_to_u16`, and section-level `scan_u4_section_heights` (single dispatch across all 16 Y-planes with zero inter-plane `vzeroupper`).
 
 Specialized slice-level modules cover bulk bit/nibble kernels without adding integer lane types to `Simd`:
 - `unpack`: `unpack_u4_to_u16`, `unpack_u8_to_u16`, `unpack_u4_to_u32`, `unpack_u8_to_u32`, and `unpack_u4_mapped_u32` across all 7 backends.
 - `pack`: `pack_u32_to_u4`, `pack_u32_to_u8`, `pack_u16_to_u4`, `pack_u16_to_u8`, single-pass packed `remap_u4_words` / `remap_u4_words_in_place`, and `popcnt`-free `count_u4_mask`.
 - `nibble`: 4-bit light nibble row packing (`pack_nibbles_from_u8_rows`, `pack_both_nibbles_from_u8_rows`), fused single-pass strided section classification & packing (`classify_and_pack_strided_section`), bulk row unpacking (`unpack_nibble_rows_to_u8`), and `DataLayer` / row merging (`merge_nibble_layers`, `merge_nibble_rows`).
-- `swar`: 100% safe (`#![forbid(unsafe_code)]`) `Copy` + `const fn` lane-packed `u64` wrappers (`Swar4x16`, `Swar8x8`, `SwarMask4x16`, `SwarMask8x8`) with carry-free lane comparisons, `trailing_zeros()` first-set lookup, multiply-shift `count_set` (zero `popcnt`/`lzcnt`), and inline single-row nibble packing/unpacking.
+- `swar`: 100% safe (`#![forbid(unsafe_code)]`) `Copy` + `const fn` lane-packed `u64` wrappers (`Swar4x16`, `Swar8x8`, `SwarMask4x16`, `SwarMask8x8`) with carry-free lane equality, multiply-shift `count_set` (zero `popcnt`/`lzcnt`), and inline single-row nibble packing/unpacking.
 
 ## Writing a kernel
 

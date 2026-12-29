@@ -852,18 +852,6 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
                 .expect("validated chunk range")
         })
     }
-    /// Forget the given heightmaps: the next read primes them again from the
-    /// blocks then present. The noise terrain fill writes sections directly,
-    /// so its worldgen (`*_WG`) maps are dropped at the end of the terrain
-    /// stage: vanilla primes them lazily, on the first decoration query, over
-    /// every block placed by then (ChunkAccess.getHeightmap). A superflat
-    /// world's layers go through `setBlockState` instead, which maintains the
-    /// `*_WG` maps during the terrain stage, so they are not dropped.
-    pub fn drop_heightmaps(&mut self, kinds: &[HeightmapType]) {
-        for &kind in kinds {
-            self.heightmaps[kind as usize] = None;
-        }
-    }
     /// Section write only. The caller chooses which generation-stage maps to update.
     pub fn set_block_raw(
         &mut self,

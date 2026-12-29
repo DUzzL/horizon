@@ -8,7 +8,7 @@ mod seeded;
 mod sky;
 #[cfg(test)]
 mod tests;
-pub use compiler::{DensityCompiler, MAX_PROGRAM_NODES, ProgramExportError, ProgramExportReason};
+pub use compiler::DensityCompiler;
 pub use sky::SkyBound;
 
 fn leaf_axes(axes: u8, mapped: bool) -> u8 {

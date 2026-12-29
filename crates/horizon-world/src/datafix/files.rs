@@ -1534,15 +1534,10 @@ pub fn upgrade_advancements_json(text: &str) -> Option<String> {
 
 /// Everything vanilla upgrades as it reads a world, done at once: every chunk,
 /// entity chunk and POI chunk, saved data, player, advancements and
-/// statistics file. Run after [`fix_world_files`].
-pub fn upgrade_world_data(base: &Path) -> io::Result<()> {
-    upgrade_world_data_with(base, &UpgradeProgress::new(), false, true)
-}
-
-/// [`upgrade_world_data`] reporting to `progress` (type `Regions`, one
-/// operation per file) and stopping on its cancel when `cancelable`. Without
-/// `regions` the region, entity and POI files are left as they are: their
-/// records are upgraded as they are read.
+/// statistics file. Run after [`fix_world_files`]. Reports to `progress` (type
+/// `Regions`, one operation per file) and stops on its cancel when
+/// `cancelable`. Without `regions` the region, entity and POI files are left as
+/// they are: their records are upgraded as they are read.
 pub fn upgrade_world_data_with(
     base: &Path,
     progress: &UpgradeProgress,
@@ -1799,7 +1794,7 @@ mod upgrade_tests {
         for error in [
             fix_world_files(&base).unwrap_err(),
             upgrade_world(&base).unwrap_err(),
-            upgrade_world_data(&base).unwrap_err(),
+            upgrade_world_data_with(&base, &UpgradeProgress::new(), false, true).unwrap_err(),
             upgrade_band(&base, horizon_core::version::DATA_VERSION).unwrap_err(),
         ] {
             assert!(error.to_string().contains("native Horizon chunk storage"));

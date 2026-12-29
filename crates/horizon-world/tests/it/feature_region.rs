@@ -293,13 +293,19 @@ fn query_bindings_reject_foreign_registries_and_preserve_resolved_tag_snapshot()
 
 #[test]
 fn upgrade_height_rejects_mutations_before_callbacks_but_preserves_reads_and_ticks() {
-    use horizon_world::worldgen::write_zone::{GenerationWriteZone, UpgradeWriteHeight};
+    use horizon_world::{
+        chunk_status::ChunkStatus, retrogen::BelowZeroRetrogen,
+        worldgen::write_zone::GenerationWriteZone,
+    };
     use std::cell::Cell;
     let registry = registry();
     let mut chunk =
         TerrainChunk::new(ChunkPos::new(0, 0), -64, 128, &registry, Properties).unwrap();
     let stone = registry.default_state("minecraft:stone").unwrap();
     chunk.set_block_worldgen(0, 0, 0, stone).unwrap();
+    chunk.set_below_zero_retrogen(Some(
+        BelowZeroRetrogen::new(ChunkStatus::Full, vec![]).unwrap(),
+    ));
     let mut region =
         TerrainRegion::new(vec![chunk], WorldGenerationContext::new(-64, 128, 0)).unwrap();
     let calls = Cell::new(0);
@@ -311,7 +317,8 @@ fn upgrade_height_rejects_mutations_before_callbacks_but_preserves_reads_and_tic
         };
         let mut world = TerrainFeatureAccess::new(&mut region, write)
             .with_write_zone(GenerationWriteZone::new(ChunkPos::new(0, 0), 0))
-            .with_upgrade_height(UpgradeWriteHeight::BELOW_ZERO);
+            .with_upgrade_center(ChunkPos::new(0, 0))
+            .unwrap();
         assert!(!world.set_block([0, 0, 0], stone, 2).unwrap());
         assert!(!world.destroy_block_without_entity([0, 0, 0], true).unwrap());
         assert!(!world.set_block([0, -65, 0], stone, 2).unwrap());

@@ -478,26 +478,8 @@ impl<G: FnMut() -> i32> LiveAttributes<G> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
         self.cached_value_by_id(id)
     }
-    /// The computed value of the attribute, calculating current dirty modifiers if needed.
-    pub fn computed_value(&self, key: Option<&Key>) -> Result<f64, Error> {
-        if let Some(key) = key
-            && Arc::ptr_eq(&self.data.catalog, &key.catalog)
-        {
-            return self.computed_value_by_id(key.id);
-        }
-        if let Some(handle) = self.map.instances.get(key) {
-            return Ok(self.data.node(&handle)?.value.compute_value());
-        }
-        let key = key.ok_or(Error::NullAttribute)?;
-        let base = self.data.base(key).ok_or(Error::MissingAttribute)?;
-        Ok(self
-            .data
-            .catalog
-            .attribute(key.id)
-            .definition
-            .sanitize(base))
-    }
-    /// `computed_value` of the attribute with this registered name.
+    /// The computed value of the attribute with this registered name, calculating current dirty
+    /// modifiers if needed.
     pub fn computed_value_of(&self, name: &str) -> Result<f64, Error> {
         let id = self.data.catalog.id(name).ok_or(Error::MissingAttribute)?;
         self.computed_value_by_id(id)
@@ -654,7 +636,6 @@ mod tests {
         );
         assert_eq!(attrs.value(Some(hp.clone()), ValueKind::Base).unwrap(), 2.0);
         assert_eq!(attrs.cached_value(Some(&hp)).unwrap(), 6.0);
-        assert_eq!(attrs.computed_value(Some(&hp)).unwrap(), 6.0);
         assert_eq!(
             attrs
                 .value_of("minecraft:armor", ValueKind::Computed)

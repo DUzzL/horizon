@@ -193,13 +193,6 @@ impl LoadConditions {
         })
     }
 
-    /// Evaluate a folder resource without joining paths in the no-mod fast path.
-    pub fn allows_path(&self, file: &Value, directory: &std::path::Path, name: &str) -> bool {
-        self.allows_context(file, None, || {
-            directory.join(format!("{name}.json")).display().to_string()
-        })
-    }
-
     /// Evaluate once per entry and payload, outside the diagnostics mutex.
     pub fn allows_file(&self, file: &Value, path: &str) -> bool {
         self.allows_context(file, None, || path.to_owned())

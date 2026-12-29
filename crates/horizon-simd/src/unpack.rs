@@ -571,73 +571,6 @@ pub fn unpack_u8_to_u32_with_isa(words: &[u64], out: &mut [u32], isa: Isa) {
     unpack_u8_to_u32_scalar(words, out);
 }
 
-/// Scans one 256-entry 4-bit packed plane (`16` `u64` words = `256` nibbles, low nibble first),
-/// maps each nibble through `lut`, ANDs with `rem[col]`, stores `hits_out[col] = lut[nib] & rem[col]`,
-/// and returns a 256-bit bitmask (`[u64; 4]`) of columns where `hits_out[col] != 0`, using the
-/// cached runtime-detected ISA (honoring `HORIZON_SIMD`).
-///
-/// Bit `col & 63` of `return[col >> 6]` is `1` iff `(lut[nib(col)] & rem[col]) != 0`.
-#[inline]
-pub fn scan_u4_plane_hits(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-) -> [u64; 4] {
-    scan_u4_plane_hits_with_isa(words, lut, rem, hits_out, Isa::detect())
-}
-
-/// Scans one 256-entry 4-bit packed plane through `lut`, ANDs with `rem`, stores `hits_out`, and
-/// returns the 256-bit non-zero hit bitmask (`[u64; 4]`) using the requested `isa` (falling back
-/// to scalar if `isa` is unsupported on this CPU or on big-endian targets).
-#[inline]
-#[allow(clippy::match_single_binding)]
-pub fn scan_u4_plane_hits_with_isa(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-    isa: Isa,
-) -> [u64; 4] {
-    #[cfg(target_endian = "little")]
-    match isa {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx512F if Avx512FToken::try_new().is_some() => {
-            // SAFETY: `Avx512FToken::try_new()` proves AVX2 support (AVX-512F implies AVX2 in
-            // `Avx512FToken`); fixed-size array references guarantee exact buffer bounds.
-            return unsafe { scan_u4_plane_hits_avx2(words, lut, rem, hits_out) };
-        }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Avx2 if Avx2Token::try_new().is_some() => {
-            // SAFETY: `Avx2Token::try_new()` proves AVX2 support; fixed-size array references
-            // guarantee exact buffer bounds.
-            return unsafe { scan_u4_plane_hits_avx2(words, lut, rem, hits_out) };
-        }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Isa::Sse41 if Sse41Token::try_new().is_some() => {
-            // SAFETY: `Sse41Token::try_new()` proves SSE4.1 (and SSSE3) support; fixed-size array
-            // references guarantee exact buffer bounds.
-            return unsafe { scan_u4_plane_hits_sse41(words, lut, rem, hits_out) };
-        }
-        #[cfg(target_arch = "aarch64")]
-        Isa::Neon if NeonToken::try_new().is_some() => {
-            // SAFETY: `NeonToken::try_new()` proves NEON support; fixed-size array references
-            // guarantee exact buffer bounds.
-            return unsafe { scan_u4_plane_hits_neon(words, lut, rem, hits_out) };
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        Isa::Wasm128 if Wasm128Token::try_new().is_some() => {
-            return scan_u4_plane_hits_wasm128(words, lut, rem, hits_out);
-        }
-        _ => {}
-    }
-
-    #[cfg(not(target_endian = "little"))]
-    let _ = isa;
-
-    scan_u4_plane_hits_scalar(words, lut, rem, hits_out)
-}
-
 /// Scans descending Y-planes (`y = 15..0`) of a 4-bit packed 16×16×16 section (`256` `u64` words
 /// in `(y << 8) | (z << 4) | x` order) inside a single SIMD dispatch, mapping nibbles through
 /// `lut`, updating `rem`, `heights`, and `remaining_per_map`, and stopping early once all
@@ -1850,25 +1783,6 @@ unsafe fn scan_u4_plane_hits_sse41_inline(
     target_endian = "little"
 ))]
 #[target_feature(enable = "sse4.1")]
-unsafe fn scan_u4_plane_hits_sse41(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-) -> [u64; 4] {
-    // SAFETY: `lut` has 16 bytes; `_mm_loadu_si128` is unaligned and `sse4.1` is enabled.
-    let lut128 = unsafe { _mm_loadu_si128(lut.as_ptr().cast()) };
-    let mask0f = _mm_set1_epi8(0x0F);
-    let zero = _mm_setzero_si128();
-    // SAFETY: `sse4.1` is enabled by this function's `#[target_feature]`.
-    unsafe { scan_u4_plane_hits_sse41_inline(words, lut128, mask0f, zero, rem, hits_out) }
-}
-
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_endian = "little"
-))]
-#[target_feature(enable = "sse4.1")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn scan_u4_section_heights_sse41(
     words: &[u64; 256],
@@ -1955,25 +1869,6 @@ unsafe fn scan_u4_plane_hits_avx2_inline(
     }
 
     out_bits
-}
-
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_endian = "little"
-))]
-#[target_feature(enable = "avx2")]
-unsafe fn scan_u4_plane_hits_avx2(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-) -> [u64; 4] {
-    // SAFETY: `lut` has 16 bytes; `_mm_loadu_si128` is unaligned and `avx2` is enabled.
-    let lut256 = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.as_ptr().cast())) };
-    let mask0f = _mm256_set1_epi8(0x0F);
-    let zero = _mm256_setzero_si256();
-    // SAFETY: `avx2` is enabled by this function's `#[target_feature]`.
-    unsafe { scan_u4_plane_hits_avx2_inline(words, lut256, mask0f, zero, rem, hits_out) }
 }
 
 #[cfg(all(
@@ -2362,22 +2257,6 @@ unsafe fn scan_u4_plane_hits_neon_inline(
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
-unsafe fn scan_u4_plane_hits_neon(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-) -> [u64; 4] {
-    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    // SAFETY: `lut` and `BIT_WEIGHTS` each have 16 readable bytes and `neon` is enabled.
-    let (lut128, weights) = unsafe { (vld1q_u8(lut.as_ptr()), vld1q_u8(BIT_WEIGHTS.as_ptr())) };
-    let mask0f = vdupq_n_u8(0x0F);
-    // SAFETY: `neon` is enabled by this function's `#[target_feature]`.
-    unsafe { scan_u4_plane_hits_neon_inline(words, lut128, weights, mask0f, rem, hits_out) }
-}
-
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn scan_u4_section_heights_neon(
     words: &[u64; 256],
@@ -2644,24 +2523,6 @@ fn scan_u4_plane_hits_wasm128_inline(
     }
 
     out_bits
-}
-
-#[cfg(all(
-    target_arch = "wasm32",
-    target_feature = "simd128",
-    target_endian = "little"
-))]
-fn scan_u4_plane_hits_wasm128(
-    words: &[u64; 16],
-    lut: &[u8; 16],
-    rem: &[u8; 256],
-    hits_out: &mut [u8; 256],
-) -> [u64; 4] {
-    // SAFETY: `lut` has 16 readable bytes and `v128_load` is unaligned.
-    let lut128 = unsafe { v128_load(lut.as_ptr().cast()) };
-    let mask0f = u8x16_splat(0x0F);
-    let zero = u8x16_splat(0);
-    scan_u4_plane_hits_wasm128_inline(words, lut128, mask0f, zero, rem, hits_out)
 }
 
 #[cfg(all(

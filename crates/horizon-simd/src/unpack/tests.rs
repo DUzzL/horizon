@@ -268,87 +268,49 @@ fn unpack_u4_mapped_u16_oob_panics_on_every_supported_isa() {
 }
 
 #[test]
-fn scan_u4_plane_hits_all_isas_bit_exact() {
+fn scan_u4_section_heights_finds_one_block_in_any_column() {
     let lut: [u8; 16] = [
-        0x00, 0x3F, 0x01, 0x02, 0x0C, 0x15, 0x2A, 0x7F, 0x80, 0xFF, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x00, 0x3F, 0x01, 0x02, 0x0C, 0x15, 0x2A, 0x7F, 0x40, 0x7E, 0x04, 0x08, 0x10, 0x20, 0x60,
         0x55,
     ];
-    // Dense random, all-zero rem, single-column rem, and alternating partial rem patterns.
-    let random_words: [u64; 16] = make_u4_words(256, 16, 0x4242_CAFE_1337_BEEF)
-        .try_into()
-        .unwrap();
-    let all_zero_words = [0u64; 16];
-    let all_f_words = [u64::MAX; 16];
-
-    let mut sparse_rem = [0u8; 256];
-    for col in [
-        0usize, 1, 15, 16, 31, 32, 63, 64, 127, 128, 191, 192, 254, 255,
-    ] {
-        sparse_rem[col] = 0x3F;
-    }
-    let mut mixed_rem = [0u8; 256];
-    for (i, slot) in mixed_rem.iter_mut().enumerate() {
-        *slot = if i % 5 == 0 {
-            0
-        } else {
-            ((i as u8).wrapping_mul(37) ^ 0x5A) & 0x7F
-        };
-    }
-
-    let cases: &[(&str, [u64; 16], [u8; 256])] = &[
-        ("dense_full_rem", random_words, [0x3F; 256]),
-        ("dense_all_zero_rem", random_words, [0x00; 256]),
-        ("dense_sparse_rem", random_words, sparse_rem),
-        ("dense_mixed_rem", random_words, mixed_rem),
-        ("all_air_full_rem", all_zero_words, [0xFF; 256]),
-        ("all_opaque_mixed_rem", all_f_words, mixed_rem),
-    ];
-
-    for &(label, words, rem) in cases {
-        let mut expected_hits = [0xAAu8; 256];
-        let expected_bits =
-            scan_u4_plane_hits_with_isa(&words, &lut, &rem, &mut expected_hits, Isa::Scalar);
-
-        // Verify bitmask consistency with hits_out.
-        for (col, &h) in expected_hits.iter().enumerate() {
-            let bit = (expected_bits[col >> 6] >> (col & 63)) & 1;
-            assert_eq!(
-                bit != 0,
-                h != 0,
-                "{label}: scalar bitmask inconsistency at col={col}"
-            );
-        }
-
-        for isa in Isa::supported_list() {
-            let mut got_hits = [0x55u8; 256];
-            let got_bits = scan_u4_plane_hits_with_isa(&words, &lut, &rem, &mut got_hits, isa);
-            assert_eq!(
-                got_bits, expected_bits,
-                "{label}: hit bitmask mismatch on {isa:?}"
-            );
-            assert_eq!(
-                got_hits, expected_hits,
-                "{label}: hits_out mismatch on {isa:?}"
-            );
-        }
-    }
-
-    // Single-column impulse sweep across every column 0..256 and nibble 0..16.
     for col in 0..256usize {
-        let mut words = [0u64; 16];
-        let nib = ((col % 15) + 1) as u64; // non-zero lut entry
-        words[col / 16] = nib << ((col % 16) * 4);
-        let mut rem = [0u8; 256];
-        rem[col] = 0xFF;
-        let mut expected_hits = [0u8; 256];
-        let expected_bits =
-            scan_u4_plane_hits_with_isa(&words, &lut, &rem, &mut expected_hits, Isa::Scalar);
-        assert_eq!(expected_bits[col >> 6], 1u64 << (col & 63));
+        let y = col % 16;
+        let nibble = (col % 15) + 1;
+        let mut words = [0u64; 256];
+        words[y * 16 + col / 16] = (nibble as u64) << ((col % 16) * 4);
+        // Only this column still waits for its heights, for every map.
+        let mut init_rem = [0u8; 256];
+        init_rem[col] = 0x7F;
+        let mut expected_rem = init_rem;
+        expected_rem[col] &= !lut[nibble];
+        let mut expected_heights = [[u16::MAX; 256]; 7];
+        let mut expected_remaining = [1u16; 7];
+        for m in 0..7 {
+            if lut[nibble] >> m & 1 != 0 {
+                expected_heights[m][col] = 129 + y as u16;
+                expected_remaining[m] = 0;
+            }
+        }
         for isa in Isa::supported_list() {
-            let mut got_hits = [0xFFu8; 256];
-            let got_bits = scan_u4_plane_hits_with_isa(&words, &lut, &rem, &mut got_hits, isa);
-            assert_eq!(got_bits, expected_bits, "impulse col={col} on {isa:?}");
-            assert_eq!(got_hits, expected_hits, "impulse hits col={col} on {isa:?}");
+            let mut rem = init_rem;
+            let mut heights = [[u16::MAX; 256]; 7];
+            let mut remaining = [1u16; 7];
+            scan_u4_section_heights_with_isa(
+                &words,
+                &lut,
+                129,
+                7,
+                &mut rem,
+                &mut heights,
+                &mut remaining,
+                isa,
+            );
+            assert_eq!(rem, expected_rem, "rem col={col} on {isa:?}");
+            assert_eq!(heights, expected_heights, "heights col={col} on {isa:?}");
+            assert_eq!(
+                remaining, expected_remaining,
+                "remaining col={col} on {isa:?}"
+            );
         }
     }
 }

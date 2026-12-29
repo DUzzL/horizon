@@ -5340,7 +5340,7 @@ fn the_level_chooses_the_state_a_block_is_placed_in() {
         item: "minecraft:furnace".into(),
         can_use_game_master_blocks: false,
     };
-    assert!(b.directional_can_place(&mut level, &mut ticks, &dispenser));
+    assert!(b.block_place_can_place(&mut level, &mut ticks, &dispenser));
     let outcome = b.place_block(&mut level, &mut ticks, &dispenser);
     assert_eq!(
         outcome,

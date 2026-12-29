@@ -57,8 +57,8 @@ ChunkMap.getChunkToSend	inline	crates/horizon-client/src/lan/hub.rs::Hub::next_b
 ChunkMap.dumpChunks	skip:debug		CSV chunk dump
 ChunkMap.printFuture	skip:debug
 ChunkMap.readChunk	port	crates/horizon-client/src/save.rs::SaveDir::read_record	reads the raw record (pending writes first); the upgrade is done when the world opens
-ChunkMap.upgradeChunkTag	inline	crates/horizon-world/src/datafix/files.rs::upgrade_world_data	chunks are upgraded all at once when an older world opens, not as each is read
-ChunkMap.getChunkDataFixContextTag	inline	crates/horizon-world/src/datafix/files.rs::upgrade_world_data	dimension id and generator type passed to update_chunk per dimension folder
+ChunkMap.upgradeChunkTag	inline	crates/horizon-world/src/datafix/files.rs::upgrade_world_data_with	chunks are upgraded all at once when an older world opens, not as each is read
+ChunkMap.getChunkDataFixContextTag	inline	crates/horizon-world/src/datafix/files.rs::upgrade_world_data_with	dimension id and generator type passed to update_chunk per dimension folder
 ChunkMap.forEachBlockTickingChunk	port	crates/horizon-client/src/ticket_levels.rs::Levels::random_ticking	simulation entity ticking and a ticking chunk
 ChunkMap.anyPlayerCloseEnoughForSpawningInternal	inline	crates/horizon-client/src/game/mobs/natural_spawning.rs::Game::spawning_chunks	any non-spectator within 128 blocks of the chunk centre
 ChunkMap.playerIsCloseEnoughForSpawning	port	crates/horizon-client/src/game/mobs/natural_spawning.rs::close_enough_for_spawning

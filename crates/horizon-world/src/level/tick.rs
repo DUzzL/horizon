@@ -1483,7 +1483,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             p.stage,
             stage,
         );
-        let _ = self.bamboo_height_above(pos);
         self.set_block(above(pos), next, 3);
     }
     /// `VineBlock.randomTick`.

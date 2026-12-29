@@ -451,10 +451,6 @@ pub fn register_loader(loader: Loader) -> bool {
     LOADER.set(loader).is_ok()
 }
 
-pub fn has_loader() -> bool {
-    LOADER.get().is_some()
-}
-
 pub fn load(server_toml: &str, world_dir: &Path) -> Loaded {
     LOADER.get().map_or(Loaded::MissingLoader, |loader| {
         loader(server_toml, world_dir)

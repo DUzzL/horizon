@@ -19,12 +19,6 @@ pub fn sign_classify_isa() -> Isa {
     SIGN_CLASSIFY_WISDOM.isa()
 }
 
-/// Returns the cached optimal [`Isa`] for 256-column top-index scans.
-#[inline]
-pub fn column_top_isa() -> Isa {
-    COLUMN_TOP_WISDOM.isa()
-}
-
 fn calibrate_sign_classify() -> CpuWisdom {
     const N: usize = 16 * 16 * 64;
     let density: Vec<f32> = (0..N)

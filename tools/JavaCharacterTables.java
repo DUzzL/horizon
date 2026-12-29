@@ -1,10 +1,9 @@
 // Generates and dumps the tables behind crates/horizon-core/src/java_character.rs from the public
-// java.lang.Character API (isLetterOrDigit(char), digit(char, int)); no JDK implementation source is read.
+// java.lang.Character API (digit(char, int)); no JDK implementation source is read.
 //
-//   java tools/JavaCharacterTables.java tables   prints LETTER_OR_DIGIT and DIGITS as Rust source
-//   java tools/JavaCharacterTables.java dump     prints "unit letterOrDigit [digit for each of 39 radices]" for
-//                                                every unit that is a letter or digit (the digits only when
-//                                                some radix accepts it), for the daily test
+//   java tools/JavaCharacterTables.java tables   prints DIGITS as Rust source
+//   java tools/JavaCharacterTables.java dump     prints "unit [digit for each of 39 radices]" for every
+//                                                unit that some radix accepts, for the daily test
 //                                                java_character::tests::matches_java_character
 //
 // Tables in the repository were produced by:
@@ -36,20 +35,8 @@ public final class JavaCharacterTables {
     }
 
     static void tables() {
-        System.out.println("const LETTER_OR_DIGIT: &[(u16, u16)] = &[");
-        int start = -1;
-        for (int unit = 0; unit <= 0x10000; unit++) {
-            boolean in = unit <= 0xFFFF && Character.isLetterOrDigit((char) unit);
-            if (in && start < 0) {
-                start = unit;
-            } else if (!in && start >= 0) {
-                System.out.printf("    (0x%04X, 0x%04X),%n", start, unit - 1);
-                start = -1;
-            }
-        }
-        System.out.println("];");
-        System.out.println();
         System.out.println("const DIGITS: &[(u16, u16, u8)] = &[");
+        int start = -1;
         int first = 0;
         int previous = -1;
         for (int unit = 0; unit <= 0x10000; unit++) {
@@ -71,7 +58,6 @@ public final class JavaCharacterTables {
     static void dump() {
         for (int unit = 0; unit <= 0xFFFF; unit++) {
             char c = (char) unit;
-            boolean letterOrDigit = Character.isLetterOrDigit(c);
             StringBuilder digits = new StringBuilder();
             boolean any = false;
             for (int radix : RADICES) {
@@ -79,8 +65,8 @@ public final class JavaCharacterTables {
                 any |= value >= 0;
                 digits.append(' ').append(value);
             }
-            if (letterOrDigit || any) {
-                System.out.println(unit + " " + letterOrDigit + (any ? digits : ""));
+            if (any) {
+                System.out.println(unit + digits.toString());
             }
         }
     }

@@ -127,20 +127,30 @@ fn block_states_take_their_new_field_names() {
     assert_eq!(chunk.get("DataVersion"), Some(&Tag::Int(CURRENT)));
 }
 
+/// `upgrade_block_state` of the state `old`, saved at `data_version`.
+fn upgraded_state(data_version: i32, old: &str) -> Tag {
+    let Tag::Compound(old) = snbt(old) else {
+        panic!("expected a compound: {old}");
+    };
+    Tag::Compound(upgrade_block_state(data_version, old).unwrap())
+}
+
 #[test]
 fn block_states_from_the_flattening_on_are_not_renamed() {
-    if !tables::available() {
-        eprintln!("skipping: no prepared datafix tables");
-        return;
-    }
-    let props = [("facing".to_owned(), "north".to_owned())];
     assert_eq!(
-        native_upgrade_block_state("minecraft:oak_stairs", &props, FLATTENING),
-        ("minecraft:oak_stairs".to_owned(), props.to_vec())
+        upgraded_state(
+            FLATTENING,
+            "{Name: \"minecraft:oak_stairs\", Properties: {facing: \"north\"}}"
+        ),
+        snbt("{id: \"minecraft:oak_stairs\", properties: {facing: \"north\"}}")
     );
+    // The 1.12 state of granite, written after the flattening.
     assert_eq!(
-        native_upgrade_block_state("minecraft:no_such_block", &[], 1400),
-        ("minecraft:no_such_block".to_owned(), Vec::new())
+        upgraded_state(
+            FLATTENING,
+            "{Name: \"minecraft:stone\", Properties: {variant: \"granite\"}}"
+        ),
+        snbt("{id: \"minecraft:stone\", properties: {variant: \"granite\"}}")
     );
 }
 
@@ -150,15 +160,16 @@ fn block_states_from_before_the_flattening_take_their_new_names() {
         eprintln!("skipping: no prepared datafix tables");
         return;
     }
-    let granite = [("variant".to_owned(), "granite".to_owned())];
     assert_eq!(
-        native_upgrade_block_state("minecraft:stone", &granite, 1400),
-        ("minecraft:granite".to_owned(), Vec::new())
+        upgraded_state(
+            1400,
+            "{Name: \"minecraft:stone\", Properties: {variant: \"granite\"}}"
+        ),
+        snbt("{id: \"minecraft:granite\"}")
     );
-    // The same state written after the flattening is not upgraded.
     assert_eq!(
-        native_upgrade_block_state("minecraft:stone", &granite, FLATTENING),
-        ("minecraft:stone".to_owned(), granite.to_vec())
+        upgraded_state(1400, "{Name: \"minecraft:no_such_block\"}"),
+        snbt("{id: \"minecraft:no_such_block\"}")
     );
 }
 

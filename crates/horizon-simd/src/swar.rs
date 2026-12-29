@@ -1,8 +1,7 @@
 //! Zero-cost, 100% safe SWAR (SIMD Within A Register) lane-packed `u64` primitives.
 //!
 //! These `Copy` + `const fn` wrappers pack 16× 4-bit lanes ([`Swar4x16`]) or 8× 8-bit lanes
-//! ([`Swar8x8`]) into a single `u64` with branchless lane comparisons, first-set lookup
-//! (`trailing_zeros`, lowering to baseline-safe `rep bsf` on x86-64), and multiply-shift lane
+//! ([`Swar8x8`]) into a single `u64` with branchless lane equality and multiply-shift lane
 //! counting (**zero `popcnt` or `lzcnt`** on all x86-64 baselines).
 //!
 //! Use `swar` directly for word-level queries, non-power-of-two/tail scalar paths, single-row
@@ -71,64 +70,16 @@ impl Swar4x16 {
         SwarMask4x16(!(lo3.wrapping_add(!HI_4) | v) & HI_4)
     }
 
-    /// Lane-wise inequality comparison (`self[k] != other[k]`).
-    #[inline(always)]
-    pub const fn lanes_ne(self, other: Self) -> SwarMask4x16 {
-        self.lanes_eq(other).not_mask()
-    }
-
     /// Lane-wise equality against a single 4-bit constant (`nibble & 0xF`).
     #[inline(always)]
     pub const fn eq_nibble(self, nibble: u8) -> SwarMask4x16 {
         self.lanes_eq(Self::splat(nibble))
     }
 
-    /// Lane-wise inequality against a single 4-bit constant (`nibble & 0xF`).
-    #[inline(always)]
-    pub const fn ne_nibble(self, nibble: u8) -> SwarMask4x16 {
-        self.lanes_ne(Self::splat(nibble))
-    }
-
-    /// Lane-wise unsigned `>=` comparison against `limit` (`0..=16`), exact per lane with zero
-    /// cross-lane carry propagation.
-    #[inline(always)]
-    pub const fn ge_nibble(self, limit: u8) -> SwarMask4x16 {
-        if limit == 0 {
-            return SwarMask4x16::ALL;
-        }
-        if limit >= 16 {
-            return SwarMask4x16::EMPTY;
-        }
-        let bias = ((16 - limit) as u64) * ONES_8;
-        let even = self.0 & EVEN_NIB_MASK;
-        let odd = (self.0 >> 4) & EVEN_NIB_MASK;
-        let even_ge = (even.wrapping_add(bias) & 0x1010_1010_1010_1010) >> 1;
-        let odd_ge = (odd.wrapping_add(bias) & 0x1010_1010_1010_1010) << 3;
-        SwarMask4x16(even_ge | odd_ge)
-    }
-
-    /// Lane-wise unsigned `<` comparison against `limit` (`0..=16`).
-    #[inline(always)]
-    pub const fn lt_nibble(self, limit: u8) -> SwarMask4x16 {
-        self.ge_nibble(limit).not_mask()
-    }
-
     /// Returns `true` if any lane equals `nibble & 0xF`.
     #[inline(always)]
     pub const fn any_of(self, nibble: u8) -> bool {
         self.eq_nibble(nibble).any()
-    }
-
-    /// Returns `true` if every lane equals `nibble & 0xF`.
-    #[inline(always)]
-    pub const fn all_of(self, nibble: u8) -> bool {
-        self.0 == Self::splat(nibble).0
-    }
-
-    /// Returns `true` if no lane equals `nibble & 0xF`.
-    #[inline(always)]
-    pub const fn none_of(self, nibble: u8) -> bool {
-        self.eq_nibble(nibble).none()
     }
 
     /// Packs 16 `u32` values (truncating each with `& 0xF`) into one `Swar4x16` using a balanced
@@ -339,12 +290,6 @@ impl SwarMask4x16 {
         self.0 != 0
     }
 
-    /// Returns `true` if no lanes are set.
-    #[inline(always)]
-    pub const fn none(self) -> bool {
-        self.0 == 0
-    }
-
     /// Returns `true` if all 16 lanes are set.
     #[inline(always)]
     pub const fn all(self) -> bool {
@@ -367,18 +312,6 @@ impl SwarMask4x16 {
     #[inline(always)]
     pub const fn and(self, other: Self) -> Self {
         Self(self.0 & other.0)
-    }
-
-    /// Index (`0..16`) of the lowest set lane, or `None` if empty.
-    ///
-    /// Uses `trailing_zeros()`, which emits baseline-safe `rep bsf` on x86-64 (never `lzcnt`).
-    #[inline(always)]
-    pub const fn find_first_set(self) -> Option<usize> {
-        if self.0 == 0 {
-            None
-        } else {
-            Some((self.0.trailing_zeros() >> 2) as usize)
-        }
     }
 
     /// Branchless count of set lanes (`0..=16`) using pairwise nibble addition + multiply-shift
@@ -468,40 +401,16 @@ impl Swar8x8 {
         SwarMask8x8(!(lo7.wrapping_add(!HI_8) | v) & HI_8)
     }
 
-    /// Lane-wise inequality comparison (`self[k] != other[k]`).
-    #[inline(always)]
-    pub const fn lanes_ne(self, other: Self) -> SwarMask8x8 {
-        self.lanes_eq(other).not_mask()
-    }
-
     /// Lane-wise equality against a single byte constant.
     #[inline(always)]
     pub const fn eq_byte(self, byte: u8) -> SwarMask8x8 {
         self.lanes_eq(Self::splat(byte))
     }
 
-    /// Lane-wise inequality against a single byte constant.
-    #[inline(always)]
-    pub const fn ne_byte(self, byte: u8) -> SwarMask8x8 {
-        self.lanes_ne(Self::splat(byte))
-    }
-
     /// Returns `true` if any lane equals `byte`.
     #[inline(always)]
     pub const fn any_of(self, byte: u8) -> bool {
         self.eq_byte(byte).any()
-    }
-
-    /// Returns `true` if every lane equals `byte`.
-    #[inline(always)]
-    pub const fn all_of(self, byte: u8) -> bool {
-        self.0 == Self::splat(byte).0
-    }
-
-    /// Returns `true` if no lane equals `byte`.
-    #[inline(always)]
-    pub const fn none_of(self, byte: u8) -> bool {
-        self.eq_byte(byte).none()
     }
 
     /// Packs 8 `u32` values (truncating each with `as u8`) into one `Swar8x8`.
@@ -622,12 +531,6 @@ impl SwarMask8x8 {
         self.0 != 0
     }
 
-    /// Returns `true` if no lanes are set.
-    #[inline(always)]
-    pub const fn none(self) -> bool {
-        self.0 == 0
-    }
-
     /// Returns `true` if all 8 lanes are set.
     #[inline(always)]
     pub const fn all(self) -> bool {
@@ -650,16 +553,6 @@ impl SwarMask8x8 {
     #[inline(always)]
     pub const fn and(self, other: Self) -> Self {
         Self(self.0 & other.0)
-    }
-
-    /// Index (`0..8`) of the lowest set lane, or `None` if empty.
-    #[inline(always)]
-    pub const fn find_first_set(self) -> Option<usize> {
-        if self.0 == 0 {
-            None
-        } else {
-            Some((self.0.trailing_zeros() >> 3) as usize)
-        }
     }
 
     /// Branchless count of set lanes (`0..=8`) via multiply-shift (`* 0x0101_0101_0101_0101 >> 56`).
@@ -721,41 +614,23 @@ mod tests {
             assert_eq!(packed.get(lane), lane as u8);
             let m = packed.eq_nibble(lane as u8);
             assert!(m.any());
-            assert!(!m.none());
             assert!(!m.all());
-            assert_eq!(m.find_first_set(), Some(lane));
+            assert_eq!(m.to_raw(), 0x8 << (4 * lane));
             assert_eq!(m.count_set(), 1);
             assert_eq!((!m).count_set(), 15);
+            assert_eq!((m | !m), SwarMask4x16::ALL);
+            assert_eq!((m & !m), SwarMask4x16::EMPTY);
             assert!(packed.any_of(lane as u8));
-            assert!(!packed.all_of(lane as u8));
-            assert!(!packed.none_of(lane as u8));
         }
 
         // All-16-set edge case (catches 4-bit multiply-shift overflow bugs).
         for nib in 0..16u8 {
             let uniform = Swar4x16::splat(nib);
-            assert!(uniform.all_of(nib));
             assert!(uniform.any_of(nib));
-            assert!(!uniform.none_of(nib));
             let eq = uniform.eq_nibble(nib);
             assert!(eq.all());
             assert_eq!(eq.count_set(), 16);
-            assert_eq!(eq.find_first_set(), Some(0));
-            let ne = uniform.ne_nibble(nib);
-            assert!(ne.none());
-            assert_eq!(ne.count_set(), 0);
-            assert_eq!(ne.find_first_set(), None);
-        }
-
-        // Exhaustive `ge_nibble` / `lt_nibble` across every limit `0..=16`.
-        for limit in 0..=16u8 {
-            let ge = packed.ge_nibble(limit);
-            let lt = packed.lt_nibble(limit);
-            assert_eq!(ge.count_set(), u32::from(16 - limit));
-            assert_eq!(lt.count_set(), u32::from(limit));
-            assert_eq!(ge.find_first_set(), (limit < 16).then_some(limit as usize));
-            assert_eq!((ge | lt), SwarMask4x16::ALL);
-            assert_eq!((ge & lt), SwarMask4x16::EMPTY);
+            assert_eq!((!eq).count_set(), 0);
         }
 
         // Remap with high bits set in table entries.
@@ -776,7 +651,7 @@ mod tests {
             assert_eq!(packed.get(i), (i * 31 + 7) as u8);
             let m = packed.eq_byte((i * 31 + 7) as u8);
             assert_eq!(m.count_set(), 1);
-            assert_eq!(m.find_first_set(), Some(i));
+            assert_eq!(m.to_raw(), 0x80 << (8 * i));
             assert_eq!((!m).count_set(), 7);
         }
 
@@ -791,11 +666,8 @@ mod tests {
 
         for byte in [0u8, 1, 127, 128, 254, 255] {
             let uniform = Swar8x8::splat(byte);
-            assert!(uniform.all_of(byte));
             assert_eq!(uniform.eq_byte(byte).count_set(), 8);
-            assert_eq!(uniform.eq_byte(byte).find_first_set(), Some(0));
-            assert_eq!(uniform.ne_byte(byte).count_set(), 0);
-            assert_eq!(uniform.ne_byte(byte).find_first_set(), None);
+            assert_eq!((!uniform.eq_byte(byte)).count_set(), 0);
         }
     }
 

@@ -550,7 +550,6 @@ pub struct TerrainFeatureAccess<'a, 'r, B: TerrainBlockStates, F> {
 }
 enum UpgradeHeightPolicy {
     Unrestricted,
-    Fixed(super::write_zone::UpgradeWriteHeight),
     Center(horizon_core::position::ChunkPos),
 }
 impl<'a, 'r, B: TerrainBlockStates, F> TerrainFeatureAccess<'a, 'r, B, F> {
@@ -565,12 +564,6 @@ impl<'a, 'r, B: TerrainBlockStates, F> TerrainFeatureAccess<'a, 'r, B, F> {
     /// Apply the horizontal write radius before invoking mutation policy/effects.
     pub fn with_write_zone(mut self, zone: super::write_zone::GenerationWriteZone) -> Self {
         self.write_zone = Some(zone);
-        self
-    }
-    /// Use an explicit height interval. For live generation lifecycle state,
-    /// prefer `with_upgrade_center`, which observes changes made by callbacks.
-    pub fn with_upgrade_height(mut self, height: super::write_zone::UpgradeWriteHeight) -> Self {
-        self.upgrade_height = UpgradeHeightPolicy::Fixed(height);
         self
     }
     /// Read the resident center chunk's upgrade state before each write. The
@@ -611,7 +604,6 @@ impl<'r, B: TerrainBlockStates, F> TerrainFeatureAccess<'_, 'r, B, F> {
         }
         let height = match self.upgrade_height {
             UpgradeHeightPolicy::Unrestricted => None,
-            UpgradeHeightPolicy::Fixed(height) => Some(height),
             UpgradeHeightPolicy::Center(center) => {
                 let chunk = self.region.chunk(center.x, center.z)?;
                 chunk.is_upgrading().then(|| {

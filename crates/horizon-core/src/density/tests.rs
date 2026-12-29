@@ -24,6 +24,87 @@ fn clamp_rejects_invalid_bounds_after_sampling_its_input() {
 }
 
 #[test]
+fn scalar_unary_operations_match_independent_values() {
+    let nan = f32::from_bits(0x7fc0_0001);
+    let clamp = UnaryOp::Clamp {
+        min: -1.0,
+        max: 1.0,
+    };
+    for (operation, input, expected) in [
+        (UnaryOp::Abs, -2.5, 2.5),
+        (UnaryOp::Negate, 1.5, -1.5),
+        (UnaryOp::Square, -3.0, 9.0),
+        (UnaryOp::Cube, 2.0, 8.0),
+        (UnaryOp::LeakyRelu(0.5), -4.0, -2.0),
+        (UnaryOp::LeakyRelu(0.5), 4.0, 4.0),
+        (UnaryOp::LeakyRelu(0.25), -4.0, -1.0),
+        (UnaryOp::Reciprocal, 4.0, 0.25),
+        (UnaryOp::Sign, -7.0, -1.0),
+        (UnaryOp::Sign, 7.0, 1.0),
+        // Zero and NaN operands come back unchanged.
+        (UnaryOp::Sign, -0.0, -0.0),
+        (UnaryOp::Sign, nan, nan),
+        (UnaryOp::Squeeze, 0.0, 0.0),
+        (clamp, 5.0, 1.0),
+        (clamp, -5.0, -1.0),
+        (clamp, 0.5, 0.5),
+        // `Math.min` and `Math.max` answer the canonical NaN.
+        (clamp, nan, f32::NAN),
+    ] {
+        assert_eq!(
+            operation.apply(input, false).to_bits(),
+            expected.to_bits(),
+            "{operation:?} of {input}"
+        );
+    }
+    // Squeeze clamps to [-1, 1] before the cubic, so 2 behaves as 1: 11/24.
+    let squeezed = UnaryOp::Squeeze.apply(2.0, false);
+    assert!((squeezed - 11.0 / 24.0).abs() < 1e-7, "{squeezed}");
+    assert_eq!(
+        squeezed.to_bits(),
+        UnaryOp::Squeeze.apply(1.0, false).to_bits()
+    );
+}
+
+#[test]
+fn scalar_binary_operations_match_independent_values() {
+    let nan = f32::from_bits(0x7fc0_0001);
+    let minimum = BinaryOp::Minimum {
+        right_min: f32::NEG_INFINITY,
+    };
+    let maximum = BinaryOp::Maximum {
+        right_max: f32::INFINITY,
+    };
+    for (operation, left, right, expected) in [
+        (BinaryOp::Add, 1.5, 2.25, 3.75),
+        (BinaryOp::Subtract, 1.5, 2.25, -0.75),
+        (BinaryOp::Multiply, 2.0, 3.0, 6.0),
+        (BinaryOp::Divide, 1.0, 4.0, 0.25),
+        // A zero left operand of either sign answers +0 without reading the right one.
+        (BinaryOp::Multiply, -0.0, -3.0, 0.0),
+        (BinaryOp::Divide, -0.0, 3.0, 0.0),
+        (minimum, 2.0, 1.0, 1.0),
+        (maximum, 2.0, 1.0, 2.0),
+        (minimum, nan, 1.0, f32::NAN),
+        (maximum, 1.0, nan, f32::NAN),
+    ] {
+        let sampler = BinarySampler {
+            left: Arc::new(ConstantSampler(left)),
+            right: Arc::new(ConstantSampler(right)),
+            operation,
+        };
+        let value = sampler
+            .sample_value(&mut SamplerContext::default(), [0; 3])
+            .unwrap();
+        assert_eq!(
+            value.to_bits(),
+            expected.to_bits(),
+            "{operation:?} of {left} and {right}"
+        );
+    }
+}
+
+#[test]
 fn tail_writes_follow_the_selected_bulk_sampler() {
     let mut context = SamplerContext::default();
     let volume = DensityVolume::new([2, 3, 2], [-3, -4, -5], [1, 2, 1]).unwrap();

@@ -216,24 +216,6 @@ pub fn fall_reset_player_box(at: Vec3) -> Aabb {
         Vec3::new(at.x + half, at.y + height, at.z + half),
     )
 }
-/// The bounding box of a shape at `p`, or none when the shape is empty.
-pub fn shape_bounding_box(shape: &VoxelShape, p: BlockPos) -> Option<Aabb> {
-    let mut boxes = shape.boxes().iter();
-    let first = boxes.next()?;
-    let offset = Vec3::from_block(p);
-    let mut min = first.min_position().components();
-    let mut max = first.max_position().components();
-    for b in boxes {
-        for i in 0..3 {
-            min[i] = min[i].min(b.min_position().components()[i]);
-            max[i] = max[i].max(b.max_position().components()[i]);
-        }
-    }
-    Some(Aabb::new(
-        Vec3::new(min[0], min[1], min[2]).add_vector(offset),
-        Vec3::new(max[0], max[1], max[2]).add_vector(offset),
-    ))
-}
 /// `ServerPlayer.fallDamageResettingHack(to)` from `position() == from`: visit
 /// every block intersected between the two positions, resetting fall distance
 /// at portals and at tagged blocks whose entity-inside shape the movement
