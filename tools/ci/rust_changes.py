@@ -154,8 +154,8 @@ UNKNOWN_CHANGE = "Cargo.lock"
 def needs_tooling(changes):
     paths = [path for _, path in changes]
     return needs_rust(paths) or any(
-        path.startswith(("tools/", "tests/", ".github/", "docs/modding/", "roadmap/"))
-        or path in {"README.md", "ROADMAP.md", "docs/README.md"}
+        path.startswith(("tools/", "tests/", ".github/", "docs/modding/"))
+        or path in {"README.md", "docs/README.md"}
         # Tests check linked target existence, even when they do not read its contents.
         or status != "M"
         for status, path in changes
@@ -217,7 +217,6 @@ PLATFORM_CODE = (r"target_(os|vendor|family|env|arch|endian)|macos|cfg.*[^a-z_](
 # tests/test_ci_rust_changes.py, which finds every such declaration in crates/.
 MACOS_MODULES = {
     "crates/horizon-client/src/game/interface/pad/hardware/steam_sdl/macos.rs",
-    "crates/horizon-mod-package/src/holder.rs",
     "crates/horizon-mod-package/src/local_control/windows.rs",
     "crates/horizon-mod-package/src/local_control/windows_tests.rs",
     "crates/horizon-narrator/src/speech/mac.rs",
