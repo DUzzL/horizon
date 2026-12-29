@@ -15,14 +15,13 @@ we have to the max") every job that can runs on our own machines, and GitHub's p
 | `playhorizon-ci-1`, `playhorizon-ci-2` | playhorizon | `playhorizon-ci` | Nothing routed since 2026-11-03 (they took `checks` of this repository's own pull requests with the old `SELF_HOSTED_CI=all`) |
 | `playhorizon-horizon` | playhorizon, when registered | `horizon-game` | Pull-request parity ([release-flow.md](release-flow.md#the-parity-job)): automatic only with `SELF_HOSTED_PARITY=true`, otherwise only a `run-parity`/`frame-identity` label queues it; no current repository runner advertises this label |
 | `z2-parity-main` | z2-mini Linux, dedicated service user | `horizon-parity-main` | `parity-main` every night and on trusted manual dispatches on `main` |
-| `ludovics-mac-mini*` | Mac mini, gone since 2026-12 | `horizon-release`, `horizon-nightly` | The nightly audit and any remaining Mac-only job wait for a Mac; the game and SDK use `blacksmith-12vcpu-macos-15` |
+| Signing Mac | Mac mini, retired in December 2026 | `horizon-game`, `macOS` (audit) | The manual nightly audit waits for a matching runner. The game and SDK use `blacksmith-12vcpu-macos-15`. |
 
 The parity service has a private, read-only copy of the imported Minecraft data. Its systemd unit hides all user homes,
 has no access to SSH, Bitwarden or agent-vault files, denies private and tailnet network ranges, and runs a root-owned
 job-start hook. The hook accepts only this repository's `main` ref and trusted push, schedule or manual-dispatch events,
 so a workflow edited on a fork cannot use the data runner. It never publishes the data or a workspace artifact
-containing it. ludodesktop (the maintainer's desktop) runs no Horizon CI since 2026-11-17 (his decision): its
-runners were removed. playhorizon's runners are installed by `tools/ci/checks-runners.sh`. Every persistent checkout
+containing it. playhorizon's runners are installed by `tools/ci/checks-runners.sh`. Every persistent checkout
 (playhorizon's and the z2 service's) is kept small by [`tools/ci/git-slim.sh`](../tools/ci/git-slim.sh) before a job or
 while the runner is idle.
 
@@ -31,7 +30,9 @@ secret and neither publish nor release: `checks`' `verify` ([below](#verify-on-b
 `test` (Windows ARM64 on GitHub's),
 `cargo-horizon-mod`'s `plan`, `wasm std hosts`, `needs-info`, `stale pull requests`, `l10n (changed paths)`, and the bots whenever `SELF_HOSTED_CI=off` sends them away from ours.
 One exception holds secrets there: [hosted parity](#hosted-parity), started by hand, whose fetch step reads the
-maintainers' vanilla data.
+maintainers' vanilla data. `recordings` ([tuned-build.md](tuned-build.md#in-the-nightlies)) has that step too. It passes the
+prepared resources on to its Windows job sealed for a key pair made before the checkout, so no step has a secret of the data
+once code of the commit has run in its job, on main or on a `dry-run/recordings-*` branch.
 
 ## What stays on GitHub, and why
 
@@ -220,9 +221,18 @@ size, checkout path, toolchain, rustflags, no incremental compilation), so `carg
 in `~/.local/bin` first dates files that differ from `HEAD` and predate the session now: an edit made before main's
 last build would otherwise look already built. The sync also dates now every file that differs from the dispatched
 `testbox/*` ref, changed or not, so before the session's first build the same wrapper gives main's dates back to what
-matches main's disk, judged by content, uncommitted files included (`source_mtimes.py --worktree`). A `-p` selection resolves
-other features for shared dependencies and rebuilds those once (`-p horizon-client-lib --lib`: ~170 crates, 2.5 min on
-2026-12-10). After the checkout the job refreshes Git's index, because the CLI's sync (`git reset --hard`) would
+matches main's disk, judged by content, uncommitted files included (`source_mtimes.py --worktree`).
+
+The session also mounts `verify-lint`'s disk (`-verify-lint-own`, never saved), and the wrapper points `cargo clippy` at
+it, with the settings that job builds with. The two disks share one checkout, so a file gets main's date back only when
+both saw that content, at the newer of their two dates. A build script that declares no `rerun-if-changed` needs the
+exact date and would rebuild, so give each one that line. A clippy disk without its record of dates is emptied. Clippy also checks all workspace crates again when its arguments
+differ, so `verify-lint` and `pr_ready.py` run the same command.
+
+For `test`, `check`, `clippy` and `--example` builds without `--no-default-features`, the wrapper turns on Cargo's
+workspace feature unification: without it a `-p` selection resolves other features for
+shared dependencies and rebuilds those (`-p horizon-command --tests`: 63 crates, 49 s, against 5 and 10 s,
+2026-12-29). The launcher builds in a folder of its own, so `pr_ready.py` runs its checks beside the workspace's. After the checkout the job refreshes Git's index, because the CLI's sync (`git reset --hard`) would
 otherwise rewrite, and so date now, every file whose restored date the index did not know.
 
 A session ends after its idle timeout or at the job's 120-minute limit, whichever comes first. The idle timeout
@@ -553,13 +563,16 @@ light runners have no Rust. No parity runner: without a GPU the game would rende
 
 ## On playhorizon
 
+Configure the `playhorizon` SSH alias with your authorized runner account before using these commands,
+`tools/remote.sh` or the optional parity host. Check the account before piping a registration token to it.
+
 Installed by `tools/ci/checks-runners.sh` (run it there; it reads the registration token on stdin, so the token never
 touches the disk or the screen):
 
 ```sh
 gh api -X POST repos/horizon-rust/horizon/actions/runners/registration-token --jq .token |
-  ssh ludovic@playhorizon 'bash ~/horizon-install/checks-runners.sh install'
-ssh ludovic@playhorizon 'bash ~/horizon-install/checks-runners.sh status'
+  ssh playhorizon 'bash ~/horizon-install/checks-runners.sh install'
+ssh playhorizon 'bash ~/horizon-install/checks-runners.sh status'
 ```
 
 - Each runner is a systemd user service (`horizon-runner-ci-<n>`, `horizon-runner-light-<n>`) in
