@@ -1002,8 +1002,11 @@ fn unpack_all(
         )
         .map_err(|e| failed(compiler.version, e))?;
         let unpacked = match compiler.kind {
-            CToolchainKind::WinLibs => unpack_mingw(&archive, partial, stop),
-            CToolchainKind::LlvmMingw => unpack_llvm_mingw(&archive, partial, stop),
+            CToolchainKind::WinLibs => unpack_zip(&archive, partial, mingw_path, stop),
+            CToolchainKind::LlvmMingw => {
+                let prefix = partial.join(LLVM_MINGW_DIR);
+                unpack_zip(&archive, &prefix, llvm_mingw_path, stop)
+            }
         };
         let _ = fs::remove_file(&archive);
         unpacked.map_err(|e| failed(compiler.version, e))?;
@@ -1052,14 +1055,7 @@ fn unpack(
 /// Where a file of a component archive goes, relative to the prefix: `rustc-1.99.1-x/rustc/bin/rustc`
 /// → `bin/rustc`. None for the archive's own files and anything that would leave the prefix.
 fn component_path(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let parts: Vec<&std::ffi::OsStr> = path
-        .components()
-        .map(|c| match c {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let parts = names(path)?;
     match parts.as_slice() {
         [_, _, rest @ ..] if !rest.is_empty() && rest != ["manifest.in"] => {
             Some(rest.iter().collect())
@@ -1068,10 +1064,21 @@ fn component_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Unpacks MinGW-w64's zip into `prefix`: its `mingw64/` folder, documentation left out.
-fn unpack_mingw(
+/// The names `path` is made of; None when anything else is in it (a root, `..`).
+fn names(path: &Path) -> Option<Vec<&std::ffi::OsStr>> {
+    path.components()
+        .map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Unpacks a C toolchain's zip into `prefix`: each entry goes where `place` says, or stays out.
+fn unpack_zip(
     archive: &Path,
     prefix: &Path,
+    place: fn(&Path) -> Option<PathBuf>,
     stop: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
@@ -1079,7 +1086,7 @@ fn unpack_mingw(
     for i in 0..zip.len() {
         stop()?;
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let Some(relative) = entry.enclosed_name().and_then(|p| mingw_path(&p)) else {
+        let Some(relative) = entry.enclosed_name().and_then(|p| place(&p)) else {
             continue;
         };
         let to = prefix.join(&relative);
@@ -1096,44 +1103,11 @@ fn unpack_mingw(
     Ok(())
 }
 
-/// Unpacks LLVM-MinGW under `llvm-mingw/`. Release archives have either a versioned top folder or
-/// the toolchain folders at their root; both layouts are accepted, but paths may never escape it.
-fn unpack_llvm_mingw(
-    archive: &Path,
-    prefix: &Path,
-    stop: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    for i in 0..zip.len() {
-        stop()?;
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let Some(relative) = entry.enclosed_name().and_then(|p| llvm_mingw_path(&p)) else {
-            continue;
-        };
-        let to = prefix.join(LLVM_MINGW_DIR).join(&relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut out = fs::File::create(&to).map_err(|e| format!("{}: {e}", relative.display()))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", relative.display()))?;
-    }
-    Ok(())
-}
-
+/// Where a file of LLVM-MinGW's zip goes, relative to `llvm-mingw/`. Release archives have either
+/// a versioned top folder or the toolchain folders at their root; both layouts are accepted, but
+/// paths may never escape it.
 fn llvm_mingw_path(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let parts: Vec<&std::ffi::OsStr> = path
-        .components()
-        .map(|c| match c {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let parts = names(path)?;
     if parts.is_empty() {
         return None;
     }
@@ -1152,14 +1126,7 @@ fn llvm_mingw_path(path: &Path) -> Option<PathBuf> {
 /// None for its documentation (`mingw64/share/`, 50 MB of the 925), the folder itself and anything
 /// outside `mingw64/`.
 fn mingw_path(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let parts: Vec<&std::ffi::OsStr> = path
-        .components()
-        .map(|c| match c {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let parts = names(path)?;
     match parts.as_slice() {
         [top, first, ..] if *top == MINGW_DIR && *first != "share" => Some(parts.iter().collect()),
         _ => None,

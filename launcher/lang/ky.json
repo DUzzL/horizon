@@ -345,7 +345,6 @@
   "Free": "Акысыз",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Баарына акысыз. Биринчи жарык жарык көрүнүштүн артында күн чыгардан мурун асманды боёйт, көк акцент менен.",
   "Free for founders": "Негиздөөчүлөргө акысыз",
-  "Freed {size} of old caches": "Эски кэштерден {size} бошотулду",
   "Friend": "дос",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Башка жердеги достор ага азыркыдай жете алышпайт: Tailscale колдонуңуз (акысыз, роутериңизде эч нерсе өзгөрбөйт, сиз чакырган адамдар гана) же роутериңиздеги TCP портун {port} бул компьютерге багыттаңыз.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Бир Wi-Fi тармагындагы достор: Көп оюнчу, Серверди кошуңуз, анан бул даректи чаптаңыз.",

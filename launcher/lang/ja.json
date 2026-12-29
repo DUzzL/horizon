@@ -345,7 +345,6 @@
   "Free": "無料",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "全員に無料。ファーストライトは、日の出直前の空をライトの外観の背景に描き、ブルーのアクセントを添えます。",
   "Free for founders": "ファウンダーは無料",
-  "Freed {size} of old caches": "古いキャッシュを {size} 解放しました",
   "Friend": "フレンド",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "外部のフレンドは現状接続できません。Tailscale（無料、ルーター設定不要、招待した人だけ接続可能）を使用するか、ルーターでTCPポート {port} をこのコンピューターに転送してください。",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "同じWi-Fi内のフレンド向け：マルチプレイヤー > サーバー追加 で、このアドレスを貼り付けてください。",

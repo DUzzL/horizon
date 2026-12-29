@@ -1,7 +1,7 @@
-//! Attached Unix supervision. The target is an owned unreaped child, never a PID liveness guess.
+//! The signals an attached CLI gets while it owns a child, and the exit codes it passes on.
 use std::{
     io,
-    process::{Child, ExitStatus},
+    process::ExitStatus,
     sync::atomic::{AtomicU32, Ordering},
 };
 static PENDING: AtomicU32 = AtomicU32::new(0);
@@ -46,32 +46,6 @@ impl Forward {
     pub(crate) fn finish(mut self) -> Option<i32> {
         self.restore();
         self.pending()
-    }
-
-    /// Forward exact requests and reap. Set group only for a child spawned with process_group(0).
-    /// Ownership stays here until reaping, so the delivery id cannot be reused in this interval.
-    pub fn wait(&self, child: &mut Child, group: bool) -> io::Result<i32> {
-        loop {
-            let pending = PENDING.swap(0, Ordering::SeqCst);
-            if let Some(status) = child.try_wait()? {
-                return exit_code(status);
-            }
-            for (index, signal) in SIGNALS.into_iter().enumerate() {
-                if pending & (1 << index) == 0 {
-                    continue;
-                }
-                let id = child.id() as i32;
-                // SAFETY: child is owned and unreaped; group delivery additionally requires the
-                // caller's documented process_group(0) spawn, not an arbitrary process lookup.
-                if unsafe { libc::kill(if group { -id } else { id }, signal) } != 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error);
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
     }
 }
 /// Preserve ordinary codes and the conventional 128 + signal for Unix termination.

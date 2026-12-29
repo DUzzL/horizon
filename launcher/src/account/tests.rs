@@ -2464,7 +2464,9 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
     // The window's sign-in check at start-up asks first, and holds the account lock meanwhile.
     let checking = {
         let store = store.clone();
-        std::thread::spawn(move || session::status_with_progress(store.as_ref(), UUID, &|_| {}))
+        std::thread::spawn(move || {
+            session::statuses_with_progress(store.as_ref(), &[UUID.into()], &|_, _| {}).remove(0)
+        })
     };
     while asked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         std::thread::sleep(Duration::from_millis(1));

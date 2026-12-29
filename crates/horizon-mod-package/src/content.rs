@@ -1353,54 +1353,10 @@ pub const ENTITY_TEMPLATES: [&str; 47] = [
 /// native mod can replace with `register_goals`) and villager (whose is its
 /// brain), and the tameable cat, parrot and wolf (`TamableAnimal`): a type
 /// copying one tames, sits and follows its owner.
-pub const LIVING_TEMPLATES: [&str; 46] = [
-    "minecraft:blaze",
-    "minecraft:bogged",
-    "minecraft:breeze",
-    "minecraft:cat",
-    "minecraft:cave_spider",
-    "minecraft:creaking",
-    "minecraft:creeper",
-    "minecraft:drowned",
-    "minecraft:elder_guardian",
-    "minecraft:enderman",
-    "minecraft:endermite",
-    "minecraft:evoker",
-    "minecraft:frostbite",
-    "minecraft:ghast",
-    "minecraft:giant",
-    "minecraft:guardian",
-    "minecraft:hoglin",
-    "minecraft:husk",
-    "minecraft:illusioner",
-    "minecraft:magma_cube",
-    "minecraft:parched",
-    "minecraft:parrot",
-    "minecraft:phantom",
-    "minecraft:piglin",
-    "minecraft:piglin_brute",
-    "minecraft:pillager",
-    "minecraft:ravager",
-    "minecraft:shulker",
-    "minecraft:silverfish",
-    "minecraft:skeleton",
-    "minecraft:slime",
-    "minecraft:spider",
-    "minecraft:stray",
-    "minecraft:vex",
-    "minecraft:villager",
-    "minecraft:vindicator",
-    "minecraft:wandering_trader",
-    "minecraft:warden",
-    "minecraft:witch",
-    "minecraft:wither",
-    "minecraft:wither_skeleton",
-    "minecraft:wolf",
-    "minecraft:zoglin",
-    "minecraft:zombie",
-    "minecraft:zombie_villager",
-    "minecraft:zombified_piglin",
-];
+pub const LIVING_TEMPLATES: [&str; 46] = {
+    let [_, living @ ..] = ENTITY_TEMPLATES;
+    living
+};
 
 pub mod entity_sounds;
 mod entity_type;

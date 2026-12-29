@@ -345,7 +345,6 @@
   "Free": "Nemokama",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Nemokama visiems. Pirmoji šviesa nutapo dangų prieš pat saulėtekį už šviesios išvaizdos, su mėlynu akcentu.",
   "Free for founders": "Nemokama įkūrėjams",
-  "Freed {size} of old caches": "Atlaisvinta {size} senų podėlių",
   "Friend": "Draugas",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Draugai kitur negali jo pasiekti taip, kaip yra: naudokite „Tailscale“ (nemokama, maršruto parinktyje nieko nekeičiama, tik pakviesti žmonės) arba peradresuokite TCP prievadą{port}maršruto parinktuvu prie šio kompiuterio.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Draugai tame pačiame „Wi-Fi“ tinkle: kelių žaidėjų režimas, pridėkite serverį, tada įklijuokite šį adresą.",

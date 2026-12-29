@@ -1,7 +1,7 @@
 //! The Wardrobe's link to Horizon's cosmetics service ([docs/cosmetics.md](../../docs/cosmetics.md)):
 //! the catalogue, the account's own items and purchase history, what each slot wears and whether
 //! others see it, and whether the Wardrobe has anything to show yet (`Service::shop`). Buying and
-//! claiming happen on the website ([`SHOP_URL`]), except the founder set's free claim for players
+//! claiming happen on the website, except the founder set's free claim for players
 //! in countries Paddle, the shop's payment provider, doesn't serve (`Claim::here`,
 //! `Service::claim`): the service decides who that is, by country.
 //!
@@ -18,9 +18,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-/// Where cosmetics are bought and the founder set is claimed: the website's shop.
-pub const SHOP_URL: &str = horizon_addresses::SHOP;
 
 /// Why a request to the service failed, in words for the player.
 #[derive(Clone, Debug, PartialEq, Eq)]

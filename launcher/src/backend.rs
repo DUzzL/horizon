@@ -24,7 +24,6 @@ pub const REPO: &str = "horizon-rust/horizon";
 pub fn issues_url() -> String {
     horizon_addresses::ISSUES.to_owned()
 }
-pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
 /// The players' page on connecting an AI agent (https://playhorizon.dev/docs/agents).
 pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
@@ -318,30 +317,13 @@ fn installed_game_architecture(tag: &str) -> Option<InstalledGameArchitecture> {
     serde_json::from_slice(&fs::read(dir.join(GAME_BUILD_ARCHITECTURE)).ok()?)
         .ok()
         .or_else(|| {
-            let binary = pe_architecture_file(&dir.join(CLIENT))?;
+            let machine = crate::native_mods::pe_machine(&dir.join(CLIENT)).ok()?;
+            let binary = architecture_for_pe_machine(machine)?;
             Some(InstalledGameArchitecture {
                 requested: binary,
                 binary,
             })
         })
-}
-
-fn pe_architecture_file(path: &Path) -> Option<GameArchitecture> {
-    use std::io::{Seek, SeekFrom};
-
-    let mut file = fs::File::open(path).ok()?;
-    let mut dos = [0u8; 0x40];
-    file.read_exact(&mut dos).ok()?;
-    if &dos[..2] != b"MZ" {
-        return None;
-    }
-    let pe = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?);
-    file.seek(SeekFrom::Start(u64::from(pe))).ok()?;
-    let mut header = [0u8; 6];
-    file.read_exact(&mut header).ok()?;
-    (&header[..4] == b"PE\x00\x00")
-        .then(|| architecture_for_pe_machine(u16::from_le_bytes([header[4], header[5]])))
-        .flatten()
 }
 
 fn architecture_for_pe_machine(machine: u16) -> Option<GameArchitecture> {
@@ -6270,22 +6252,6 @@ mod tests {
     use std::cmp::Ordering::*;
     use std::ffi::OsStr;
 
-    fn pe_architecture(bytes: &[u8]) -> Option<GameArchitecture> {
-        if bytes.get(..2)? != b"MZ" {
-            return None;
-        }
-        let pe = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
-        if bytes.get(pe..pe.checked_add(4)?)? != b"PE\x00\x00" {
-            return None;
-        }
-        architecture_for_pe_machine(u16::from_le_bytes(
-            bytes
-                .get(pe.checked_add(4)?..pe.checked_add(6)?)?
-                .try_into()
-                .ok()?,
-        ))
-    }
-
     /// Run each removal in a child with its own launcher directories. Only the child gets the root.
     fn removal_test_root(key: &str, test: &str) -> Option<std::ffi::OsString> {
         if let Some(root) = std::env::var_os(key) {
@@ -7188,17 +7154,15 @@ pub fn {f}("
 
     #[test]
     fn windows_pe_machine_types_identify_the_installed_game_architecture() {
-        let pe = |machine: u16| {
-            let mut bytes = vec![0; 0x86];
-            bytes[..2].copy_from_slice(b"MZ");
-            bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-            bytes[0x80..0x84].copy_from_slice(b"PE\x00\x00");
-            bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
-            bytes
-        };
-        assert_eq!(pe_architecture(&pe(0x8664)), Some(GameArchitecture::X64));
-        assert_eq!(pe_architecture(&pe(0xaa64)), Some(GameArchitecture::Arm64));
-        assert_eq!(pe_architecture(b"not a PE executable"), None);
+        assert_eq!(
+            architecture_for_pe_machine(0x8664),
+            Some(GameArchitecture::X64)
+        );
+        assert_eq!(
+            architecture_for_pe_machine(0xaa64),
+            Some(GameArchitecture::Arm64)
+        );
+        assert_eq!(architecture_for_pe_machine(0x014c), None);
     }
 
     /// launcher.yml publishes a release even when its ARM64 build failed. An ARM64 launcher then

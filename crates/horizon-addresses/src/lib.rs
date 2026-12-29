@@ -53,9 +53,6 @@ pub const HORIZON_GITHUB_REPO: &str = "horizon-rust/horizon";
 /// Horizon's license and issue tracker, offered by the official build's Mods screen.
 pub const LICENSE: &str = "https://github.com/horizon-rust/horizon/blob/main/LICENSE";
 pub const ISSUES: &str = "https://github.com/horizon-rust/horizon/issues";
-/// The launcher's README, linked from its settings.
-pub const LAUNCHER_README: &str =
-    "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
 
 /// This repository under its pre-GitHub host, with the separator GitLab puts after the
 /// project (`/-/blob/...`): the signed release list still carries `links.docs` in this
@@ -113,9 +110,6 @@ pub const COMMUNITY_DISCORD: &str = "https://discord.gg/playhorizon";
 
 /// The sponsoring hosting provider’s referral page.
 pub const HOSTING_PARTNER: &str = "https://my.sculkhosting.com/ref/horizon";
-
-/// The official cosmetics shop.
-pub const SHOP: &str = "https://playhorizon.dev/shop";
 
 /// The official launcher installer's product home.
 pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";

@@ -87,20 +87,6 @@ pub fn minecraft_of<'a>(releases: &'a [Release], tag: &str) -> Option<&'a str> {
         .and_then(name)
 }
 
-/// The Minecraft version `tag` plays when it belongs to an earlier (outdated/unsupported) Minecraft
-/// version group; None when `releases` names no versions, `tag` has no known version, or `tag` is on
-/// the current Minecraft version.
-pub fn outdated_minecraft<'a>(releases: &'a [Release], tag: &str) -> Option<&'a str> {
-    let grouped = groups(releases)?;
-    let version = minecraft_of(releases, tag)?;
-    (version != grouped.current.minecraft).then_some(version)
-}
-
-/// Whether `tag` plays an earlier (outdated/unsupported) Minecraft version.
-pub fn is_outdated_minecraft(releases: &[Release], tag: &str) -> bool {
-    outdated_minecraft(releases, tag).is_some()
-}
-
 /// Filters `groups` for the Versions page according to `show_outdated`.
 ///
 /// When `show_outdated` is `true`, every earlier Minecraft version group, every untagged build,
@@ -184,21 +170,6 @@ pub fn installed_minecraft(dir: &Path) -> Option<String> {
         serde_json::from_str(&std::fs::read_to_string(dir.join("research-lock.json")).ok()?)
             .ok()?;
     name(lock["minecraft"]["version"].as_str()?).map(str::to_owned)
-}
-
-/// Fills in the Minecraft version of the listed builds the list names none for but that are installed
-/// here (`version_dir`: where a tag is installed), from the build's own files. A list published before
-/// the field still groups what is on this computer.
-pub fn fill_from_installed(
-    releases: &mut [Release],
-    installed: &[String],
-    version_dir: impl Fn(&str) -> std::path::PathBuf,
-) {
-    for release in releases.iter_mut().filter(|r| r.minecraft.is_none()) {
-        if installed.contains(&release.tag) {
-            release.minecraft = installed_minecraft(&version_dir(&release.tag));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -307,59 +278,10 @@ mod tests {
             r#"{"minecraft": {"version": "26.3", "manifest_sha1": "x"}}"#,
         )
         .unwrap();
-        let mut list = vec![
-            build("nightly-2026-12-13-7ec3f5b", Some("26.4"), true),
-            build("nightly-2026-12-06-11cd443", None, false),
-            build("nightly-2026-12-03-8c40222", None, false),
-        ];
-        let tags = vec![
-            "nightly-2026-12-06-11cd443".to_owned(),
-            "nightly-2026-12-03-8c40222".to_owned(),
-        ];
-        fill_from_installed(&mut list, &tags, |tag| dir.path().join(tag));
-        assert_eq!(list[1].minecraft.as_deref(), Some("26.3"));
-        // Installed, but with no lock file: still not known.
-        assert_eq!(list[2].minecraft, None);
-        assert_eq!(list[0].minecraft.as_deref(), Some("26.4"));
-    }
-
-    #[test]
-    fn outdated_minecraft_identifies_only_earlier_minecraft_versions() {
-        let list = [
-            build("nightly-2027-01-03-ccccccc", Some("26.4"), true),
-            build("nightly-2027-01-02-bbbbbbb", Some("26.4"), false),
-            build("nightly-2026-12-13-aaaaaaa", Some("26.3"), false),
-            build("nightly-2026-12-06-9999999", Some("26.3"), false),
-            build("nightly-2026-11-22-8888888", Some("26.2"), false),
-            build("nightly-2026-11-01-7777777", None, false),
-        ];
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2027-01-03-ccccccc"),
-            None
-        );
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2027-01-02-bbbbbbb"),
-            None
-        );
-        assert!(!is_outdated_minecraft(&list, "nightly-2027-01-02-bbbbbbb"));
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2026-12-13-aaaaaaa"),
-            Some("26.3")
-        );
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2026-12-06-9999999"),
-            Some("26.3")
-        );
-        assert!(is_outdated_minecraft(&list, "nightly-2026-12-06-9999999"));
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2026-11-22-8888888"),
-            Some("26.2")
-        );
-        assert_eq!(
-            outdated_minecraft(&list, "nightly-2026-11-01-7777777"),
-            None
-        );
-        assert_eq!(outdated_minecraft(&list, "missing"), None);
+        assert_eq!(installed_minecraft(&installed).as_deref(), Some("26.3"));
+        // Installed, but with no lock file: not known.
+        let without = dir.path().join("nightly-2026-12-03-8c40222");
+        assert_eq!(installed_minecraft(&without), None);
     }
 
     #[test]

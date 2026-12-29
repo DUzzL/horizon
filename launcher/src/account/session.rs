@@ -228,30 +228,8 @@ fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> 
 /// Call off the UI thread: unlocking the keychain can require user interaction.
 /// Waits at most `STATUS_WAIT` behind another account operation (`account list`, MCP).
 pub fn status(store: &dyn SecretStore, uuid: &str) -> Status {
-    status_within(store, uuid, &|_| {}, Some(STATUS_WAIT))
-}
-
-/// [`status`] for the launcher's own status workers: they run off the UI thread and show
-/// "Waiting for account access…" meanwhile, so they wait for the lock instead of answering
-/// [`BUSY`], which would show a false "Could not check sign-in" behind another account's renewal.
-pub fn status_with_progress(
-    store: &dyn SecretStore,
-    uuid: &str,
-    progress: &dyn Fn(Phase),
-) -> Status {
-    status_within(store, uuid, progress, None)
-}
-
-fn status_within(
-    store: &dyn SecretStore,
-    uuid: &str,
-    progress: &dyn Fn(Phase),
-    within: Option<Duration>,
-) -> Status {
     let result = (|| {
-        progress(Phase::Queued);
-        let _operation = lock_within(store, within)?;
-        progress(Phase::Keychain);
+        let _operation = lock_within(store, Some(STATUS_WAIT))?;
         Ok::<_, String>(Status::from_secrets(read(store, uuid)?.as_ref()))
     })();
     result.unwrap_or_else(|e| Status::failed(&e))

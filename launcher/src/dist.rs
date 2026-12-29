@@ -336,24 +336,6 @@ fn unix_seconds(text: &str) -> Option<u64> {
     Some((days.checked_sub(719_468)?) * 86_400 + h * 3600 + min * 60 + s)
 }
 
-/// `(tag, name)` open from the first of `bases` that has it; None when none has it.
-pub fn open_from(
-    bases: &[String],
-    tag: &str,
-    name: &str,
-) -> Result<Option<(String, ureq::Response)>, String> {
-    let mut failed = None;
-    for base in bases {
-        let url = dist::fill(base, tag, name);
-        match open(&url) {
-            Ok(Some(response)) => return Ok(Some((url, response))),
-            Ok(None) => {}
-            Err(e) => failed = Some(String::from(e)),
-        }
-    }
-    failed.map_or(Ok(None), Err)
-}
-
 /// `(tag, name)` whole, at most `limit` bytes, from the first of `bases` whose copy `check`
 /// accepts; a base whose copy is refused gives way to the next.
 pub fn small_from(

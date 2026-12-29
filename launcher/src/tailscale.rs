@@ -11,8 +11,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-/// The admin console: sign-in, keys, machines, the access controls.
-pub const ADMIN: &str = "https://login.tailscale.com/admin";
 /// Where an API access token is made.
 pub const KEYS: &str = "https://login.tailscale.com/admin/settings/keys";
 /// The access controls page.

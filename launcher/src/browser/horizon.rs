@@ -1141,15 +1141,6 @@ pub fn installed_companion_count(id: &str, installed: &[installed::Entry]) -> us
         .unwrap_or(0)
 }
 
-/// The titles of the companion packages grouped under `id` (see
-/// [`companion_projects`]).
-pub fn companion_titles(id: &str) -> Vec<String> {
-    companion_projects(id)
-        .iter()
-        .map(|p| p.title.clone())
-        .collect()
-}
-
 /// The primary project `id` is a companion of, when it is one, as a browser
 /// project (see [`companion_projects`]).
 pub fn companion_primary(id: &str) -> Option<Project> {

@@ -345,7 +345,6 @@
   "Free": "Безплатно",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Безплатна за всички. «Първа светлина» рисува небето точно преди изгрев зад светлия външен вид, със син акцент.",
   "Free for founders": "Безплатно за основателите",
-  "Freed {size} of old caches": "Освободени са {size} от стари кешове",
   "Friend": "приятел",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Приятели другаде не могат да го достигнат в този си вид: използвайте Tailscale (безплатно, нищо за промяна на вашия рутер, само хора, които поканите) или препратете TCP порт {port} на вашия рутер към този компютър.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Приятели в една и съща Wi-Fi: Групова игра, Добавяне на сървър, след което поставете този адрес.",

@@ -194,13 +194,6 @@ pub(crate) fn game_files_ready_in(root: &Path) -> bool {
         .is_file()
 }
 
-/// Whether an installed version can host: it ships `horizon-server` and is prepared.
-pub fn can_host(tag: &str) -> Result<(), String> {
-    validate_host_source(&backend::versions_dir(), tag)
-        .map(|_| ())
-        .map_err(|error| error.message)
-}
-
 /// Sets up the servers' programs from the installed version `tag` (if none are yet) and copies its
 /// prepared game files for them. Safe to run again: it only refreshes the game files.
 pub fn set_up(tag: &str) -> Result<(), Problem> {

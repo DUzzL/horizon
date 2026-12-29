@@ -345,7 +345,6 @@
   "Free": "Gratis",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Gratis untuk semua orang. Cahaya Pertama melukis langit tepat sebelum matahari terbit di balik tampilan terang, dengan aksen biru.",
   "Free for founders": "Gratis untuk pendiri",
-  "Freed {size} of old caches": "Membebaskan {size} dari cache lama",
   "Friend": "Teman",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Teman di tempat lain tidak dapat menjangkaunya dalam kondisi saat ini: gunakan Tailscale (gratis, tidak perlu mengubah router Anda, hanya orang yang Anda undang), atau teruskan (forward) port TCP {port} di router Anda ke komputer ini.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Teman dalam Wi-Fi yang sama: Multiplayer -> Tambah Server, lalu tempel alamat ini.",

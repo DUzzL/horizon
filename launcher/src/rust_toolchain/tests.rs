@@ -668,7 +668,7 @@ fn a_mingw_zip_unpacks_its_programs_and_not_its_documentation() {
     }
     zip.finish().unwrap();
     let prefix = dir.join("prefix");
-    unpack_mingw(&archive, &prefix, &|| Ok(())).unwrap();
+    unpack_zip(&archive, &prefix, mingw_path, &|| Ok(())).unwrap();
     assert_eq!(
         fs::read_to_string(prefix.join("mingw64/bin/gcc.exe")).unwrap(),
         "gcc"
@@ -709,7 +709,8 @@ fn an_llvm_mingw_zip_unpacks_to_its_managed_folder() {
     }
     zip.finish().unwrap();
     let prefix = dir.join("prefix");
-    unpack_llvm_mingw(&archive, &prefix, &|| Ok(())).unwrap();
+    let managed = prefix.join(LLVM_MINGW_DIR);
+    unpack_zip(&archive, &managed, llvm_mingw_path, &|| Ok(())).unwrap();
     assert_eq!(
         fs::read_to_string(prefix.join("llvm-mingw/bin/clang.exe")).unwrap(),
         "clang"

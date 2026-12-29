@@ -583,15 +583,11 @@ fn hide_server_addresses(text: &str) -> String {
 }
 
 /// A crash report as the clipboard carries it: server addresses and
-/// everything [`scrubber`] knows hidden, lines kept (the report is the
+/// everything [`scrubber_for_home`] knows hidden, lines kept (the report is the
 /// player's to read before sending, but its `Server` field and raw log
-/// lines are not theirs to leak by one copy click).
-pub fn scrub_crash_report(text: &str) -> String {
-    scrub_crash_report_with(text, &scrubber())
-}
-
-/// [`scrub_crash_report`] with the crashed run's own home: a non-default
-/// instance's world names are hidden too, not only the default home's.
+/// lines are not theirs to leak by one copy click). `game_home` is the
+/// crashed run's own: a non-default instance's world names are hidden too,
+/// not only the default home's.
 pub fn scrub_crash_report_for_home(text: &str, game_home: &Path) -> String {
     scrub_crash_report_with(text, &scrubber_for_home(game_home))
 }

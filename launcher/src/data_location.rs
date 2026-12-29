@@ -371,22 +371,6 @@ fn lock_at(bootstrap: &Path, exclusive: bool) -> Result<File> {
     Ok(file)
 }
 
-pub fn migrate_current(
-    source: &Roots,
-    target: &Path,
-    mut progress: impl FnMut(&str),
-) -> Result<Roots> {
-    migrate_current_with_prepare(
-        source,
-        target,
-        |message| {
-            progress(message);
-            Ok(())
-        },
-        |_, _| Ok(()),
-    )
-}
-
 /// Called only by the offline helper, after the GUI requests exit. Wait briefly for its lease.
 /// An error from progress stops the move there, between files, like any other failure.
 pub fn migrate_current_with_prepare(
@@ -421,7 +405,8 @@ pub fn migrate(
 
 /// prepare receives (staging roots, final roots), after byte verification and before commit.
 /// It may rewrite managed absolute paths in structured files, and must sync those writes.
-/// This explicit API deliberately ignores environment variables; production uses migrate_current.
+/// This explicit API deliberately ignores environment variables; production uses
+/// migrate_current_with_prepare.
 pub fn migrate_with_prepare(
     source: &Roots,
     target: &Path,

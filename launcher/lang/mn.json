@@ -345,7 +345,6 @@
   "Free": "Үнэгүй",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Бүх хүнд үнэгүй. Эхний гэрэл нь цайвар төрхийн ард нар мандахын өмнөх тэнгэрийг цэнхэр өнгөөр зурна.",
   "Free for founders": "Үүсгэн байгуулагчдад үнэгүй",
-  "Freed {size} of old caches": "Хуучин кэшээс {size} зай чөлөөллөө",
   "Friend": "Найз",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Бусад газрын найзууд үүнд хүрч чадахгүй: Tailscale ашиглан (үнэгүй, таны чиглүүлэгч дээр өөрчлөх зүйл байхгүй, зөвхөн таны урьсан хүмүүс) эсвэл чиглүүлэгч дээрх TCP порт {port}-г энэ компьютерт шилжүүлээрэй.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Нэг Wi-Fi дээрх найзууд: Олон тоглогч, Сервер нэмэх, дараа нь энэ хаягийг буулгана уу.",

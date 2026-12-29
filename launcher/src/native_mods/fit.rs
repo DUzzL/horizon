@@ -481,14 +481,7 @@ fn list(words: impl Iterator<Item = String>) -> String {
 /// already goes (#24312).
 pub fn change_summary(misfit: &Misfit) -> String {
     let what = item(&misfit.id);
-    let leaf = |id: &str| mod_surface::leaf(id).to_owned();
     match &misfit.change {
-        Change::Removed => trf("{item} (removed)", &[("item", &what)]),
-        Change::Changed => trf("{item} (changed)", &[("item", &what)]),
-        Change::LostImpl(name) => trf(
-            "{item} no longer implements {trait}",
-            &[("item", &what), ("trait", name)],
-        ),
         Change::Fields { gained, .. } if gained.is_empty() => {
             trf("the fields of {item} changed", &[("item", &what)])
         }
@@ -496,30 +489,11 @@ pub fn change_summary(misfit: &Misfit) -> String {
             "{item} gained {fields}",
             &[("item", &what), ("fields", &list(gained.iter().cloned()))],
         ),
-        Change::Version { named, now } => trf(
-            "{item} is now version {now}; this mod names version {named}",
-            &[
-                ("item", &what),
-                ("now", &now.to_string()),
-                ("named", &named.to_string()),
-            ],
-        ),
         Change::NotBuildable { .. } => trf(
             "{item} can no longer be built with a literal",
             &[("item", &what)],
         ),
-        Change::Path(path) => trf(
-            "mod_api::{path} is no longer exported under that path",
-            &[("path", path)],
-        ),
-        Change::Route { from, owner } => trf(
-            "{from} no longer includes {owner}, which this mod calls {member} on",
-            &[
-                ("from", &leaf(from)),
-                ("owner", &leaf(owner)),
-                ("member", &leaf(&misfit.id)),
-            ],
-        ),
+        _ => change(misfit),
     }
 }
 

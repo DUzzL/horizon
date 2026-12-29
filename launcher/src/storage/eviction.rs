@@ -1,17 +1,7 @@
 //! Automatic cleanup uses the same capability-bounded inventory as explicit Clear.
 use super::*;
 use crate::backend;
-use std::sync::Mutex;
 use std::time::SystemTime;
-static TOAST: Mutex<Option<String>> = Mutex::new(None);
-pub fn take_toast() -> Option<String> {
-    TOAST.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-fn announce(report: &Report) {
-    if let Some(message) = freed_message(report) {
-        *TOAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-    }
-}
 
 impl Storage {
     /// Run inside the existing build lease, never briefly releasing its exclusion.
@@ -93,9 +83,7 @@ impl Storage {
     }
 
     pub fn evict(&self) -> Result<Report, Error> {
-        let report = self.evict_inventory(SystemTime::now())?;
-        announce(&report);
-        Ok(report)
+        self.evict_inventory(SystemTime::now())
     }
 }
 
@@ -141,46 +129,9 @@ pub fn cleanup() -> Result<Report, Error> {
     Storage::open()?.evict()
 }
 
-pub fn freed_message(report: &Report) -> Option<String> {
-    // The report's totals count a unit listed under two rows once; the rows' sum would not.
-    let bytes = report.total_bytes.saturating_sub(report.remaining_bytes);
-    (bytes > 0).then(|| {
-        crate::i18n::trf(
-            "Freed {size} of old caches",
-            &[("size", &super::format_bytes(bytes))],
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #19481: a `.trash-*` freed through two rows is announced once.
-    #[test]
-    fn freed_space_counts_a_unit_in_two_rows_once() {
-        let row = |category| Row {
-            category,
-            bytes: 300_000_000,
-            freed_bytes: 300_000_000,
-            remaining_bytes: 0,
-            kept: Vec::new(),
-        };
-        let report = Report {
-            rows: vec![row(Category::PrebuiltGames), row(Category::OtherCaches)],
-            total_bytes: 300_000_000,
-            remaining_bytes: 0,
-        };
-        let message = freed_message(&report).unwrap();
-        assert!(message.contains(&format_bytes(300_000_000)), "{message}");
-        assert!(!message.contains(&format_bytes(600_000_000)), "{message}");
-        let nothing = Report {
-            rows: Vec::new(),
-            total_bytes: 300_000_000,
-            remaining_bytes: 300_000_000,
-        };
-        assert_eq!(freed_message(&nothing), None);
-    }
 
     #[test]
     fn after_build_stamps_caches_without_evicting_and_cleanup_evicts() {
@@ -223,7 +174,6 @@ mod tests {
         stamp.set_modified(expired).unwrap();
 
         let cache = Cache::acquire(&build_dir).unwrap();
-        let _ = take_toast();
         inventory::reset_entries_calls();
 
         Storage::after_build(&cache).unwrap();
@@ -233,7 +183,6 @@ mod tests {
         assert!(build_dir.join("tmp/.last-used").is_file());
         assert!(build_dir.join(&current_rust).join(".last-used").is_file());
         assert!(rust_old_payload.exists());
-        assert_eq!(take_toast(), None);
         assert!(matches!(cleanup(), Err(Error::Busy)));
 
         drop(cache);
@@ -244,7 +193,6 @@ mod tests {
         assert!(cargo_payload.exists());
         assert!(tmp_payload.exists());
         assert!(rust_current_payload.exists());
-        assert!(take_toast().is_some());
     }
 
     #[test]

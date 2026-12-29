@@ -345,7 +345,6 @@
   "Free": "무료",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "모두에게 무료입니다. 첫 빛은 해돋이 직전의 하늘을 라이트 모양새 뒤에 그려 내며, 파란 강조색을 더합니다.",
   "Free for founders": "창립자에게 무료",
-  "Freed {size} of old caches": "오래된 캐시에서 {size} 확보함",
   "Friend": "친구",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "외부 친구들이 현재 상태로 접속할 수 없습니다. Tailscale을 사용하거나(무료, 공유기 설정 불필요, 초대된 사람만 접속 가능) 공유기의 TCP 포트 {port}를 이 컴퓨터로 포트포워딩하세요.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "동일한 Wi-Fi를 사용하는 친구: '멀티플레이어' > '서버 추가'에서 이 주소를 붙여넣으세요.",

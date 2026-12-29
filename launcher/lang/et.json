@@ -345,7 +345,6 @@
   "Free": "Tasuta",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Tasuta kõigile. Esimene valgus värvib taeva vahetult enne päikesetõusu heleda välimuse taga, sinise rõhuga.",
   "Free for founders": "Tasuta asutajatele",
-  "Freed {size} of old caches": "Vabastati {size} vanu vahemälusid",
   "Friend": "sõber",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Sõbrad mujal ei saa seda sellisel kujul kätte, nagu see on: kasutage Tailscale'i (tasuta, ruuteris ei saa midagi muuta, ainult kutsutud inimesed) või edastage ruuteri TCP-port {port} sellesse arvutisse.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Sõbrad samas WiFi-võrgus: mitmikmäng, lisa server, seejärel kleepige see aadress.",

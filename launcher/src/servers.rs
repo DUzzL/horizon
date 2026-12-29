@@ -561,7 +561,7 @@ pub fn runtime_release() -> Option<String> {
 }
 
 mod runtime_setup;
-pub use runtime_setup::{can_host, game_files, game_files_ready, set_up, set_up_in};
+pub use runtime_setup::{game_files, game_files_ready, set_up, set_up_in};
 #[cfg(test)]
 pub(crate) use runtime_setup::{game_files_ready_in, set_up_from_versions};
 

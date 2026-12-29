@@ -345,7 +345,6 @@
   "Free": "Gratis",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Gratis omnibus. Prima lux caelum paulo ante ortum solis pingit post speciem lucidam, cum acuto caeruleo.",
   "Free for founders": "Gratis conditoribus",
-  "Freed {size} of old caches": "{size} ex thesauris veteribus liberata",
   "Friend": "amicus",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Amici alibi ad eam pervenire non possunt ut est: ususTailscale(liberum, nihil mutandum in iter tuum, solum homines quos invitas), vel deinceps TCP port{port}in hoc computatrum iter tuum.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Amici de eodem Wi-Fi: Multiplayer, Servo adde, deinde hanc contionem crustulum.",

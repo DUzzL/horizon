@@ -345,7 +345,6 @@
   "Free": "Falas",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Falas për të gjithë. Drita e parë e pikturon qiellin pak para lindjes së diellit pas pamjes së çelët, me një theks blu.",
   "Free for founders": "Falas për themeluesit",
-  "Freed {size} of old caches": "U liruan {size} nga memoriet e vjetra cache",
   "Friend": "Shoku",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Miqtë diku tjetër nuk mund ta arrijnë ashtu siç është: përdorni Tailscale (falas, asgjë për të ndryshuar në ruterin tuaj, vetëm njerëzit që ftoni) ose dërgoni portin TCP {port} në ruterin tuaj te ky kompjuter.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Miqtë në të njëjtin Wi-Fi: Multiplayer, Add Server, më pas ngjiteni këtë adresë.",

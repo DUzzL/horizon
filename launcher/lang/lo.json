@@ -345,7 +345,6 @@
   "Free": "ຟຣີ",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "ຟຣີສຳລັບທຸກຄົນ. ແສງທຳອິດທາສີທ້ອງຟ້າກ່ອນຕາເວັນຂຶ້ນຢູ່ຫຼັງຮູບລັກສະນະແຈ້ງ, ດ້ວຍສຳນຽງສີຟ້າ.",
   "Free for founders": "ຟຣີສຳລັບຜູ້ກໍ່ຕັ້ງ",
-  "Freed {size} of old caches": "ປ່ອຍພື້ນທີ່ {size} ຈາກແຄຊເກົ່າແລ້ວ",
   "Friend": "ເພື່ອນ",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "ໝູ່ຢູ່ບ່ອນອື່ນບໍ່ສາມາດເຂົ້າຫາມັນໄດ້ຄືເກົ່າ: ໃຊ້ Tailscale (ຟຣີ, ບໍ່ມີຫຍັງປ່ຽນແປງໃນເຣົາເຕີຂອງເຈົ້າ, ສະເພາະຄົນທີ່ທ່ານເຊີນ), ຫຼືສົ່ງຕໍ່ພອດ TCP {port} ໃນເຣົາເຕີຂອງເຈົ້າໄປຫາຄອມພິວເຕີເຄື່ອງນີ້.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "ໝູ່ໃນ Wi-Fi ດຽວກັນ: ຜູ້ຫຼິ້ນຫຼາຍຄົນ, ເພີ່ມເຊີບເວີ, ຈາກນັ້ນວາງທີ່ຢູ່ນີ້.",

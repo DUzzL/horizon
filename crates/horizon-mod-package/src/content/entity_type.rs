@@ -401,10 +401,6 @@ capabilities = ["registries"]
             assert_eq!(t.template, template);
         }
         for template in crate::content::LIVING_TEMPLATES {
-            assert!(
-                crate::content::ENTITY_TEMPLATES.contains(&template),
-                "{template}"
-            );
             let content = read(&format!(r#"{{"template": "{template}"}}"#)).unwrap();
             assert!(content.entity_types[0].is_living(), "{template}");
         }

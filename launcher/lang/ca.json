@@ -345,7 +345,6 @@
   "Free": "Gratuït",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "Gratuït per a tothom. Primera Llum pinta el cel just abans de l’alba darrere l’aparença clara, amb un accent blau.",
   "Free for founders": "Gratuït per als fundadors",
-  "Freed {size} of old caches": "S'han alliberat {size} de memòries cau antigues",
   "Friend": "Amic",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "Els amics d'altres llocs no poden arribar-hi tal com és: utilitzeu Tailscale (gratis, res per canviar al vostre encaminador, només les persones que convides) o reenvieu el port TCP {port} del vostre encaminador a aquest ordinador.",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "Amics a la mateixa xarxa Wi-Fi: Multijugador, Afegeix servidor i enganxeu aquesta adreça.",

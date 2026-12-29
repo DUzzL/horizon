@@ -428,7 +428,6 @@
   "Free": "免费",
   "Free for everyone. First Light paints the sky just before sunrise behind the light appearance, with a blue accent.": "对所有人免费。“第一缕光”在浅色外观之下绘出日出前的天空，并配以蓝色强调色。",
   "Free for founders": "创始者免费",
-  "Freed {size} of old caches": "已释放 {size} 的旧缓存",
   "Friend": "好友",
   "Friends elsewhere can't reach it as it is: use Tailscale (free, nothing to change on your router, only people you invite), or forward TCP port {port} on your router to this computer.": "其他网络的好友无法直接连接：请使用 Tailscale（免费，无需修改路由器设置，仅限受邀好友），或在路由器上将 TCP 端口 {port} 转发到此计算机。",
   "Friends on the same Wi-Fi: Multiplayer, Add Server, then paste this address.": "同一 Wi-Fi 下的好友：进入“多人游戏” > “添加服务器”，然后粘贴此地址。",

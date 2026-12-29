@@ -100,11 +100,6 @@ fn has_line_bytes(bytes: &[u8]) -> bool {
         .any(|line| line.trim_ascii_end().ends_with(MARK.as_bytes()))
 }
 
-/// Whether `text` already has a line this module wrote.
-pub fn has_line(text: &str) -> bool {
-    has_line_bytes(text.as_bytes())
-}
-
 /// `bytes` with `line` at its end, or None when it (or another Horizon PATH line) is there.
 fn add_line_bytes(bytes: &[u8], line: &str) -> Option<Vec<u8>> {
     if has_line_bytes(bytes) {
@@ -119,12 +114,6 @@ fn add_line_bytes(bytes: &[u8], line: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `text` with `line` at its end, or None when it (or another Horizon PATH line) is there.
-pub fn add_line(text: &str, line: &str) -> Option<String> {
-    add_line_bytes(text.as_bytes(), line)
-        .map(|bytes| String::from_utf8(bytes).expect("valid UTF-8 inputs stay UTF-8"))
-}
-
 /// `bytes` without the line this module wrote; everything else (including non-UTF-8 bytes) stays.
 fn remove_line_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -134,11 +123,6 @@ fn remove_line_bytes(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `text` without the line this module wrote; everything else stays.
-pub fn remove_line(text: &str) -> String {
-    String::from_utf8(remove_line_bytes(text.as_bytes())).expect("valid UTF-8 input stays UTF-8")
 }
 
 /// Portion of a shell line before an unquoted `#` comment.
@@ -642,13 +626,13 @@ mod tests {
     fn the_path_line_is_added_once_and_removed_cleanly() {
         let dir = Path::new("/home/me/.local/bin");
         let line = path_line(dir, "/bin/zsh");
-        let once = add_line("export FOO=1\n", &line).unwrap();
-        assert!(has_line(&once));
-        assert_eq!(add_line(&once, &line), None);
-        assert_eq!(remove_line(&once), "export FOO=1\n");
+        let once = add_line_bytes(b"export FOO=1\n", &line).unwrap();
+        assert!(has_line_bytes(&once));
+        assert_eq!(add_line_bytes(&once, &line), None);
+        assert_eq!(remove_line_bytes(&once), b"export FOO=1\n");
         // Only its own line goes, wherever it is.
         let text = format!("one\n{line}\ntwo\n");
-        assert_eq!(remove_line(&text), "one\ntwo\n");
+        assert_eq!(remove_line_bytes(text.as_bytes()), b"one\ntwo\n");
     }
 
     #[test]
@@ -939,7 +923,7 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(has_line(&fs::read_to_string(&target).unwrap()));
+        assert!(has_line_bytes(&fs::read(&target).unwrap()));
 
         let removed = remove_in(home.path(), None).unwrap();
         assert_eq!(removed.startup, vec![zshrc.clone()]);

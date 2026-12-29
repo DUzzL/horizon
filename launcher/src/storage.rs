@@ -189,11 +189,6 @@ impl Storage {
         self.trash(&path, cache.access(&path)?)
     }
 
-    pub fn clear_targets(&self) -> Result<u64, Error> {
-        // Retain Cargo lock inodes; never rename an entire locked target directory.
-        self.lease.clear()
-    }
-
     fn validate_root(&self) -> Result<(), Error> {
         use cap_fs_ext::MetadataExt;
         checked(&self.root, true)?;
