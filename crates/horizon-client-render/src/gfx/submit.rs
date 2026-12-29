@@ -11,16 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// Whether frames go to the submit thread, unless `HORIZON_SUBMIT_THREAD` says (`0` off, `1` on):
-/// on Linux, where it was measured faster (+32% FPS in a CPU-bound view on Vulkan, #5779). On
-/// macOS's Metal it stalled: offscreen at render distance 12, a tenth to a half of the frame rate
-/// with 20-180 ms p99 frames, against the same binary without it. Windows is not measured yet.
-pub fn wanted() -> bool {
-    wanted_for(wgpu::Backend::Vulkan)
-}
-
 /// Whether frames go to the submit thread for `backend`, unless `HORIZON_SUBMIT_THREAD` says
-/// (`0` off, `1` on). Disabled by default on OpenGL because GL contexts are thread-local and
+/// (`0` off, `1` on): on Linux, where it was measured faster (+32% FPS in a CPU-bound view on
+/// Vulkan, #5779). On macOS's Metal it stalled: offscreen at render distance 12, a tenth to a
+/// half of the frame rate with 20-180 ms p99 frames, against the same binary without it. Windows
+/// is not measured yet. Disabled by default on OpenGL because GL contexts are thread-local and
 /// cannot safely submit or present from another thread.
 pub fn wanted_for(backend: wgpu::Backend) -> bool {
     wanted_for_setting(

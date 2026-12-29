@@ -48,43 +48,12 @@ impl<'a> AabbBatch<'a> {
 
 impl Frustum {
     /// Tests a Structure-of-Arrays batch of camera-relative boxes against all six frustum
-    /// planes using outer-dispatched SIMD (`FRUSTUM_WISDOM`), writing one `bool` per box into
-    /// `out[..boxes.len()]`.
-    ///
-    /// Bit-exact with scalar [`Self::intersects`] across all IEEE-754 edge cases (`NaN`, `-0.0`,
-    /// `±∞`, degenerate/inverted boxes, and odd tail lengths).
-    #[inline]
-    pub fn intersects_batch_soa(&self, boxes: &AabbBatch<'_>, out: &mut [bool]) {
-        let len = boxes.len();
-        assert!(out.len() >= len, "intersects_batch_soa output too short");
-        if len == 0 {
-            return;
-        }
-        if self.warp.is_some() {
-            for i in 0..len {
-                let min = Vec3::new(boxes.min_x[i], boxes.min_y[i], boxes.min_z[i]);
-                let max = Vec3::new(boxes.max_x[i], boxes.max_y[i], boxes.max_z[i]);
-                out[i] = self.intersects(min, max);
-            }
-            return;
-        }
-        if len < 4 {
-            for i in 0..len {
-                out[i] = scalar_intersects_planes_at(&self.planes, boxes, i);
-            }
-            return;
-        }
-        let isa = select_isa_for_len(&FRUSTUM_WISDOM, len);
-        let bp = BatchPlanes::for_intersects(&self.planes);
-        frustum_intersects_bools_kernel(isa, &bp, boxes, &mut out[..len]);
-    }
-
-    /// Tests a Structure-of-Arrays batch of camera-relative boxes against all six frustum
     /// planes using outer-dispatched SIMD (`FRUSTUM_WISDOM`), packing results into `out_masks`
     /// where bit `i & 63` of `out_masks[i >> 6]` is `1` iff box `i` intersects the frustum.
     ///
     /// Clears all words in `out_masks[..boxes.len().div_ceil(64)]`, including unused trailing
-    /// bits past `boxes.len()`. Bit-exact with [`Self::intersects`].
+    /// bits past `boxes.len()`. Bit-exact with scalar [`Self::intersects`] across all IEEE-754
+    /// edge cases (`NaN`, `-0.0`, `±∞`, degenerate/inverted boxes, and odd tail lengths).
     #[inline]
     pub fn intersects_batch_soa_masks(&self, boxes: &AabbBatch<'_>, out_masks: &mut [u64]) {
         let len = boxes.len();
@@ -145,34 +114,6 @@ impl Frustum {
         let isa = select_isa_for_len(&FRUSTUM_WISDOM, len);
         let bp = BatchPlanes::for_intersects(&self.planes);
         frustum_intersects_masks_or_kernel(isa, &bp, boxes, out_masks);
-    }
-
-    /// Tests a Structure-of-Arrays batch of camera-relative boxes for full containment
-    /// (`Self::contains`), writing one `bool` per box into `out[..boxes.len()]`.
-    #[inline]
-    pub fn contains_batch_soa(&self, boxes: &AabbBatch<'_>, out: &mut [bool]) {
-        let len = boxes.len();
-        assert!(out.len() >= len, "contains_batch_soa output too short");
-        if len == 0 {
-            return;
-        }
-        if self.warp.is_some() {
-            for i in 0..len {
-                let min = Vec3::new(boxes.min_x[i], boxes.min_y[i], boxes.min_z[i]);
-                let max = Vec3::new(boxes.max_x[i], boxes.max_y[i], boxes.max_z[i]);
-                out[i] = self.contains(min, max);
-            }
-            return;
-        }
-        if len < 4 {
-            for i in 0..len {
-                out[i] = scalar_contains_planes_at(&self.planes, boxes, i);
-            }
-            return;
-        }
-        let isa = select_isa_for_len(&FRUSTUM_WISDOM, len);
-        let bp = BatchPlanes::for_contains(&self.planes);
-        frustum_contains_bools_kernel(isa, &bp, boxes, &mut out[..len]);
     }
 
     /// Tests a Structure-of-Arrays batch of camera-relative boxes for full containment
@@ -238,76 +179,6 @@ impl Frustum {
         frustum_contains_masks_or_kernel(isa, &bp, boxes, out_masks);
     }
 
-    /// Tests an Array-of-Structures slice of `(min, max)` camera-relative boxes against all six
-    /// frustum planes, tiling into a stack SoA buffer so callers without SoA storage still get
-    /// SIMD throughput with zero heap allocations.
-    #[inline]
-    pub fn intersects_boxes(&self, boxes: &[(Vec3, Vec3)], out: &mut [bool]) {
-        let len = boxes.len();
-        assert!(out.len() >= len, "intersects_boxes output too short");
-        if len == 0 {
-            return;
-        }
-        if self.warp.is_some() || len < 4 {
-            for (dst, &(min, max)) in out[..len].iter_mut().zip(boxes) {
-                *dst = self.intersects(min, max);
-            }
-            return;
-        }
-        const TILE: usize = 64;
-        let isa = select_isa_for_len(&FRUSTUM_WISDOM, len);
-        let bp = BatchPlanes::for_intersects(&self.planes);
-        let mut min_x = [0.0f32; TILE];
-        let mut min_y = [0.0f32; TILE];
-        let mut min_z = [0.0f32; TILE];
-        let mut max_x = [0.0f32; TILE];
-        let mut max_y = [0.0f32; TILE];
-        let mut max_z = [0.0f32; TILE];
-        let mut offset = 0;
-        while offset < len {
-            let chunk = (len - offset).min(TILE);
-            for i in 0..chunk {
-                let (lo, hi) = boxes[offset + i];
-                min_x[i] = lo.x;
-                min_y[i] = lo.y;
-                min_z[i] = lo.z;
-                max_x[i] = hi.x;
-                max_y[i] = hi.y;
-                max_z[i] = hi.z;
-            }
-            let batch = AabbBatch {
-                min_x: &min_x[..chunk],
-                min_y: &min_y[..chunk],
-                min_z: &min_z[..chunk],
-                max_x: &max_x[..chunk],
-                max_y: &max_y[..chunk],
-                max_z: &max_z[..chunk],
-            };
-            frustum_intersects_bools_kernel(isa, &bp, &batch, &mut out[offset..offset + chunk]);
-            offset += chunk;
-        }
-    }
-
-    /// Explicit-ISA batched intersection test for cross-ISA parity tests and benchmarks.
-    #[doc(hidden)]
-    pub fn intersects_batch_soa_with_isa(&self, isa: Isa, boxes: &AabbBatch<'_>, out: &mut [bool]) {
-        let len = boxes.len();
-        assert!(out.len() >= len);
-        if len == 0 {
-            return;
-        }
-        if self.warp.is_some() {
-            for i in 0..len {
-                let min = Vec3::new(boxes.min_x[i], boxes.min_y[i], boxes.min_z[i]);
-                let max = Vec3::new(boxes.max_x[i], boxes.max_y[i], boxes.max_z[i]);
-                out[i] = self.intersects(min, max);
-            }
-            return;
-        }
-        let bp = BatchPlanes::for_intersects(&self.planes);
-        frustum_intersects_bools_kernel(isa, &bp, boxes, &mut out[..len]);
-    }
-
     /// Explicit-ISA batched intersection bitmask test for cross-ISA parity tests and benchmarks.
     #[doc(hidden)]
     pub fn intersects_batch_soa_masks_with_isa(
@@ -335,26 +206,6 @@ impl Frustum {
         }
         let bp = BatchPlanes::for_intersects(&self.planes);
         frustum_intersects_masks_or_kernel(isa, &bp, boxes, &mut out_masks[..words]);
-    }
-
-    /// Explicit-ISA batched containment test for cross-ISA parity tests and benchmarks.
-    #[doc(hidden)]
-    pub fn contains_batch_soa_with_isa(&self, isa: Isa, boxes: &AabbBatch<'_>, out: &mut [bool]) {
-        let len = boxes.len();
-        assert!(out.len() >= len);
-        if len == 0 {
-            return;
-        }
-        if self.warp.is_some() {
-            for i in 0..len {
-                let min = Vec3::new(boxes.min_x[i], boxes.min_y[i], boxes.min_z[i]);
-                let max = Vec3::new(boxes.max_x[i], boxes.max_y[i], boxes.max_z[i]);
-                out[i] = self.contains(min, max);
-            }
-            return;
-        }
-        let bp = BatchPlanes::for_contains(&self.planes);
-        frustum_contains_bools_kernel(isa, &bp, boxes, &mut out[..len]);
     }
 
     /// Explicit-ISA batched containment bitmask test for cross-ISA parity tests and benchmarks.
@@ -792,24 +643,6 @@ fn eval_contains_1x<S: Simd>(s: S, bp: &BatchPlanes, zero: F32<S>, chunk: &AabbB
     c.bitmask() & lane_bitmask::<S>()
 }
 
-#[inline(always)]
-fn write_mask_bools<S: Simd>(mask: u32, dst: &mut [bool]) {
-    let mut lane = 0;
-    while lane < S::F32_LANES {
-        dst[lane] = ((mask >> lane) & 1) != 0;
-        lane += 1;
-    }
-}
-
-#[inline(always)]
-fn write_word_bools(word: u64, dst: &mut [bool]) {
-    let mut bit = 0;
-    while bit < 64 {
-        dst[bit] = ((word >> bit) & 1) != 0;
-        bit += 1;
-    }
-}
-
 horizon_simd::kernel! {
     fn frustum_intersects_masks_or_kernel<'a, S: Simd>(
         s: S,
@@ -886,78 +719,6 @@ horizon_simd::kernel! {
 }
 
 horizon_simd::kernel! {
-    fn frustum_intersects_bools_kernel<'a, S: Simd>(
-        s: S,
-        bp: &'a BatchPlanes,
-        boxes: &'a AabbBatch<'a>,
-        out: &'a mut [bool],
-    ) {
-        const { assert!(S::F32_LANES <= 32 && S::F32_LANES.is_power_of_two()); }
-        let len = out.len();
-        if S::F32_LANES == 1 {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = scalar_intersects_at(bp, boxes, i);
-            }
-            return;
-        }
-
-        let n = S::F32_LANES;
-        let zero = F32::splat(s, 0.0);
-
-        let min_x = &boxes.min_x[..len];
-        let min_y = &boxes.min_y[..len];
-        let min_z = &boxes.min_z[..len];
-        let max_x = &boxes.max_x[..len];
-        let max_y = &boxes.max_y[..len];
-        let max_z = &boxes.max_z[..len];
-
-        let mut i = 0;
-        for ((((((lo_x, lo_y), lo_z), hi_x), hi_y), hi_z), dst) in min_x
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .zip(min_y.as_chunks::<64>().0)
-            .zip(min_z.as_chunks::<64>().0)
-            .zip(max_x.as_chunks::<64>().0)
-            .zip(max_y.as_chunks::<64>().0)
-            .zip(max_z.as_chunks::<64>().0)
-            .zip(out.as_chunks_mut::<64>().0)
-        {
-            let tile = AabbBatch {
-                min_x: lo_x,
-                min_y: lo_y,
-                min_z: lo_z,
-                max_x: hi_x,
-                max_y: hi_y,
-                max_z: hi_z,
-            };
-            let word = eval_intersects_tile_64(s, bp, zero, &tile);
-            write_word_bools(word, dst);
-            i += 64;
-        }
-
-        while i + n <= len {
-            let chunk = AabbBatch {
-                min_x: &min_x[i..i + n],
-                min_y: &min_y[i..i + n],
-                min_z: &min_z[i..i + n],
-                max_x: &max_x[i..i + n],
-                max_y: &max_y[i..i + n],
-                max_z: &max_z[i..i + n],
-            };
-            let m = eval_intersects_1x(s, bp, zero, &chunk);
-            write_mask_bools::<S>(m, &mut out[i..i + n]);
-            i += n;
-        }
-
-        while i < len {
-            out[i] = scalar_intersects_at(bp, boxes, i);
-            i += 1;
-        }
-    }
-}
-
-horizon_simd::kernel! {
     fn frustum_contains_masks_or_kernel<'a, S: Simd>(
         s: S,
         bp: &'a BatchPlanes,
@@ -1027,78 +788,6 @@ horizon_simd::kernel! {
             if scalar_contains_at(bp, boxes, i) {
                 out_masks[i >> 6] |= 1u64 << (i & 63);
             }
-            i += 1;
-        }
-    }
-}
-
-horizon_simd::kernel! {
-    fn frustum_contains_bools_kernel<'a, S: Simd>(
-        s: S,
-        bp: &'a BatchPlanes,
-        boxes: &'a AabbBatch<'a>,
-        out: &'a mut [bool],
-    ) {
-        const { assert!(S::F32_LANES <= 32 && S::F32_LANES.is_power_of_two()); }
-        let len = out.len();
-        if S::F32_LANES == 1 {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = scalar_contains_at(bp, boxes, i);
-            }
-            return;
-        }
-
-        let n = S::F32_LANES;
-        let zero = F32::splat(s, 0.0);
-
-        let min_x = &boxes.min_x[..len];
-        let min_y = &boxes.min_y[..len];
-        let min_z = &boxes.min_z[..len];
-        let max_x = &boxes.max_x[..len];
-        let max_y = &boxes.max_y[..len];
-        let max_z = &boxes.max_z[..len];
-
-        let mut i = 0;
-        for ((((((lo_x, lo_y), lo_z), hi_x), hi_y), hi_z), dst) in min_x
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .zip(min_y.as_chunks::<64>().0)
-            .zip(min_z.as_chunks::<64>().0)
-            .zip(max_x.as_chunks::<64>().0)
-            .zip(max_y.as_chunks::<64>().0)
-            .zip(max_z.as_chunks::<64>().0)
-            .zip(out.as_chunks_mut::<64>().0)
-        {
-            let tile = AabbBatch {
-                min_x: lo_x,
-                min_y: lo_y,
-                min_z: lo_z,
-                max_x: hi_x,
-                max_y: hi_y,
-                max_z: hi_z,
-            };
-            let word = eval_contains_tile_64(s, bp, zero, &tile);
-            write_word_bools(word, dst);
-            i += 64;
-        }
-
-        while i + n <= len {
-            let chunk = AabbBatch {
-                min_x: &min_x[i..i + n],
-                min_y: &min_y[i..i + n],
-                min_z: &min_z[i..i + n],
-                max_x: &max_x[i..i + n],
-                max_y: &max_y[i..i + n],
-                max_z: &max_z[i..i + n],
-            };
-            let m = eval_contains_1x(s, bp, zero, &chunk);
-            write_mask_bools::<S>(m, &mut out[i..i + n]);
-            i += n;
-        }
-
-        while i < len {
-            out[i] = scalar_contains_at(bp, boxes, i);
             i += 1;
         }
     }

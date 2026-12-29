@@ -167,10 +167,10 @@ website's blocks so the world stays in view: square panels of the page colour, s
 than Pixelify. Hover and focus are vanilla's white edge.
 
 - **Pixel type for what names and what you act on.** Headings, navigation, buttons and the
-  wordmark use Pixelify Sans (OFL; Medium, SemiBold, Bold); paragraphs and numbers stay in Geist
-  and Geist Mono so long text reads easily. The bundled copies add the three uppercase Cyrillic
-  letters upstream leaves out, О, П and І: the Latin O's glyph, the lowercase п lifted to that
-  weight's cap height, and the Latin I's glyph, so a Russian or Ukrainian heading stays in the
+  wordmark use Pixelify Sans (OFL; Medium is bundled); paragraphs and numbers stay in Geist
+  and Geist Mono so long text reads easily. The bundled copy adds the three uppercase Cyrillic
+  letters upstream leaves out, О, П and І: the Latin O's glyph, the lowercase п lifted to the
+  cap height, and the Latin I's glyph, so a Russian or Ukrainian heading stays in the
   pixel face.
 - **Blocks, not rounded cards.** Every surface is square: a 2 px dark outline, a 2 px light bevel
   along the top and a darker lip along the bottom. The main action is the violet face with its own

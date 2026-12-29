@@ -668,12 +668,8 @@ pub fn prepare_chat_keys_for(session: Arc<AuthSession>, now: bool) {
     }
 }
 
-/// The chat key pair fetched so far, unless it has expired.
-pub fn chat_keys() -> Option<Arc<ChatKeyPair>> {
-    chat_keys_for(current()?.uuid)
-}
-
-/// This account's key pair; another local player's keys can never be returned.
+/// This account's key pair fetched so far, unless it has expired; another local player's keys
+/// can never be returned.
 pub fn chat_keys_for(uuid: u128) -> Option<Arc<ChatKeyPair>> {
     CHAT_KEYS
         .lock()

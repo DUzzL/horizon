@@ -54,9 +54,8 @@ pub struct ConfigEntry {
     pub wide: bool,
     /// The translation key of the value's label (`%s blocks`).
     pub value_translation: Option<String>,
-    /// Its value in each pack-wide preset, and in each preset of its section.
+    /// Its value in each pack-wide preset.
     pub presets: BTreeMap<String, ConfigValue>,
-    pub section_presets: BTreeMap<String, ConfigValue>,
 }
 
 impl ConfigValue {
@@ -110,7 +109,6 @@ impl ConfigEntry {
             wide: json["wide"].as_bool() == Some(true),
             value_translation: text("value_translation"),
             presets: presets("presets"),
-            section_presets: presets("section_presets"),
         })
     }
 

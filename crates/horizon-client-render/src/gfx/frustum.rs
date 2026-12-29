@@ -174,39 +174,6 @@ impl JoinedFrusta {
             view.contains_batch_soa_masks_or(boxes, out_masks);
         }
     }
-    /// Batched `Frustum::intersects_batch_soa` across the camera frustum and any views.
-    #[inline]
-    pub fn intersects_batch_soa(&self, boxes: &AabbBatch<'_>, out: &mut [bool]) {
-        if self.len == 0 {
-            self.camera.intersects_batch_soa(boxes, out);
-            return;
-        }
-        let len = boxes.len();
-        assert!(
-            out.len() >= len,
-            "JoinedFrusta::intersects_batch_soa output too short"
-        );
-        const WORDS: usize = 16;
-        const TILE: usize = WORDS * 64;
-        let mut masks = [0u64; WORDS];
-        let mut offset = 0;
-        while offset < len {
-            let chunk = (len - offset).min(TILE);
-            let sub = AabbBatch {
-                min_x: &boxes.min_x[offset..offset + chunk],
-                min_y: &boxes.min_y[offset..offset + chunk],
-                min_z: &boxes.min_z[offset..offset + chunk],
-                max_x: &boxes.max_x[offset..offset + chunk],
-                max_y: &boxes.max_y[offset..offset + chunk],
-                max_z: &boxes.max_z[offset..offset + chunk],
-            };
-            self.intersects_batch_soa_masks(&sub, &mut masks[..chunk.div_ceil(64)]);
-            for (i, dst) in out[offset..offset + chunk].iter_mut().enumerate() {
-                *dst = ((masks[i >> 6] >> (i & 63)) & 1) != 0;
-            }
-            offset += chunk;
-        }
-    }
 }
 /// The camera's frustum alone, with no world views.
 impl From<Frustum> for JoinedFrusta {

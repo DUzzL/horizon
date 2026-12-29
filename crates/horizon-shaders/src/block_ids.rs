@@ -114,10 +114,6 @@ impl BlockIds {
         self
     }
 
-    pub fn has_block_tags(&self) -> bool {
-        !self.tags.is_empty()
-    }
-
     /// The names of the block tags the file declares with `%tag`.
     pub fn block_tag_names(&self) -> impl Iterator<Item = &str> {
         self.tags.iter().map(|rule| rule.name.as_str())

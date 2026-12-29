@@ -863,12 +863,6 @@ impl MeshletTable {
         (rebuilt, &entry.staging)
     }
 
-    pub fn staged_page(&self, page: u32) -> &[GpuMeshlet] {
-        self.pages
-            .get(&page)
-            .map_or(&[], |entry| entry.staging.as_slice())
-    }
-
     pub fn page_count(&self, page: u32) -> u32 {
         self.pages
             .get(&page)
@@ -1590,10 +1584,6 @@ impl MeshSectionStore {
 
     pub fn page_count(&self, page: u32) -> u32 {
         self.table.page_count(page)
-    }
-
-    pub fn staged_page(&self, page: u32) -> &[GpuMeshlet] {
-        self.table.staged_page(page)
     }
 }
 

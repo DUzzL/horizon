@@ -696,13 +696,8 @@ fn check_pack(
     }
 }
 
-/// Builds and checks one stage of `pack` from its file.
-pub fn check_stage(pack: &Pack, kind: StageKind, file: &str) -> Result<CheckedStage, Vec<Problem>> {
-    check_entry(pack, kind, file, None, None)
-}
-
-/// `check_stage` of the entry `at` of the stage's list (`stages::entry`): two `[[post]]`
-/// entries may share a file and differ in the rest.
+/// Builds and checks one stage of `pack` from its file, as the entry `at` of the stage's list
+/// (`stages::entry`): two `[[post]]` entries may share a file and differ in the rest.
 fn check_entry(
     pack: &Pack,
     kind: StageKind,

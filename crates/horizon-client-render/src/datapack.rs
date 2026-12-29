@@ -1766,16 +1766,9 @@ pub fn save_safe_mode_selection(world: &Path, enabled: &[String]) -> std::io::Re
     )
 }
 
-/// Rebuild a data-pack selection, preserving its order and inserting required packs.
-pub fn selected_ids<'a>(
-    packs: impl Iterator<Item = &'a DataPack>,
-    selected: &[String],
-) -> Vec<String> {
-    selected_split(packs, selected).0
-}
-
-/// [`selected_ids`] for a selection that may name the built-in pack: the
-/// rebuild runs with `vanilla` among the available packs
+/// Rebuild a data-pack selection that may name the built-in pack, preserving
+/// its order and inserting required packs: the rebuild runs with `vanilla`
+/// among the available packs
 /// (`ServerPacksSource.VANILLA_SELECTION_CONFIG`: not required, at the
 /// bottom, free to move), so a required pack at the bottom lands under it
 /// and the packs the selection already had below it stay there. Returns the

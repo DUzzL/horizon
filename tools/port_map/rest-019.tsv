@@ -7,7 +7,7 @@ PackFormat.validateHolderList	inline	crates/horizon-client-render/src/packs.rs::
 PackFormat.lastPreMinorVersion	port	crates/horizon-client-render/src/packs.rs::last_pre_minor	the last major without a minor version, 81 for data packs and 64 for resource packs, which the old-format validator compares against
 PackFormat.packCodec	skip:java		codec wiring; the validation it runs is missing (IntermediaryFormat.validate)
 PackFormat.of	skip:java		constructor; Horizon keeps (major, minor) tuples (packs.rs::RESOURCE_FORMAT)
-PackFormat.compareTo	skip:java		ordering; Horizon compares the (major, minor) tuples directly (packs.rs::compatibility)
+PackFormat.compareTo	skip:java		ordering; Horizon compares the (major, minor) tuples directly (packs.rs::compatibility_for)
 PackFormat.toString	skip:debug		text form of a format, used in validation messages only
 PackFormat.IntermediaryFormat.fromRange	skip:java		encoder back to pack.mcmeta; Horizon never writes pack.mcmeta
 PackFormat.IntermediaryFormat.effectiveMinMajorVersion	inline	crates/horizon-client-render/src/packs.rs::validate_pack_format_for_range	feeds the range check

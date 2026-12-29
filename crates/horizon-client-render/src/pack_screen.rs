@@ -419,8 +419,6 @@ pub struct PackScreen {
     /// The browser's own search box, separate from the one that filters the
     /// player's installed packs.
     browser_search: TextField,
-    /// The browser's search box has the keyboard.
-    browser_focus: bool,
     /// Which atlas slot holds which icon, kept from one frame to the next
     /// ([`PackScreen::bind_icons`]).
     icon_slots: std::cell::RefCell<IconSlots>,
@@ -562,7 +560,6 @@ impl PackScreen {
                 }));
                 field
             },
-            browser_focus: false,
             icon_slots: Default::default(),
             changed: false,
             mouse_input: false,
@@ -1219,7 +1216,6 @@ impl PackScreen {
             let (bx, by) = self.back_button();
             if d::inside(point, bx, by, BACK_W, BACK_H) {
                 self.browser = None;
-                self.browser_focus = false;
                 // Back to the vanilla pack screen, which wants no backdrop.
                 self.backdrop = Backdrop::None;
                 self.release_browser_icons();
@@ -1230,7 +1226,6 @@ impl PackScreen {
                 self.browser_search.x = qx;
                 self.browser_search.y = qy;
                 self.browser_search.click(m, x, false, false);
-                self.browser_focus = true;
                 return Some(Action::None);
             }
             let (sx2, sy2) = self.browser_search_button();
@@ -1280,7 +1275,6 @@ impl PackScreen {
             browser.query = self.search.value.clone();
             browser.search();
             self.browser_search.set_value(m, &self.search.value);
-            self.browser_focus = true;
             self.browser = Some(browser);
             // Horizon's own screen, so it may ask for the menu panorama.
             self.backdrop = Backdrop::Panorama;

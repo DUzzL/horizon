@@ -10,13 +10,6 @@ fn frame_stored(c: vec4<f32>) -> vec4<f32> {
     }
     return c;
 }
-// `frame_stored` undone: the stored colour `c` in vanilla's gamma.
-fn frame_gamma(c: vec4<f32>) -> vec4<f32> {
-    if FRAME_LINEAR {
-        return vec4(pow(max(c.rgb, vec3(0.0)), vec3(1.0 / 2.2)), c.a);
-    }
-    return c;
-}
 
 // What the float frame stores of a pixel's light `lit` (hdr_look.wgsl): the light in vanilla's
 // gamma. The tone curve eases it into the display's peak afterwards (fs_tonemap).

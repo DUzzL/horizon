@@ -109,11 +109,6 @@ impl GpuCullingAuto {
         self.on
     }
 
-    /// Sets whether the adapter is an integrated GPU (sharing power/memory with the CPU).
-    pub fn set_integrated(&mut self, integrated: bool) {
-        self.integrated = integrated;
-    }
-
     /// Where Auto is, for the status: `watching`, `trial` or `kept`.
     pub fn state(&self) -> &'static str {
         match self.state {

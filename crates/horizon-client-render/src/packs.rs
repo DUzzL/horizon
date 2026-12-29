@@ -52,7 +52,6 @@ pub struct Pack {
     /// The description with its legacy codes, and its root style (the pack screen's).
     pub raw_description: Text,
     pub description_style: Style,
-    pub compatible: bool,
     pub compatibility: crate::pack_screen::Compat,
     /// Overlay directories active for this game version, in `pack.mcmeta` order: also those a
     /// Polytone `polytone_condition` turns on.
@@ -388,18 +387,11 @@ fn validate_old_format(
     }
     Ok(((min, 0), (max, 0)))
 }
-/// PackCompatibility: inside the pack's declared range.
-pub fn compatible(meta: &serde_json::Value) -> bool {
-    compatibility(meta) == crate::pack_screen::Compat::Compatible
-}
 /// `PackCompatibility.forVersion`: too old, too new, compatible, or unknown
-/// when the metadata names no (valid) format.
-pub fn compatibility(meta: &serde_json::Value) -> crate::pack_screen::Compat {
-    compatibility_for(meta, RESOURCE_FORMAT)
-}
-/// `compatibility` against `current`, the resource or the data pack format.
-/// Metadata that fails `PackFormat.packCodec` parses as the fallback type,
-/// whose format is `Integer.MAX_VALUE`: unknown.
+/// when the metadata names no (valid) format, against `current`, the
+/// resource or the data pack format. Metadata that fails
+/// `PackFormat.packCodec` parses as the fallback type, whose format is
+/// `Integer.MAX_VALUE`: unknown.
 pub fn compatibility_for(meta: &serde_json::Value, current: Format) -> crate::pack_screen::Compat {
     use crate::pack_screen::Compat;
     match validate_pack_range(&meta["pack"], last_pre_minor(current)) {
@@ -613,7 +605,6 @@ impl Pack {
             description: Text::empty(),
             raw_description: Text::empty(),
             description_style: Style::default(),
-            compatible: true,
             compatibility: crate::pack_screen::Compat::Compatible,
             overlays: Vec::new(),
             polytone_configs,
@@ -777,7 +768,6 @@ pub fn pack_for(id: String, title: Text, source: Source, format: (i64, i64)) -> 
         description: raw_description.resolve_legacy(),
         raw_description,
         description_style,
-        compatible: compatible(&meta),
         compatibility: compatibility_for(&meta, format),
         overlays: overlays_of(&meta, &polytone_configs),
         polytone_configs,
@@ -1977,7 +1967,10 @@ pub fn enabled(all: &[Pack], ids: &[String]) -> Vec<Pack> {
         .iter()
         .map(|pack| {
             pack.selection.as_ref().map_or_else(
-                || Selectable::optional(&pack.id, pack.compatible),
+                || {
+                    let compatible = pack.compatibility == crate::pack_screen::Compat::Compatible;
+                    Selectable::optional(&pack.id, compatible)
+                },
                 crate::pack_screen::PackInfo::selectable,
             )
         })
@@ -2604,6 +2597,9 @@ mod tests {
         assert!(read_meta(&Source::Dir(dir.clone())).is_none());
         fs::remove_dir_all(&dir).ok();
     }
+    fn compatibility(meta: &serde_json::Value) -> crate::pack_screen::Compat {
+        compatibility_for(meta, RESOURCE_FORMAT)
+    }
     /// `PackFormat.IntermediaryFormat.validate` and its three helpers, with
     /// the resource pack's last pre-minor version, 64.
     #[test]
@@ -2764,6 +2760,9 @@ mod tests {
     #[test]
     fn compatibility_ranges() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let compatible = |meta: &serde_json::Value| {
+            compatibility(meta) == crate::pack_screen::Compat::Compatible
+        };
         assert!(compatible(&v(
             r#"{"pack":{"min_format":104,"max_format":105}}"#
         )));

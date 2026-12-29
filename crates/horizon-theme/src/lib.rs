@@ -25,9 +25,6 @@ pub mod fonts {
     pub const GEIST_MEDIUM: &[u8] = include_bytes!("../fonts/Geist-Medium.ttf");
     pub const GEIST_SEMIBOLD: &[u8] = include_bytes!("../fonts/Geist-SemiBold.ttf");
     pub const GEIST_MONO: &[u8] = include_bytes!("../fonts/GeistMono-Regular.ttf");
-    pub const PIXEL_MEDIUM: &[u8] = include_bytes!("../fonts/PixelifySans-Medium.ttf");
-    pub const PIXEL_SEMIBOLD: &[u8] = include_bytes!("../fonts/PixelifySans-SemiBold.ttf");
-    pub const PIXEL_BOLD: &[u8] = include_bytes!("../fonts/PixelifySans-Bold.ttf");
     /// [`crate::night`]'s faces, cut from upstream's variable font by `tools/bake_bricolage.py`.
     pub const BRICOLAGE_REGULAR: &[u8] = include_bytes!("../fonts/BricolageGrotesque-Regular.ttf");
     pub const BRICOLAGE_MEDIUM: &[u8] = include_bytes!("../fonts/BricolageGrotesque-Medium.ttf");
@@ -356,9 +353,6 @@ pub fn bezier([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
 pub fn ease_out_quint(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(5)
 }
-pub fn ease_out_cubic(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -519,10 +513,7 @@ pub const BLOCKS_LIGHT: Blocks = Blocks {
 pub const BLOCK_OUTLINE: f32 = 2.;
 pub const BLOCK_BEVEL: f32 = 2.;
 pub const BLOCK_LIP: f32 = 4.;
-/// The stone texture: a 16 by 16 tile, each texel this many logical pixels.
-pub const TILE_TEXELS: usize = 16;
-pub const TILE_TEXEL: f32 = 4.;
-/// The texture's shades: the page colour moved this many levels (of 255) lighter or darker.
+/// The stone texture's shades: the page colour moved this many levels (of 255) lighter or darker.
 pub const TILE_SHADES: [i16; 5] = [0, 2, -2, 5, -4];
 
 /// How strongly the game's menus veil the live backdrop (the title panorama, or the world behind

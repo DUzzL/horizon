@@ -150,15 +150,6 @@ fn batched_intersects_and_contains_match_scalar_across_all_isas_and_edge_cases()
                 .collect();
 
             horizon_simd::testing::assert_all_isas_eq(
-                &format!("intersects_bools f={fi} len={len}"),
-                Some(&exp_int),
-                |isa| {
-                    let mut out = vec![false; len];
-                    frustum.intersects_batch_soa_with_isa(isa, &batch, &mut out);
-                    out
-                },
-            );
-            horizon_simd::testing::assert_all_isas_eq(
                 &format!("intersects_masks f={fi} len={len}"),
                 Some(&exp_int),
                 |isa| {
@@ -174,15 +165,6 @@ fn batched_intersects_and_contains_match_scalar_across_all_isas_and_edge_cases()
                         );
                     }
                     unpack_masks(&masks, len)
-                },
-            );
-            horizon_simd::testing::assert_all_isas_eq(
-                &format!("contains_bools f={fi} len={len}"),
-                Some(&exp_con),
-                |isa| {
-                    let mut out = vec![false; len];
-                    frustum.contains_batch_soa_with_isa(isa, &batch, &mut out);
-                    out
                 },
             );
             horizon_simd::testing::assert_all_isas_eq(
@@ -204,14 +186,7 @@ fn batched_intersects_and_contains_match_scalar_across_all_isas_and_edge_cases()
                 },
             );
 
-            // Also verify Wisdom-dispatched auto entry points (bools, masks, and AoS).
-            let mut auto_int = vec![false; len];
-            frustum.intersects_batch_soa(&batch, &mut auto_int);
-            assert_eq!(
-                auto_int, exp_int,
-                "auto intersects_batch_soa f={fi} len={len}"
-            );
-
+            // Also verify Wisdom-dispatched auto entry points.
             let words = len.div_ceil(64);
             let mut auto_int_masks = vec![u64::MAX; words];
             frustum.intersects_batch_soa_masks(&batch, &mut auto_int_masks);
@@ -219,17 +194,6 @@ fn batched_intersects_and_contains_match_scalar_across_all_isas_and_edge_cases()
                 unpack_masks(&auto_int_masks, len),
                 exp_int,
                 "auto intersects_batch_soa_masks f={fi} len={len}"
-            );
-
-            let mut auto_aos = vec![false; len];
-            frustum.intersects_boxes(&boxes[..len], &mut auto_aos);
-            assert_eq!(auto_aos, exp_int, "auto intersects_boxes f={fi} len={len}");
-
-            let mut auto_con = vec![false; len];
-            frustum.contains_batch_soa(&batch, &mut auto_con);
-            assert_eq!(
-                auto_con, exp_con,
-                "auto contains_batch_soa f={fi} len={len}"
             );
 
             let mut auto_con_masks = vec![u64::MAX; words];
@@ -313,7 +277,7 @@ fn multi_frustum_cullers_and_masks_or_match_scalar() {
         .collect();
     assert_eq!(unpack_masks(&masks, len), exp_c);
 
-    // JoinedFrusta (with >0 extra views, both masks and zero-alloc bools)
+    // JoinedFrusta (with >0 extra views)
     let joined = JoinedFrusta::new(f0, [f1, f2]);
     joined.intersects_batch_masks(&batch, &mut masks);
     let exp_j: Vec<bool> = boxes
@@ -321,9 +285,6 @@ fn multi_frustum_cullers_and_masks_or_match_scalar() {
         .map(|&(lo, hi)| joined.intersects(lo, hi))
         .collect();
     assert_eq!(unpack_masks(&masks, len), exp_j);
-    let mut joined_bools = vec![false; len];
-    joined.intersects_batch_soa(&batch, &mut joined_bools);
-    assert_eq!(joined_bools, exp_j);
     joined.contains_batch_masks(&batch, &mut masks);
     let exp_jc: Vec<bool> = boxes
         .iter()
@@ -393,13 +354,9 @@ fn batched_frustum_respects_world_warp_envelopes() {
         .map(|&(lo, hi)| frustum.contains(lo, hi))
         .collect();
 
-    let mut got_int = vec![false; boxes.len()];
-    let mut got_con = vec![false; boxes.len()];
     let mut got_masks = vec![0u64; boxes.len().div_ceil(64)];
-    frustum.intersects_batch_soa(&batch, &mut got_int);
-    frustum.contains_batch_soa(&batch, &mut got_con);
     frustum.intersects_batch_soa_masks(&batch, &mut got_masks);
-    assert_eq!(got_int, exp_int);
-    assert_eq!(got_con, exp_con);
     assert_eq!(unpack_masks(&got_masks, boxes.len()), exp_int);
+    frustum.contains_batch_soa_masks(&batch, &mut got_masks);
+    assert_eq!(unpack_masks(&got_masks, boxes.len()), exp_con);
 }

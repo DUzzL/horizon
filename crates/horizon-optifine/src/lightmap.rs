@@ -59,7 +59,7 @@ pub struct Lightmaps {
 
 impl Lightmaps {
     /// Read the winning image at each resource path. Prefer current paths over MCPatcher's
-    /// legacy directory, as for `color.properties`.
+    /// legacy directory.
     pub fn load(
         root: &ResourceSource,
         decode: impl Fn(&[u8]) -> Option<(u32, u32, Vec<u8>)>,

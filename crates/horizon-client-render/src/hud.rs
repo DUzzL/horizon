@@ -3170,16 +3170,6 @@ impl HudBatch {
             });
         }
     }
-    /// Draw a sorted model with atlas and standalone faces sharing one depth range and pass.
-    pub fn depth_materials_since(
-        &mut self,
-        start: usize,
-        rect: [f32; 4],
-        handles: impl Iterator<Item = Option<u32>>,
-    ) {
-        self.depth_materials_glint_since(start, self.vertices.len(), rect, handles);
-    }
-
     /// Draw a sorted model with atlas and standalone faces, followed by glint faces from `glint`
     /// onward, all sharing one depth range and pass.
     pub fn depth_materials_glint_since(

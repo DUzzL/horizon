@@ -1,7 +1,7 @@
 //! Deterministic batched frustum-cull benchmark comparing `origin/main` scalar `Frustum::intersects`
 //! against outer-dispatched `horizon-simd` batched culling across:
-//! - 4,225 RD 32 chunk columns (65×65 grid, SoA bitmask & bools + end-to-end `Resident::visible`),
-//! - 16,384 scattered entity AABBs (SoA bitmask, SoA bools, and AoS `intersects_boxes`),
+//! - 4,225 RD 32 chunk columns (65×65 grid, SoA bitmask + end-to-end `Resident::visible`),
+//! - 16,384 scattered entity AABBs (SoA bitmask),
 //! - tiny 1–7 box tails (verifying zero sparse/tail regressions).
 //!
 //! Run with:
@@ -134,13 +134,6 @@ fn scalar_ref_masks(frustum: &Frustum, boxes: &[(Vec3, Vec3)], out_masks: &mut [
     }
 }
 
-#[inline(never)]
-fn scalar_ref_bools(frustum: &Frustum, boxes: &[(Vec3, Vec3)], out: &mut [bool]) {
-    for (dst, &(lo, hi)) in out.iter_mut().zip(boxes) {
-        *dst = frustum.intersects(lo, hi);
-    }
-}
-
 fn measure_ns_per_box(
     iters: usize,
     repeats: usize,
@@ -202,16 +195,10 @@ fn main() {
     let col_batch = rd32_cols.batch(col_count);
     let mut ref_col_masks = vec![0u64; col_count.div_ceil(64)];
     let mut simd_col_masks = vec![0u64; col_count.div_ceil(64)];
-    let mut ref_col_bools = vec![false; col_count];
-    let mut simd_col_bools = vec![false; col_count];
 
     scalar_ref_masks(&frustum, &rd32_cols.aos, &mut ref_col_masks);
     frustum.intersects_batch_soa_masks(&col_batch, &mut simd_col_masks);
     assert_eq!(simd_col_masks, ref_col_masks, "rd32 column mask mismatch");
-
-    scalar_ref_bools(&frustum, &rd32_cols.aos, &mut ref_col_bools);
-    frustum.intersects_batch_soa(&col_batch, &mut simd_col_bools);
-    assert_eq!(simd_col_bools, ref_col_bools, "rd32 column bool mismatch");
 
     let col_visible = count_mask_bits(&ref_col_masks);
     let (base_col_med, base_col_min) = measure_ns_per_box(64, repeats, col_count, || {
@@ -225,14 +212,9 @@ fn main() {
         black_box(&frustum)
             .intersects_batch_soa_masks(black_box(&col_batch), black_box(&mut simd_col_masks));
     });
-    let (bool_col_med, bool_col_min) = measure_ns_per_box(64, repeats, col_count, || {
-        black_box(&frustum)
-            .intersects_batch_soa(black_box(&col_batch), black_box(&mut simd_col_bools));
-    });
     println!(
-        "  rd32_columns ({col_count} boxes, {col_visible} vis): scalar_ref={base_col_med:.3}ns/box (min {base_col_min:.3}) | simd_masks={mask_col_med:.3}ns/box (min {mask_col_min:.3}, {:.2}x) | simd_bools={bool_col_med:.3}ns/box (min {bool_col_min:.3}, {:.2}x)",
+        "  rd32_columns ({col_count} boxes, {col_visible} vis): scalar_ref={base_col_med:.3}ns/box (min {base_col_min:.3}) | simd_masks={mask_col_med:.3}ns/box (min {mask_col_min:.3}, {:.2}x)",
         base_col_med / mask_col_med,
-        base_col_med / bool_col_med,
     );
 
     // 2. Real Resident::visible end-to-end walk on 4,225 RD 32 columns
@@ -270,19 +252,10 @@ fn main() {
     let ent_batch = entities.batch(ent_count);
     let mut ref_ent_masks = vec![0u64; ent_count.div_ceil(64)];
     let mut simd_ent_masks = vec![0u64; ent_count.div_ceil(64)];
-    let mut ref_ent_bools = vec![false; ent_count];
-    let mut simd_ent_bools = vec![false; ent_count];
-    let mut simd_ent_aos = vec![false; ent_count];
 
     scalar_ref_masks(&frustum, &entities.aos, &mut ref_ent_masks);
     frustum.intersects_batch_soa_masks(&ent_batch, &mut simd_ent_masks);
     assert_eq!(simd_ent_masks, ref_ent_masks, "entity mask mismatch");
-
-    scalar_ref_bools(&frustum, &entities.aos, &mut ref_ent_bools);
-    frustum.intersects_batch_soa(&ent_batch, &mut simd_ent_bools);
-    frustum.intersects_boxes(&entities.aos, &mut simd_ent_aos);
-    assert_eq!(simd_ent_bools, ref_ent_bools, "entity bool mismatch");
-    assert_eq!(simd_ent_aos, ref_ent_bools, "entity aos mismatch");
 
     let ent_visible = count_mask_bits(&ref_ent_masks);
     let (base_ent_med, base_ent_min) = measure_ns_per_box(32, repeats, ent_count, || {
@@ -296,19 +269,9 @@ fn main() {
         black_box(&frustum)
             .intersects_batch_soa_masks(black_box(&ent_batch), black_box(&mut simd_ent_masks));
     });
-    let (bool_ent_med, bool_ent_min) = measure_ns_per_box(32, repeats, ent_count, || {
-        black_box(&frustum)
-            .intersects_batch_soa(black_box(&ent_batch), black_box(&mut simd_ent_bools));
-    });
-    let (aos_ent_med, aos_ent_min) = measure_ns_per_box(32, repeats, ent_count, || {
-        black_box(&frustum)
-            .intersects_boxes(black_box(&entities.aos), black_box(&mut simd_ent_aos));
-    });
     println!(
-        "  entities_16384 ({ent_count} boxes, {ent_visible} vis): scalar_ref={base_ent_med:.3}ns/box (min {base_ent_min:.3}) | simd_masks={mask_ent_med:.3}ns/box (min {mask_ent_min:.3}, {:.2}x) | simd_bools={bool_ent_med:.3}ns/box (min {bool_ent_min:.3}, {:.2}x) | simd_aos={aos_ent_med:.3}ns/box (min {aos_ent_min:.3}, {:.2}x)",
+        "  entities_16384 ({ent_count} boxes, {ent_visible} vis): scalar_ref={base_ent_med:.3}ns/box (min {base_ent_min:.3}) | simd_masks={mask_ent_med:.3}ns/box (min {mask_ent_min:.3}, {:.2}x)",
         base_ent_med / mask_ent_med,
-        base_ent_med / bool_ent_med,
-        base_ent_med / aos_ent_med,
     );
 
     // 4. Tiny 1–7 box tails
@@ -318,20 +281,10 @@ fn main() {
         let tail_aos = &entities.aos[..len];
         let mut r_mask = [0u64; 1];
         let mut s_mask = [0u64; 1];
-        let mut r_bool = [false; 7];
-        let mut s_bool = [false; 7];
 
         scalar_ref_masks(&frustum, tail_aos, &mut r_mask);
         frustum.intersects_batch_soa_masks(&tail_batch, &mut s_mask);
         assert_eq!(s_mask, r_mask, "tail len={len} mask mismatch");
-
-        scalar_ref_bools(&frustum, tail_aos, &mut r_bool[..len]);
-        frustum.intersects_batch_soa(&tail_batch, &mut s_bool[..len]);
-        assert_eq!(
-            &s_bool[..len],
-            &r_bool[..len],
-            "tail len={len} bool mismatch"
-        );
 
         let (base_med, _) = measure_ns_per_box(4_096, repeats, len, || {
             scalar_ref_masks(

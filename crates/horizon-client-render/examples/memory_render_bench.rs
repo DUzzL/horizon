@@ -803,7 +803,9 @@ fn run_workload(fx: &Fixture) -> (Vec<Phase>, u64) {
         let mut h = Fnv::new();
         for p in &packs_vec {
             h.str(&p.id);
-            h.u64(u64::from(p.compatible));
+            h.u64(u64::from(
+                p.compatibility == horizon_client_render::pack_screen::Compat::Compatible,
+            ));
             h.usize(p.overlays.len());
             for o in &p.overlays {
                 h.str(o);

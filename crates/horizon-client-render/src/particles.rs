@@ -1077,12 +1077,6 @@ impl<'a> ParticleLevel<'a> {
         let s = self.facts.get(state);
         (s.fluid, s.fluid_level == 8 && !s.fluid_falling)
     }
-    /// `getCollisionShape(...).max(Y, x, z)` for cached shapes.
-    #[allow(dead_code)]
-    #[inline]
-    fn collision_top(&self, b: [i32; 3], fx: f64, fz: f64) -> f64 {
-        self.collision_top_of(self.block(b[0], b[1], b[2]), fx, fz)
-    }
     /// `getCollisionShape(...).max(Y, x, z)` for cached shapes of `state`.
     #[inline]
     fn collision_top_of(

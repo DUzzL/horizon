@@ -14,7 +14,6 @@ pub(super) struct Service {
     pub(super) friends_etag: Option<String>,
     presence_etag: Option<String>,
     pub(super) friends_cache: FriendData,
-    presence_cache: Vec<Presence>,
     /// `getFriendsPollInterval`/`getPresencePollInterval`: the service's `Retry-After`.
     pub(super) friends_poll: Option<Duration>,
     pub(super) presence_poll: Option<Duration>,
@@ -47,7 +46,7 @@ impl Service {
     }
 }
 
-/// `MinecraftServicesFriendsService.presence`: post one status, cache the answer.
+/// `MinecraftServicesFriendsService.presence`: post one status, return the answer.
 /// `None` means the answer said nothing new (304, an empty body or a failure); the
 /// handler keeps its last presence then.
 pub(super) fn post_presence(status: PresenceStatus) -> Option<Vec<Presence>> {
@@ -67,11 +66,9 @@ pub(super) fn post_presence(status: PresenceStatus) -> Option<Vec<Presence>> {
         return None;
     }
     // `PresenceResponse`: a missing `presence` field is an empty list, replacing the
-    // cached one; malformed JSON keeps the cache, as authlib's exception path does.
+    // handler's; malformed JSON keeps that one, as authlib's exception path does.
     if let Ok(value) = serde_json::from_str::<Value>(&answer.body) {
-        let presence = presence_of(&value);
-        inner.service.presence_cache = presence.clone();
-        return Some(presence);
+        return Some(presence_of(&value));
     }
     None
 }

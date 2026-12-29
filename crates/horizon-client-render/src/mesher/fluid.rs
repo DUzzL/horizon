@@ -15,7 +15,7 @@ use horizon_world::{
     fluid::{FluidKind, FluidState},
     fluid_flow::{FluidFlowWorld, flow_at},
 };
-use std::{convert::Infallible, sync::OnceLock};
+use std::convert::Infallible;
 
 /// `FluidRenderer.MAX_FLUID_HEIGHT`.
 const MAX_HEIGHT: f32 = 0.888_888_9;
@@ -109,56 +109,6 @@ fn occluded_by_self(state: &Info, direction: Direction) -> bool {
         1 => true,
         _ => state.cover[direction as usize] >= 1.0,
     }
-}
-/// `Mth.atan2`: the client's table-driven arctangent.
-fn atan2(mut y: f64, mut x: f64) -> f64 {
-    static TABLES: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
-    let (asin, cos) = TABLES.get_or_init(|| {
-        (0..257)
-            .map(|i| {
-                let a = (f64::from(i) / 256.0).asin();
-                (a, a.cos())
-            })
-            .unzip()
-    });
-    let frac_bias = f64::from_bits(4_805_340_802_404_319_232);
-    let d2 = x * x + y * y;
-    if d2.is_nan() {
-        return f64::NAN;
-    }
-    let negative_y = y < 0.0;
-    if negative_y {
-        y = -y;
-    }
-    let negative_x = x < 0.0;
-    if negative_x {
-        x = -x;
-    }
-    let steep = y > x;
-    if steep {
-        std::mem::swap(&mut x, &mut y);
-    }
-    // Mth.fastInvSqrt
-    let half = 0.5 * d2;
-    let mut r = f64::from_bits((6_910_469_410_427_058_090i64 - (d2.to_bits() as i64 >> 1)) as u64);
-    r *= 1.5 - half * r * r;
-    x *= r;
-    y *= r;
-    let yp = frac_bias + y;
-    let index = yp.to_bits() as i32 as usize;
-    let s_phi = yp - frac_bias;
-    let sd = y * cos[index] - x * s_phi;
-    let mut theta = asin[index] + (6.0 + sd * sd) * sd * 0.166_666_666_666_666_66;
-    if steep {
-        theta = std::f64::consts::FRAC_PI_2 - theta;
-    }
-    if negative_x {
-        theta = std::f64::consts::PI - theta;
-    }
-    if negative_y {
-        theta = -theta;
-    }
-    theta
 }
 /// The padded section as `FlowingFluid.getFlow` sees it (section-relative positions).
 struct FlowView<'a> {
@@ -544,8 +494,8 @@ pub(super) fn tesselate(
             if flow_vector.x == 0.0 && flow_vector.z == 0.0 {
                 (still, [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]])
             } else {
-                let angle =
-                    atan2(flow_vector.z, flow_vector.x) as f32 - std::f64::consts::FRAC_PI_2 as f32;
+                let angle = trig::atan2(flow_vector.z, flow_vector.x) as f32
+                    - std::f64::consts::FRAC_PI_2 as f32;
                 let s = trig::sin(f64::from(angle)) * 0.25;
                 let c = trig::cos(f64::from(angle)) * 0.25;
                 (
@@ -998,21 +948,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn atan2_follows_the_table_approximation() {
-        for (y, x) in [
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (-0.5, 0.25),
-            (0.3, -0.9),
-            (-1.0, -1.0),
-            (0.1, 0.7),
-        ] {
-            let exact = f64::atan2(y, x);
-            assert!((atan2(y, x) - exact).abs() < 1e-6, "{y} {x}");
-        }
-        assert!(atan2(f64::NAN, 1.0).is_nan());
-    }
     /// Corner heights read back from Iris 1.11.7 with a probe pack of ours (#8464), from water
     /// and lava spreading over a floor and from a still lake, and whether Iris split each top
     /// along north-east to south-west. Each height is the vanilla average it reads as (for

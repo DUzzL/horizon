@@ -377,14 +377,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Arms the copy or returns WouldBlock if all staging buffers are in flight.
-    pub fn arm_export_frame(&mut self, index: u32) -> Result<()> {
-        if !self.try_arm_export_frame(index)? {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
-        }
-        Ok(())
-    }
-
     /// Try to reserve one of the three slots without blocking the control loop.
     pub fn try_arm_export_frame(&mut self, index: u32) -> Result<bool> {
         if let Some((_, Some(post))) = &mut self.pack_post
