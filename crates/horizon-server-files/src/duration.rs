@@ -25,3 +25,17 @@ pub fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_print() {
+        assert_eq!(duration_text(61_000), "2 minutes");
+        assert_eq!(duration_text(MINUTE), "1 minute");
+        assert_eq!(duration_text(2 * 60 * MINUTE), "2 hours");
+        assert_eq!(duration_text(24 * 60 * MINUTE), "24 hours");
+        assert_eq!(duration_text(3 * 24 * 60 * MINUTE), "3 days");
+    }
+}

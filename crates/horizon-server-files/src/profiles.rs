@@ -209,11 +209,6 @@ pub fn services_key_sets(answer: &str) -> Result<ServicesKeySets, &'static str> 
     })
 }
 
-/// [`services_key_sets`]' player-certificate keys.
-pub fn profile_key_keys(answer: &str) -> Result<Vec<RsaPublicKey>, &'static str> {
-    services_key_sets(answer).map(|sets| sets.player_certificate)
-}
-
 /// The discovery document's URL for a service and endpoint.
 fn endpoint(doc: &Json, service: &str, name: &str) -> Option<String> {
     doc.get("discovery")?
@@ -351,19 +346,16 @@ mod tests {
         let answer = format!(
             r#"{{"profilePropertyKeys":[{{"publicKey":"{key}"}}],"playerCertificateKeys":[{{"publicKey":"{key}"}},{{"publicKey":"{key}"}}]}}"#
         );
-        let keys = profile_key_keys(&answer).unwrap();
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].size(), 128);
         // The two sets stay apart: only the property keys may vouch for a
         // `textures` property, only the certificate keys for a chat key.
         let sets = services_key_sets(&answer).unwrap();
         assert_eq!(sets.profile_property.len(), 1);
         assert_eq!(sets.player_certificate.len(), 2);
         assert_eq!(sets.profile_property[0].size(), 128);
-        assert_eq!(profile_key_keys("{}").unwrap().len(), 0);
+        assert_eq!(sets.player_certificate[0].size(), 128);
         assert_eq!(services_key_sets("{}").unwrap(), ServicesKeySets::default());
         let bad = r#"{"profilePropertyKeys":[{"publicKey":"AAAA"}],"playerCertificateKeys":[]}"#;
-        assert!(profile_key_keys(bad).is_err());
-        assert!(profile_key_keys("not json").is_err());
+        assert!(services_key_sets(bad).is_err());
+        assert!(services_key_sets("not json").is_err());
     }
 }

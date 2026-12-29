@@ -44,4 +44,6 @@ It reads chat through the `server_chat` hook: a `server_chat` listener of anothe
 `[chat_filter]` in `server.toml` keeps one job: its word list (the built-in slur list, or `words_file`) answers
 mods that ask `text_allowed`, such as a nickname mod built for an older SDK. It no longer filters chat, signs,
 books or anvil names, and `logs/chat-filter.log` is no longer written; `enabled = false` turns the list off. The
-list stays until the mod API has a filter query that `chat_guard` answers.
+settings of the old filter (`mute_after`, `tempban_after`, `window_minutes`, `mute_minutes`, `tempban_hours` and
+`log`) are ignored, whatever they hold, so an old file still loads. The list stays until the mod API has a filter
+query that `chat_guard` answers.

@@ -1095,3 +1095,7 @@ horizon_client::game::transactions::entities::EntityJournal::bolts  kind=field  
 horizon_client::game::transactions::entities::EntityJournal::mark  kind=field  #30542
 horizon_client::game::transactions::entities::EntityJournal::potions  kind=field  #30542
 horizon_client::game::transactions::entities::Game<'_>::discard_joined_since  kind=method  #30542
+# `[chat_filter]` only keeps the word list behind `text_allowed`: the hook has no mutes, hits or log.
+horizon_server_files::chat_guard::Action  kind=enum  #31307
+horizon_server_files::chat_guard::Mute  kind=struct  #31307
+horizon_server_files::chat_guard::Place  kind=enum  #31307

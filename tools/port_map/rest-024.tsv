@@ -43,20 +43,20 @@ Scope.toString	skip:debug		debug text of the scope stack
 Scope.lastFrame	skip:other		no vanilla caller; unused helper
 Scope.hasOnlySingleFrame	skip:debug		invariant check used only by parseTopRule
 Scope.validateStructure	skip:debug		assert-only structure check
-Term.repeated	skip:java		factory; Horizon builds Term::Repeated directly in snbt.rs
-Term.repeatedWithTrailingSeparator	skip:java		factory; Horizon builds Term::RepeatedSep directly in snbt.rs
-Term.repeatedWithoutTrailingSeparator	skip:java		factory; Horizon builds Term::RepeatedSep directly in snbt.rs
+Term.repeated	skip:java		factory of Term.Repeated
+Term.repeatedWithTrailingSeparator	skip:java		factory of Term.RepeatedWithSeparator
+Term.repeatedWithoutTrailingSeparator	skip:java		factory without a vanilla caller
 Term.Alternative.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
-Term.LookAhead.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
+Term.LookAhead.parse	inline	crates/horizon-core/src/nbt_snbt.rs::Parser::start_value	only SnbtGrammar looks ahead; the hand-written SNBT parser peeks at the next character
 Term.Maybe.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
-Term.Repeated.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
-Term.RepeatedWithSeparator.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
+Term.Repeated.parse	inline	crates/horizon-core/src/nbt_snbt.rs::Parser::string	only SnbtGrammar repeats a rule without a separator, for a quoted string's chunks: the loop here
+Term.RepeatedWithSeparator.parse	inline	crates/horizon-core/src/nbt_snbt.rs::Parser::finished	only SnbtGrammar uses it: a comma or the closing delimiter after each entry of a compound, list or call; Parser::typed_array has its own loop
 Term.Sequence.parse	port	crates/horizon-command/src/packrat.rs::State::term	one arm of State::term
 GreedyPatternParseRule.parse	port	crates/horizon-core/src/nbt_snbt.rs::Parser::escape	scans a Unicode character name before Character.codePointOf-equivalent lookup
 GreedyPredicateParseRule.parse	port	crates/horizon-core/src/nbt_snbt.rs::Parser::string	the greedy predicate loop's vanilla uses: SnbtGrammar's PLAIN_STRING_CHUNK (the quoted-string chunk scan here) and its hex-literal subclass (the hex digit scans in Parser::escape); Parser::unquoted is UnquotedStringParseRule's port
 NumberRunParseRule.parse	port	crates/horizon-core/src/nbt_snbt.rs::Parser::digits	scans radix digits and underscores and rejects boundary underscores
 StringReaderTerms.TerminalCharacters.parse	port	crates/horizon-command/src/packrat.rs::State::term	Chars arm
-StringReaderTerms.TerminalWord.parse	port	crates/horizon-command/src/packrat.rs::State::term	Word arm
+StringReaderTerms.TerminalWord.parse	skip:other		no vanilla caller of StringReaderTerms.word
 TagParseRule.parse	port	crates/horizon-command/src/snbt.rs::parse_tag_argument	gap: minor: the parser error is returned, not stored at the mark in the packrat state
 UnquotedStringParseRule.parse	port	crates/horizon-core/src/nbt_snbt.rs::Parser::unquoted	nonempty unquoted SNBT token scanning
 net/minecraft/util/random/Weighted#codec	skip:java		codec; WeightedList::decode_inner reads data and weight per entry

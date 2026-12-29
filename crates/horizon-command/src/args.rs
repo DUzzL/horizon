@@ -16,10 +16,7 @@ pub use custom_arg::{CustomArgument, CustomArgumentKind, CustomSuggestion};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
     EntityType,
-    Effect,
     Enchantment,
-    Structure,
-    Biome,
     Clock,
     Timeline,
 }
@@ -27,10 +24,7 @@ impl Resource {
     pub fn registry(self) -> &'static str {
         match self {
             Resource::EntityType => "minecraft:entity_type",
-            Resource::Effect => "minecraft:mob_effect",
             Resource::Enchantment => "minecraft:enchantment",
-            Resource::Structure => "minecraft:worldgen/structure",
-            Resource::Biome => "minecraft:worldgen/biome",
             Resource::Clock => "minecraft:world_clock",
             Resource::Timeline => "minecraft:timeline",
         }

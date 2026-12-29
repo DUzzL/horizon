@@ -1,18 +1,14 @@
 //! A port of vanilla's packrat parsing library (`net.minecraft.util.parsing.packrat`):
-//! terms, named rules with per-position memoisation, scopes with frames,
-//! cuts, and the "longest only" error collector whose entries become both
-//! the parse error and the completion suggestions.
+//! the terms the item predicate grammar is made of, named rules with
+//! per-position memoisation, scopes with frames, cuts, and the "longest
+//! only" error collector whose entries become both the parse error and the
+//! completion suggestions.
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder, args};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type Atom = &'static str;
 pub type RuleId = usize;
-
-/// A value a rule produces (an element of `Scope`).
-pub trait Value: Clone {
-    fn list(items: Vec<Self>) -> Self;
-}
 
 /// Why a term failed (DelayedException or a ready exception).
 #[derive(Clone, Debug)]
@@ -145,75 +141,38 @@ impl<V: Clone> Scope<V> {
         self.value_index(atoms)
             .and_then(|i| self.stack[i].1.clone())
     }
-    /// Whether the atom has an entry (even a null one).
-    pub fn has(&self, atom: Atom) -> bool {
-        self.value_index(&[atom]).is_some()
-    }
 }
 
 /// A rule: a term with an action, or hand-written parsing.
 pub enum Rule<V> {
-    Term(Term<V>, Rc<dyn Fn(&mut State<V>) -> Option<V>>),
+    Term(Term, Rc<dyn Fn(&mut State<V>) -> Option<V>>),
     Custom(Rc<dyn Fn(&mut State<V>) -> Option<V>>),
 }
 
-pub enum Term<V> {
-    Seq(Vec<Term<V>>),
-    Alt(Vec<Term<V>>),
-    Opt(Box<Term<V>>),
-    Repeated {
-        rule: RuleId,
-        list: Atom,
-        min: usize,
-    },
-    RepeatedSep {
-        rule: RuleId,
-        list: Atom,
-        sep: Box<Term<V>>,
-        min: usize,
-        trailing: bool,
-    },
-    Look(Box<Term<V>>, bool),
-    Marker(Atom, V),
+pub enum Term {
+    Seq(Vec<Term>),
+    Alt(Vec<Term>),
+    Opt(Box<Term>),
     Cut,
-    Empty,
-    Fail(Reason),
     Named {
         rule: RuleId,
         store: Atom,
     },
-    /// StringReaderTerms.TerminalCharacters: one of `values` (or `accept`).
-    Chars {
-        values: Vec<char>,
-        accept: Option<fn(char) -> bool>,
-    },
-    /// StringReaderTerms.TerminalWord.
-    Word(String),
+    /// StringReaderTerms.TerminalCharacters: one of these.
+    Chars(Vec<char>),
 }
 
-pub fn seq<V>(t: Vec<Term<V>>) -> Term<V> {
+pub fn seq(t: Vec<Term>) -> Term {
     Term::Seq(t)
 }
-pub fn alt<V>(t: Vec<Term<V>>) -> Term<V> {
+pub fn alt(t: Vec<Term>) -> Term {
     Term::Alt(t)
 }
-pub fn opt<V>(t: Term<V>) -> Term<V> {
+pub fn opt(t: Term) -> Term {
     Term::Opt(Box::new(t))
 }
-pub fn ch<V>(c: char) -> Term<V> {
-    Term::Chars {
-        values: vec![c],
-        accept: None,
-    }
-}
-pub fn chs<V>(a: char, b: char) -> Term<V> {
-    Term::Chars {
-        values: vec![a, b],
-        accept: None,
-    }
-}
-pub fn look<V>(t: Term<V>) -> Term<V> {
-    Term::Look(Box::new(t), true)
+pub fn ch(c: char) -> Term {
+    Term::Chars(vec![c])
 }
 
 /// Dictionary: named rules, with forward references.
@@ -222,12 +181,12 @@ pub struct Grammar<V> {
     rules: Vec<Option<Rule<V>>>,
     pub top: RuleId,
 }
-impl<V: Value> Default for Grammar<V> {
+impl<V: Clone> Default for Grammar<V> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<V: Value> Grammar<V> {
+impl<V: Clone> Grammar<V> {
     pub fn new() -> Self {
         Self {
             names: Vec::new(),
@@ -253,7 +212,7 @@ impl<V: Value> Grammar<V> {
     pub fn put_term(
         &mut self,
         name: Atom,
-        term: Term<V>,
+        term: Term,
         action: impl Fn(&mut State<V>) -> Option<V> + 'static,
     ) -> RuleId {
         self.put(name, Rule::Term(term, Rc::new(action)))
@@ -266,22 +225,13 @@ impl<V: Value> Grammar<V> {
         self.put(name, Rule::Custom(Rc::new(f)))
     }
     /// Dictionary.named: parse the rule and store it under its own name.
-    pub fn named(&mut self, name: Atom) -> Term<V> {
+    pub fn named(&mut self, name: Atom) -> Term {
         let rule = self.id(name);
         Term::Named { rule, store: name }
     }
-    /// Dictionary.namedWithAlias.
-    pub fn named_as(&mut self, name: Atom, store: Atom) -> Term<V> {
-        let rule = self.id(name);
-        Term::Named { rule, store }
-    }
 
     /// Grammar.parseForCommands: parse at the reader's cursor; on failure
-    /// the first error stored at the furthest position.
-    pub fn parse_for_commands(&self, reader: &mut Reader) -> CmdResult<V> {
-        self.parse_for_commands_with(reader, None)
-    }
-    /// parse_for_commands with a context value the rules can read (`ctx`).
+    /// the first error stored at the furthest position. The rules can read `ctx`.
     pub fn parse_for_commands_with(
         &self,
         reader: &mut Reader,
@@ -296,10 +246,7 @@ impl<V: Value> Grammar<V> {
             None => Err(state.first_error()),
         }
     }
-    /// Grammar.parseForSuggestions.
-    pub fn parse_for_suggestions(&self, builder: &mut SuggestionsBuilder) {
-        self.parse_for_suggestions_with(builder, None)
-    }
+    /// Grammar.parseForSuggestions. The rules can read `ctx`.
     pub fn parse_for_suggestions_with(
         &self,
         builder: &mut SuggestionsBuilder,
@@ -348,7 +295,7 @@ pub struct State<'g, V> {
 /// Rust's default) in a debug build, where frames are largest: 384 overflows.
 const MAX_DEPTH: usize = 256;
 const UNBOUND: usize = usize::MAX;
-impl<'g, V: Value> State<'g, V> {
+impl<'g, V: Clone> State<'g, V> {
     pub fn new(grammar: &'g Grammar<V>, input: &'g str, cursor: usize) -> Self {
         Self {
             grammar,
@@ -384,9 +331,6 @@ impl<'g, V: Value> State<'g, V> {
         if cursor as isize == self.last_cursor {
             self.errors.push((sugg, reason));
         }
-    }
-    pub fn store_at_mark(&mut self, reason: Reason) {
-        self.store(self.cursor, Sugg::Empty, reason);
     }
     fn parse_top(&mut self) -> Option<V> {
         let r = self.parse(self.grammar.top);
@@ -436,7 +380,7 @@ impl<'g, V: Value> State<'g, V> {
             Some(Rule::Term(term, action)) => {
                 let action = action.clone();
                 self.scope.push_frame();
-                let ok = self.term(term, UNBOUND, false);
+                let ok = self.term(term, UNBOUND);
                 let r = if ok { action(self) } else { None };
                 self.scope.pop_frame();
                 r
@@ -457,12 +401,12 @@ impl<'g, V: Value> State<'g, V> {
         r.skip_whitespace();
         self.cursor = r.cursor;
     }
-    fn term(&mut self, term: &'g Term<V>, control: usize, silent: bool) -> bool {
+    fn term(&mut self, term: &'g Term, control: usize) -> bool {
         match term {
             Term::Seq(items) => {
                 let mark = self.cursor;
                 for t in items {
-                    if !self.term(t, control, silent) {
+                    if !self.term(t, control) {
                         self.cursor = mark;
                         return false;
                     }
@@ -476,7 +420,7 @@ impl<'g, V: Value> State<'g, V> {
                 self.scope.split_frame();
                 let mut ok = false;
                 for t in items {
-                    if self.term(t, ctl, silent) {
+                    if self.term(t, ctl) {
                         self.scope.merge_frame();
                         ok = true;
                         break;
@@ -495,79 +439,9 @@ impl<'g, V: Value> State<'g, V> {
             }
             Term::Opt(t) => {
                 let mark = self.cursor;
-                if !self.term(t, control, silent) {
+                if !self.term(t, control) {
                     self.cursor = mark;
                 }
-                true
-            }
-            Term::Repeated { rule, list, min } => {
-                let mark = self.cursor;
-                let mut items = Vec::new();
-                loop {
-                    let entry = self.cursor;
-                    match self.parse(*rule) {
-                        Some(v) => items.push(v),
-                        None => {
-                            self.cursor = entry;
-                            if items.len() < *min {
-                                self.cursor = mark;
-                                return false;
-                            }
-                            self.scope.put(list, V::list(items));
-                            return true;
-                        }
-                    }
-                }
-            }
-            Term::RepeatedSep {
-                rule,
-                list,
-                sep,
-                min,
-                trailing,
-            } => {
-                let list_mark = self.cursor;
-                let mut items = Vec::new();
-                let mut first = true;
-                loop {
-                    let before = self.cursor;
-                    if !first && !self.term(sep, control, silent) {
-                        self.cursor = before;
-                        break;
-                    }
-                    let after = self.cursor;
-                    match self.parse(*rule) {
-                        Some(v) => items.push(v),
-                        None => {
-                            if first {
-                                self.cursor = after;
-                            } else {
-                                if !*trailing {
-                                    self.cursor = list_mark;
-                                    return false;
-                                }
-                                self.cursor = after;
-                            }
-                            break;
-                        }
-                    }
-                    first = false;
-                }
-                if items.len() < *min {
-                    self.cursor = list_mark;
-                    return false;
-                }
-                self.scope.put(list, V::list(items));
-                true
-            }
-            Term::Look(t, positive) => {
-                let mark = self.cursor;
-                let r = self.term(t, control, true);
-                self.cursor = mark;
-                *positive == r
-            }
-            Term::Marker(atom, v) => {
-                self.scope.put(atom, v.clone());
                 true
             }
             Term::Cut => {
@@ -576,13 +450,6 @@ impl<'g, V: Value> State<'g, V> {
                 }
                 true
             }
-            Term::Empty => true,
-            Term::Fail(reason) => {
-                if !silent {
-                    self.store(self.cursor, Sugg::Empty, reason.clone());
-                }
-                false
-            }
             Term::Named { rule, store } => match self.parse(*rule) {
                 Some(v) => {
                     self.scope.put(store, v);
@@ -590,53 +457,29 @@ impl<'g, V: Value> State<'g, V> {
                 }
                 None => false,
             },
-            Term::Chars { values, accept } => {
+            Term::Chars(values) => {
                 self.skip_whitespace();
                 let cursor = self.cursor;
                 let mut r = self.reader();
                 if r.can_read() {
                     let c = r.read();
                     self.cursor = r.cursor;
-                    let ok = match accept {
-                        Some(f) => f(c),
-                        None => values.contains(&c),
-                    };
-                    if ok {
+                    if values.contains(&c) {
                         return true;
                     }
                 }
-                if !silent {
-                    let joined = values
-                        .iter()
-                        .map(char::to_string)
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    let sugg = Sugg::Values(Rc::new(values.iter().map(char::to_string).collect()));
-                    self.store(
-                        cursor,
-                        sugg,
-                        Reason::Delayed("argument.literal.incorrect", vec![joined]),
-                    );
-                }
+                let joined = values
+                    .iter()
+                    .map(char::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let sugg = Sugg::Values(Rc::new(values.iter().map(char::to_string).collect()));
+                self.store(
+                    cursor,
+                    sugg,
+                    Reason::Delayed("argument.literal.incorrect", vec![joined]),
+                );
                 false
-            }
-            Term::Word(word) => {
-                self.skip_whitespace();
-                let cursor = self.cursor;
-                let mut r = self.reader();
-                let value = r.read_unquoted_string();
-                self.cursor = r.cursor;
-                if value != word {
-                    if !silent {
-                        self.store(
-                            cursor,
-                            Sugg::Values(Rc::new(vec![word.clone()])),
-                            Reason::Delayed("argument.literal.incorrect", vec![word.clone()]),
-                        );
-                    }
-                    return false;
-                }
-                true
             }
         }
     }

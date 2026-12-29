@@ -5,7 +5,7 @@ use super::args::{
     ItemInput, Registries, is_id_char, parse_identifier, read_identifier, suggest_resources,
 };
 use super::codec::{either, not_map, snbt};
-use super::packrat::{Grammar, Reason, State, Sugg, Term, Value, alt, ch, opt, seq};
+use super::packrat::{Grammar, Reason, State, Sugg, Term, alt, ch, opt, seq};
 use super::{CmdResult, CommandError, Reader, SuggestionsBuilder};
 use horizon_core::nbt::{Compound, Tag};
 use horizon_items::item_data::component_values;
@@ -2131,11 +2131,6 @@ pub enum IV {
     Pred(String),
     Tag(Tag),
     List(Vec<IV>),
-}
-impl Value for IV {
-    fn list(items: Vec<Self>) -> Self {
-        IV::List(items)
-    }
 }
 
 fn reg<'a>(state: &State<'a, IV>) -> &'a Registries {

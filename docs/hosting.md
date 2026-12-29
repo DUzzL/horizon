@@ -1196,7 +1196,7 @@ sections of each other merge at the next tick boundary). A region splits only on
 apart than a merge needs, so a player who walks to and fro at the merge distance doesn't split and merge their region
 at every step, and the sections a region no longer needs (until it gives them up) draw no other region into it. The server thread keeps a small **global tick** that owns
 no chunks: the clock, the weather, the world border, the game rules and the level data, the player list and Tab
-list, the scoreboard, teams, custom boss bars and command storage, chat sessions and the chat filter, ops, bans and
+list, the scoreboard, teams, custom boss bars and command storage, chat sessions and the word list, ops, bans and
 the whitelist, the level-wide spawners, `/datapack`, `/reload` and `/forceload`, and the ground no region owns
 ([server-levels.md](server-levels.md#the-global-tick)). A region reads a snapshot of the global tick's state at the
 start of its tick and sends it its changes at the end, so it sees a change made elsewhere a tick late. No region

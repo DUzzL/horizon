@@ -132,10 +132,7 @@ fn text_allowed_refuses_a_listed_word_without_a_filter_mod() {
     with_guests(|game| {
         let dir = scratch("text-allowed");
         std::fs::write(dir.join("words.txt"), "grimword\n").unwrap();
-        let loaded = horizon_chat_filter::load(
-            "[chat_filter]\nwords_file = \"words.txt\"\nlog = \"\"\n",
-            &dir,
-        );
+        let loaded = horizon_chat_filter::load("[chat_filter]\nwords_file = \"words.txt\"\n", &dir);
         game.lan.as_mut().unwrap().hub.set_chat_filter(loaded.guard);
         assert_eq!(game.messages().text_allowed("a grimword here"), Some(false));
         assert_eq!(game.messages().text_allowed("hello there"), Some(true));

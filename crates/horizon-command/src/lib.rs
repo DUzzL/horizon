@@ -158,12 +158,6 @@ impl<'a> Reader<'a> {
             None => '\0',
         }
     }
-    pub fn peek_at(&self, offset: usize) -> char {
-        self.string[self.cursor..]
-            .chars()
-            .nth(offset)
-            .unwrap_or('\0')
-    }
     #[inline]
     pub fn skip(&mut self) {
         match self.string.as_bytes().get(self.cursor) {
@@ -234,9 +228,6 @@ impl<'a> Reader<'a> {
                 | '\u{205F}'
                 | '\u{3000}'
         )
-    }
-    pub fn is_allowed_number(c: char) -> bool {
-        c.is_ascii_digit() || c == '.' || c == '-'
     }
     pub fn is_allowed_in_unquoted(c: char) -> bool {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')

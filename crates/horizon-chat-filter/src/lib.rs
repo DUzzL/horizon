@@ -1,56 +1,44 @@
-//! The dedicated server's chat filter (docs/mutes.md), without the game: `server.toml`'s
-//! `[chat_filter]`, the matcher for the slur list (`data/slurs.txt`, or the owner's `words_file`), and
-//! the escalation (a refused message, then a mute, then a temporary ban), with the mutes kept in a file
-//! so that they outlive a restart. The server's hub (`horizon_client::lan`) asks it, through the engine's
-//! `horizon_server_files::chat_guard` hook, before it relays a player's text, and carries out what it decides.
+//! The dedicated server's word list (docs/mutes.md), without the game: `server.toml`'s `[chat_filter]` and the
+//! matcher for the slur list (`data/slurs.txt`, or the owner's `words_file`). The server's hub
+//! (`horizon_client::lan`) asks it, through the engine's `horizon_server_files::chat_guard` hook, when a mod
+//! calls `text_allowed`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod normalise;
 
-use horizon_server_files::chat_guard::{self, ChatGuard, Loaded, Place};
-pub use horizon_server_files::chat_guard::{Action, Mute};
-pub use horizon_server_files::duration::{duration_text, now_millis};
+use horizon_server_files::chat_guard::{self, ChatGuard, Loaded};
 pub use normalise::{Run, Text};
 
 /// The list built into the game, used when `words_file` is empty.
 pub const DEFAULT_WORDS: &str = include_str!("../data/slurs.txt");
 
-/// The mutes, beside server.properties.
-pub const MUTES_FILE: &str = "chat-filter-mutes.json";
+/// Settings of the mutes, bans and log the filter had: still accepted, whatever they hold, so that an old
+/// `server.toml` loads.
+const RETIRED_KEYS: [&str; 6] = [
+    "mute_after",
+    "tempban_after",
+    "window_minutes",
+    "mute_minutes",
+    "tempban_hours",
+    "log",
+];
 
 /// `server.toml`'s `[chat_filter]`: on by default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub enabled: bool,
-    /// The hit, counted within `window_minutes`, that mutes the player; 0: never.
-    pub mute_after: u32,
-    /// The hit that bans the player for `tempban_hours`; 0: never.
-    pub tempban_after: u32,
-    /// How long a hit counts towards the next ones (the time spent muted doesn't count).
-    pub window_minutes: u32,
-    pub mute_minutes: u32,
-    pub tempban_hours: u32,
     /// The slur list, relative to the server's folder; empty: the list built into the game.
     pub words_file: String,
-    /// Every refused text with the player and what followed, relative to the server's folder.
-    pub log: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: true,
-            mute_after: 2,
-            tempban_after: 3,
-            window_minutes: 10,
-            mute_minutes: 10,
-            tempban_hours: 24,
             words_file: String::new(),
-            log: "logs/chat-filter.log".into(),
         }
     }
 }
@@ -66,29 +54,18 @@ impl Config {
         // Other sections are the supervisor's to check: only this one is read here.
         let mut table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut only = toml::Table::new();
-        if let Some(section) = table.remove("chat_filter") {
+        if let Some(mut section) = table.remove("chat_filter") {
+            if let Some(settings) = section.as_table_mut() {
+                for key in RETIRED_KEYS {
+                    settings.remove(key);
+                }
+            }
             only.insert("chat_filter".into(), section);
         }
         let file: File = only
             .try_into()
             .map_err(|e: toml::de::Error| format!("[chat_filter]: {e}"))?;
-        file.chat_filter.check()?;
         Ok(file.chat_filter)
-    }
-
-    pub fn check(&self) -> Result<(), String> {
-        if self.window_minutes == 0 {
-            return Err("chat_filter.window_minutes must be 1 or more".into());
-        }
-        // A mute or a ban that lasts no time would lift itself the moment it is given, so the hit
-        // that was meant to stop the player would only refuse one more message.
-        if self.mute_after > 0 && self.mute_minutes == 0 {
-            return Err("chat_filter.mute_minutes must be 1 or more when mute_after is".into());
-        }
-        if self.tempban_after > 0 && self.tempban_hours == 0 {
-            return Err("chat_filter.tempban_hours must be 1 or more when tempban_after is".into());
-        }
-        Ok(())
     }
 }
 
@@ -255,290 +232,15 @@ fn fits(entry: &[Run], runs: &[Run], whole: bool) -> bool {
         .all(|(e, r)| e.letter == r.letter && r.count >= e.count)
 }
 
-/// A mute as the mutes file keeps it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct SavedMute {
-    uuid: String,
-    name: String,
-    until: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
-impl From<SavedMute> for Mute {
-    fn from(m: SavedMute) -> Self {
-        let SavedMute {
-            uuid,
-            name,
-            until,
-            by,
-            reason,
-        } = m;
-        Mute {
-            uuid,
-            name,
-            until,
-            by,
-            reason,
-        }
-    }
-}
-
-impl From<Mute> for SavedMute {
-    fn from(m: Mute) -> Self {
-        let Mute {
-            uuid,
-            name,
-            until,
-            by,
-            reason,
-        } = m;
-        SavedMute {
-            uuid,
-            name,
-            until,
-            by,
-            reason,
-        }
-    }
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct MutesFile {
-    mutes: Vec<SavedMute>,
-}
-
-/// One player's hits: how many, and when the last one stops counting.
-#[derive(Clone, Copy, Debug)]
-struct Strikes {
-    count: u32,
-    counts_until: i64,
-}
-
-/// The filter, the players' hits and the mutes.
-pub struct Guard {
-    pub config: Config,
-    pub filter: Filter,
-    strikes: HashMap<u128, Strikes>,
-    mutes: HashMap<u128, Mute>,
-    /// Where the mutes are kept; `None` keeps them in memory only (tests).
-    file: Option<PathBuf>,
-}
-
-const MINUTE: i64 = 60_000;
-
-impl Guard {
-    pub fn new(config: Config, filter: Filter, file: Option<PathBuf>) -> Self {
-        let mut mutes = HashMap::new();
-        if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok())
-            && let Ok(saved) = serde_json::from_str::<MutesFile>(&text)
-        {
-            for m in saved.mutes {
-                if let Some(uuid) = parse_uuid(&m.uuid) {
-                    mutes.insert(uuid, m.into());
-                }
-            }
-        }
-        Self {
-            config,
-            filter,
-            strikes: HashMap::new(),
-            mutes,
-            file,
-        }
-    }
-
-    /// The server's guard: `words_file` or the built-in list, the mutes in `dir`. An unreadable
-    /// `words_file` falls back to the built-in list, with why.
-    pub fn load(config: Config, dir: &Path) -> (Self, Option<String>) {
-        let mut problem = None;
-        let filter = if config.words_file.is_empty() {
-            Filter::default_list()
-        } else {
-            match std::fs::read_to_string(dir.join(&config.words_file)) {
-                Ok(text) => Filter::new(&text),
-                Err(e) => {
-                    problem = Some(format!(
-                        "chat_filter.words_file {}: {e}; using the built-in list",
-                        config.words_file
-                    ));
-                    Filter::default_list()
-                }
-            }
-        };
-        (
-            Self::new(config, filter, Some(dir.join(MUTES_FILE))),
-            problem,
-        )
-    }
-
-    /// The player's mute, if they are muted at `now`.
-    pub fn muted(&self, uuid: u128, now: i64) -> Option<&Mute> {
-        self.mutes.get(&uuid).filter(|m| m.active(now))
-    }
-
-    /// The mutes in force at `now`, by name.
-    pub fn mutes(&self, now: i64) -> Vec<&Mute> {
-        let mut mutes: Vec<&Mute> = self.mutes.values().filter(|m| m.active(now)).collect();
-        mutes.sort_by(|a, b| a.name.cmp(&b.name));
-        mutes
-    }
-
-    /// An operator's `/mute` (`until` `None`) or `/tempmute`: replaces the player's mute.
-    pub fn mute(
-        &mut self,
-        uuid: u128,
-        name: &str,
-        until: Option<i64>,
-        by: &str,
-        reason: Option<String>,
-    ) {
-        self.mutes.insert(
-            uuid,
-            Mute {
-                uuid: uuid_string(uuid),
-                name: name.to_owned(),
-                until,
-                by: Some(by.to_owned()),
-                reason,
-            },
-        );
-        self.save();
-    }
-
-    /// A hit by the player at `now`: the hit's number in the window, and what it leads to.
-    pub fn strike(&mut self, uuid: u128, name: &str, now: i64) -> (u32, Action) {
-        let c = &self.config;
-        let window = i64::from(c.window_minutes) * MINUTE;
-        let s = self.strikes.entry(uuid).or_insert(Strikes {
-            count: 0,
-            counts_until: 0,
-        });
-        if now > s.counts_until {
-            s.count = 0;
-        }
-        s.count += 1;
-        s.counts_until = now + window;
-        let count = s.count;
-        let action = if c.tempban_after > 0 && count >= c.tempban_after {
-            self.strikes.remove(&uuid);
-            Action::Banned {
-                until: now + i64::from(c.tempban_hours) * 60 * MINUTE,
-            }
-        } else if c.mute_after > 0 && count >= c.mute_after {
-            let until = now + i64::from(c.mute_minutes) * MINUTE;
-            // The window starts again when the mute ends.
-            s.counts_until = until + window;
-            // An operator's longer mute stays.
-            if !self
-                .mutes
-                .get(&uuid)
-                .is_some_and(|m| m.until.is_none_or(|u| u >= until))
-            {
-                self.mutes.insert(
-                    uuid,
-                    Mute {
-                        uuid: uuid_string(uuid),
-                        name: name.to_owned(),
-                        until: Some(until),
-                        by: None,
-                        reason: None,
-                    },
-                );
-                self.save();
-            }
-            Action::Muted { until }
-        } else {
-            Action::Refused
-        };
-        (count, action)
-    }
-
-    /// Lifts a player's mute (and forgets their hits), by name; the name as muted, if they were.
-    pub fn unmute(&mut self, name: &str) -> Option<String> {
-        let uuid = *self
-            .mutes
-            .iter()
-            .find(|(_, m)| m.name.eq_ignore_ascii_case(name))?
-            .0;
-        let mute = self.mutes.remove(&uuid)?;
-        self.strikes.remove(&uuid);
-        self.save();
-        Some(mute.name)
-    }
-
-    fn save(&mut self) {
-        let Some(file) = &self.file else {
-            return;
-        };
-        let now = now_millis();
-        self.mutes.retain(|_, m| m.active(now));
-        let mut mutes: Vec<SavedMute> = self.mutes.values().cloned().map(Into::into).collect();
-        mutes.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Ok(text) = serde_json::to_string_pretty(&MutesFile { mutes }) {
-            let tmp = file.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, file);
-            }
-        }
-    }
-}
-
-impl ChatGuard for Guard {
+impl ChatGuard for Filter {
     fn matches(&self, text: &str) -> bool {
-        self.filter.matches(text)
-    }
-
-    fn muted(&self, uuid: u128, now: i64) -> Option<&Mute> {
-        Guard::muted(self, uuid, now)
-    }
-
-    fn mutes(&self, now: i64) -> Vec<&Mute> {
-        Guard::mutes(self, now)
-    }
-
-    fn mute(
-        &mut self,
-        uuid: u128,
-        name: &str,
-        until: Option<i64>,
-        by: &str,
-        reason: Option<String>,
-    ) {
-        Guard::mute(self, uuid, name, until, by, reason);
-    }
-
-    fn strike(&mut self, uuid: u128, name: &str, now: i64) -> (u32, Action) {
-        Guard::strike(self, uuid, name, now)
-    }
-
-    fn unmute(&mut self, name: &str) -> Option<String> {
-        Guard::unmute(self, name)
-    }
-
-    fn log(
-        &mut self,
-        now: i64,
-        name: &str,
-        uuid: u128,
-        place: Place,
-        count: u32,
-        action: Action,
-        text: &str,
-    ) -> Result<(), String> {
-        let path = &self.config.log;
-        if path.is_empty() {
-            return Ok(());
-        }
-        let line = log_line(now, name, uuid, place.name(), count, action, text);
-        append_log(Path::new(path), &line).map_err(|e| format!("{path}: {e}"))
+        Filter::matches(self, text)
     }
 }
 
 /// `server.toml`'s `[chat_filter]` for the dedicated server ([`chat_guard::install`] it at startup): on
-/// by default, off (with an error logged) when the section is wrong. The mutes are kept in `dir`.
+/// by default, off (with an error logged) when the section is wrong. `words_file` is read from `dir`; an
+/// unreadable one falls back to the built-in list, with a warning.
 pub fn load(server_toml: &str, dir: &Path) -> Loaded {
     let mut loaded = Loaded::default();
     let config = match Config::from_server_toml(server_toml) {
@@ -554,122 +256,37 @@ pub fn load(server_toml: &str, dir: &Path) -> Loaded {
     if !config.enabled {
         return loaded;
     }
-    let (guard, problem) = Guard::load(config, dir);
-    if let Some(problem) = problem {
-        loaded.log.push(("WARN", problem));
-    }
+    let filter = if config.words_file.is_empty() {
+        Filter::default_list()
+    } else {
+        match std::fs::read_to_string(dir.join(&config.words_file)) {
+            Ok(text) => Filter::new(&text),
+            Err(e) => {
+                loaded.log.push((
+                    "WARN",
+                    format!(
+                        "chat_filter.words_file {}: {e}; using the built-in list",
+                        config.words_file
+                    ),
+                ));
+                Filter::default_list()
+            }
+        }
+    };
     loaded.log.push((
         "INFO",
         format!(
             "Chat filter on: {} words (server.toml [chat_filter]; enabled = false turns it off)",
-            guard.filter.len()
+            filter.len()
         ),
     ));
-    loaded.guard = Some(Box::new(guard));
+    loaded.guard = Some(Box::new(filter));
     loaded
 }
 
-/// Gives the dedicated server this chat filter.
+/// Gives the dedicated server this word list.
 pub fn install() {
     chat_guard::install(load);
-}
-
-/// How much of a refused text the log keeps: a chat line (256) whole, with room for a sign (4 lines)
-/// or a title; a book page is cut.
-const LOG_TEXT_CHARS: usize = 1024;
-/// A player name is 16 characters; the rest is cut.
-const LOG_NAME_CHARS: usize = 64;
-
-/// `text` on one line: every control and line-separator character (`\r`, U+0085, U+2028/2029...)
-/// becomes a space, so that a text can't start a log line of its own, and what is past `max`
-/// characters is cut, with a marker.
-fn one_line(text: &str, max: usize) -> String {
-    let mut out: String = text
-        .chars()
-        .take(max)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if text.chars().nth(max).is_some() {
-        out.push_str("...[cut]");
-    }
-    out
-}
-
-/// One line of `logs/chat-filter.log`, without its newline.
-pub fn log_line(
-    now: i64,
-    name: &str,
-    uuid: u128,
-    place: &str,
-    count: u32,
-    action: Action,
-    text: &str,
-) -> String {
-    let text = one_line(text, LOG_TEXT_CHARS);
-    let name = one_line(name, LOG_NAME_CHARS);
-    format!(
-        "{} {name} {} {place} hit {count} {}: {text}",
-        utc(now),
-        uuid_string(uuid),
-        action.name()
-    )
-}
-
-/// Appends a line to the log at `path` (its folder made if needed).
-pub fn append_log(path: &Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(f, "{line}")
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` for epoch milliseconds.
-pub fn utc(millis: i64) -> String {
-    let secs = millis.div_euclid(1000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest / 60 % 60,
-        rest % 60
-    )
-}
-
-fn uuid_string(u: u128) -> String {
-    let h = format!("{u:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
-}
-
-fn parse_uuid(s: &str) -> Option<u128> {
-    u128::from_str_radix(&s.replace('-', ""), 16).ok()
 }
 
 #[cfg(test)]

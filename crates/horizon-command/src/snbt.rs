@@ -69,10 +69,7 @@ pub fn suggest(builder: &mut SuggestionsBuilder) {
     builder.add(offset);
 }
 /// Parse with an outer state (TagParseRule inside another grammar).
-pub fn rule_in<V: super::packrat::Value>(
-    state: &mut State<V>,
-    wrap: impl Fn(Tag) -> V,
-) -> Option<V> {
+pub fn rule_in<V: Clone>(state: &mut State<V>, wrap: impl Fn(Tag) -> V) -> Option<V> {
     let mut r = state.reader();
     r.skip_whitespace();
     state.set_reader(&r);

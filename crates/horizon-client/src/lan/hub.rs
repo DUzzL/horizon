@@ -1228,7 +1228,7 @@ impl Hub {
                 });
             }
         }
-        // The chat filter is the server's: words and hits are shared, not copied.
+        // The word list is the server's: shared, not copied.
         if self.chat_filter.is_some() != from.chat_filter.is_some()
             || self
                 .chat_filter

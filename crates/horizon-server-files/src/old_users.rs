@@ -222,14 +222,8 @@ pub fn convert_user_banlist_in(dir: &Path, online: bool) -> bool {
     )
 }
 
-/// `OldUsersConverter.convertIpBanlist` for the working directory, as vanilla's
-/// `File("banned-ips.txt")` reads it.
-pub fn convert_ip_banlist() -> bool {
-    convert_ip_banlist_in(Path::new("."))
-}
-
-/// Convert `dir/banned-ips.txt` into `dir/banned-ips.json`, keeping the entries
-/// the json file already has, then rename the old file to `.converted`.
+/// `OldUsersConverter.convertIpBanlist` for `dir`: convert `dir/banned-ips.txt` into `dir/banned-ips.json`, keeping the
+/// entries the json file already has, then rename the old file to `.converted`.
 pub fn convert_ip_banlist_in(dir: &Path) -> bool {
     convert(
         dir,

@@ -128,7 +128,7 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 | `horizon-java-properties` | `java.util.Properties` load/store and the JDK's date text, std-only |
 | `horizon-anticheat` | The dedicated server's anticheat, on by default (`combat` and `ground` act; `timer` and `prediction` log only): `[anticheat]` settings, violation levels, the checks' rules; the hub runs them (`lan/anticheat.rs`) ([anticheat.md](anticheat.md)) |
 | `horizon-antidupe` | The dedicated server's opt-in item provenance ledger: observation of item identity and conservation ([antidupe.md](antidupe.md)) |
-| `horizon-chat-filter` | The dedicated server's chat filter: `[chat_filter]` settings, the slur-list matcher and persistent mutes, with no game state |
+| `horizon-chat-filter` | The dedicated server's word list, which answers mods' `text_allowed`: `[chat_filter]` settings and the slur-list matcher, with no game state |
 | `horizon-cosmetics` | Cosmetic items Horizon clients draw on players (off by default): the item format, bones and animations ([cosmetics.md](cosmetics.md)) |
 | `horizon-name-tag` | Own-name-tag extra: your name over your head in third person, plugged in by `horizon-official` ([extras.md](extras.md)) |
 | `horizon-pregen` | Chunk-pregeneration extra: offers `/pregen` in the player's own single-player and LAN worlds ([extras.md](extras.md)) |

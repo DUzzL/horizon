@@ -2396,7 +2396,6 @@ version = "0.1.0"
 dependencies = [
  "horizon-server-files",
  "serde",
- "serde_json",
  "toml",
 ]
 
